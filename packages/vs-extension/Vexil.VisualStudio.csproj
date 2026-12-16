@@ -1,0 +1,130 @@
+<Project Sdk="Microsoft.VisualStudio.Sdk.Build/18.11.1098">
+
+  <PropertyGroup>
+    <!-- Multi-target Visual Studio 2026 (18.x, new SDK) and Visual Studio 2022 (17.14+) -->
+    <TargetFrameworks>vs18_11;vs17_14</TargetFrameworks>
+    <ExtensionType>VSSDK+VisualStudio.Extensibility</ExtensionType>
+    <LangVersion>latest</LangVersion>
+    <UseWPF>true</UseWPF>
+    <UseWindowsForms>true</UseWindowsForms>
+    <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
+
+    <RootNamespace>Vexil.VisualStudio</RootNamespace>
+    <AssemblyName>Vexil.VisualStudio</AssemblyName>
+    <Version>0.1.19</Version>
+    <AssemblyVersion>0.1.19.0</AssemblyVersion>
+    <FileVersion>0.1.19.0</FileVersion>
+    <Company>Vexil</Company>
+    <Product>Vexil.VisualStudio</Product>
+    <Description>Vexil — Multi-Provider AI Agent Harness for Visual Studio 2026 &amp; 2022</Description>
+
+    <!-- Generate pkgdef for in-process WebView2 ToolWindowPane + AsyncPackage -->
+    <GeneratePkgDefFile>true</GeneratePkgDefFile>
+    <UseCodebase>true</UseCodebase>
+    <IncludeAssemblyInVSIXContainer>true</IncludeAssemblyInVSIXContainer>
+    <IncludeDebugSymbolsInVSIXContainer>false</IncludeDebugSymbolsInVSIXContainer>
+    <IncludeDebugSymbolsInLocalVSIXDeployment>false</IncludeDebugSymbolsInLocalVSIXDeployment>
+    <CopyBuildOutputToOutputDirectory>true</CopyBuildOutputToOutputDirectory>
+    <CopyOutputSymbolsToOutputDirectory>true</CopyOutputSymbolsToOutputDirectory>
+    <DeployExtension>false</DeployExtension>
+    <EnableDefaultVSCTCompileItems>false</EnableDefaultVSCTCompileItems>
+    <ResolveAssemblyWarnOrErrorOnTargetArchitectureMismatch>None</ResolveAssemblyWarnOrErrorOnTargetArchitectureMismatch>
+    <MSBuildWarningsAsMessages>MSB3277</MSBuildWarningsAsMessages>
+    <NoWarn>$(NoWarn);NU1604;VSSDK007;VSEXTPREVIEW_OUTPUTWINDOW</NoWarn>
+  </PropertyGroup>
+
+  <!-- Allow installing the VS 2026 payload on any Visual Studio 2026 (18.0+) release -->
+  <PropertyGroup Condition="'$(TargetFramework)' == 'vs18_11'">
+    <InstallationTargetVersion>[18.0,)</InstallationTargetVersion>
+    <PrerequisiteTargetVersion>[18.0,)</PrerequisiteTargetVersion>
+  </PropertyGroup>
+
+  <!-- Visual Studio 2022 (17.14+) payload -->
+  <PropertyGroup Condition="'$(TargetFramework)' == 'vs17_14'">
+    <InstallationTargetVersion>[17.14,18.0)</InstallationTargetVersion>
+    <PrerequisiteTargetVersion>[17.14,18.0)</PrerequisiteTargetVersion>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Reference Include="Microsoft.CSharp" />
+    <Reference Include="System.Design" />
+    <Reference Include="System.Net.Http" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.Web.WebView2" Version="1.0.3240.44" />
+    <PackageReference Include="Newtonsoft.Json" Version="13.0.4" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <None Remove="VexilPackage.vsct" />
+    <None Include="source.extension.vsixmanifest">
+      <SubType>Designer</SubType>
+    </None>
+  </ItemGroup>
+
+  <!-- Extension icon -->
+  <ItemGroup>
+    <Content Include="..\extension\media\vexil.png">
+      <Link>Resources\vexil.png</Link>
+      <IncludeInVSIX>true</IncludeInVSIX>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </Content>
+  </ItemGroup>
+
+  <!-- Bundled Vexil detached helper runtime (shared protocol with VS Code extension) -->
+  <ItemGroup>
+    <Content Include="..\extension\dist\helper.js">
+      <Link>bundle\helper.js</Link>
+      <IncludeInVSIX>true</IncludeInVSIX>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </Content>
+    <Content Include="..\extension\dist\vexil.js">
+      <Link>bundle\vexil.js</Link>
+      <IncludeInVSIX>true</IncludeInVSIX>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </Content>
+    <Content Include="..\extension\dist\VexilTray.exe">
+      <Link>bundle\VexilTray.exe</Link>
+      <IncludeInVSIX>true</IncludeInVSIX>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </Content>
+    <Content Include="..\extension\dist\mcp-server.js">
+      <Link>bundle\mcp-server.js</Link>
+      <IncludeInVSIX>true</IncludeInVSIX>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </Content>
+    <Content Include="..\extension\dist\claude-statusline.js">
+      <Link>bundle\claude-statusline.js</Link>
+      <IncludeInVSIX>true</IncludeInVSIX>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </Content>
+    <Content Include="..\extension\HELPER.md">
+      <Link>bundle\HELPER.md</Link>
+      <IncludeInVSIX>true</IncludeInVSIX>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </Content>
+  </ItemGroup>
+
+  <!-- Bundled Vexil React Webview -->
+  <ItemGroup>
+    <Content Include="..\extension\dist\webview\**\*.*">
+      <Link>webview\%(RecursiveDir)%(Filename)%(Extension)</Link>
+      <IncludeInVSIX>true</IncludeInVSIX>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </Content>
+  </ItemGroup>
+
+  <!-- Include WebView2 native loaders (x64 + arm64 for VS 2026 & 2022) in VSIX -->
+  <Target Name="IncludeWebView2NativeInVSIX" AfterTargets="GetVsixSourceItems">
+    <ItemGroup>
+      <VSIXSourceItem Include="$(OutputPath)runtimes\win-x64\native\WebView2Loader.dll" Condition="Exists('$(OutputPath)runtimes\win-x64\native\WebView2Loader.dll')">
+        <VSIXSubPath>runtimes\win-x64\native</VSIXSubPath>
+      </VSIXSourceItem>
+      <VSIXSourceItem Include="$(OutputPath)runtimes\win-arm64\native\WebView2Loader.dll" Condition="Exists('$(OutputPath)runtimes\win-arm64\native\WebView2Loader.dll')">
+        <VSIXSubPath>runtimes\win-arm64\native</VSIXSubPath>
+      </VSIXSourceItem>
+    </ItemGroup>
+  </Target>
+
+</Project>

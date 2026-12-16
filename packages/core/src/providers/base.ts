@@ -1,0 +1,80 @@
+import type {
+  AttachmentRef,
+  EffortLevel,
+  LiveUpdateMode,
+  ModelDescriptor,
+  PermissionMode,
+  ProviderId,
+  ProviderQuotaSnapshot,
+  ToolCallRecord,
+} from '@drommedhar/shared';
+
+export interface ProviderCliPaths {
+  codex?: string;
+  claude?: string;
+  antigravity?: string;
+}
+
+export interface ProviderDiscoveryResult {
+  snapshot: ProviderQuotaSnapshot;
+  models: ModelDescriptor[];
+}
+
+export type StreamedRunEvent =
+  | { type: 'session_init'; sessionId: string }
+  | { type: 'text_delta'; text: string }
+  | { type: 'thought_delta'; text: string }
+  | { type: 'tool_start'; toolCall: ToolCallRecord }
+  | { type: 'tool_result'; toolId: string; status: 'completed' | 'failed'; resultPreview: string }
+  | {
+      type: 'approval_request';
+      approvalId: string;
+      toolName: string;
+      summary: string;
+      argsPreview: string;
+      respond: (approved: boolean) => Promise<void>;
+    }
+  | { type: 'rate_limit_update'; snapshot: Partial<ProviderQuotaSnapshot>; raw?: unknown }
+  | { type: 'turn_completed'; finalText?: string }
+  | { type: 'error'; message: string };
+
+export interface StartRunOptions {
+  runId: string;
+  model: string;
+  effort: EffortLevel;
+  prompt: string;
+  systemPrompt?: string;
+  cwd: string;
+  addDirs?: string[];
+  attachments?: AttachmentRef[];
+  permissionMode: PermissionMode;
+  mcpServerScriptPath?: string;
+  mcpServerEnv?: Record<string, string>;
+  resumeSessionId?: string;
+  claudeQuotaCacheFile?: string;
+  claudeStatusLineScriptPath?: string;
+  onEvent: (event: StreamedRunEvent) => void;
+}
+
+export interface LiveRunHandle {
+  readonly provider: ProviderId;
+  readonly runId: string;
+  getSessionId(): string | undefined;
+  isTurnActive(): boolean;
+  sendLiveUpdate(params: {
+    message: string;
+    mode: LiveUpdateMode;
+    newModel?: string;
+    newEffort?: EffortLevel;
+    attachments?: AttachmentRef[];
+  }): Promise<'injected_mid_turn' | 'interrupted_and_resumed' | 'delivered_next_turn'>;
+  cancel(): Promise<void>;
+  waitForCompletion(): Promise<{ outputText: string; sessionId?: string }>;
+}
+
+export interface ProviderAdapter {
+  readonly provider: ProviderId;
+  discover(options?: { allowProbe?: boolean }): Promise<ProviderDiscoveryResult>;
+  startRun(options: StartRunOptions): Promise<LiveRunHandle>;
+  dispose(): Promise<void>;
+}

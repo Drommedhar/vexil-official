@@ -1,0 +1,270 @@
+import {
+  evaluateSpawnAgainstPolicy,
+  formatDurationMinutes,
+  formatDurationUntil,
+  getModelRemainingQuota,
+  isEffortAllowedByPolicy,
+  type OrchestratorPolicy,
+  type ProviderId,
+  type SubagentPreset,
+  type SubagentRun,
+} from '@drommedhar/shared';
+import type { AggregatedProviderState } from '../quota/quotaAggregator.js';
+
+export function activeWorkers(runs: Iterable<SubagentRun>): SubagentRun[] {
+  return Array.from(runs).filter(run => run.role !== 'Orchestrator' &&
+    ['running', 'waiting_approval', 'waiting_for_quota'].includes(run.status));
+}
+
+export function delegationOptions(
+  policy: OrchestratorPolicy,
+  state: AggregatedProviderState,
+  presets: readonly SubagentPreset[],
+  coordinator: ProviderId | undefined,
+  runs: Iterable<SubagentRun>,
+  coordinatorModel?: string,
+) {
+  const workers = activeWorkers(runs);
+  const slots = policy.allowSubagents
+    ? Math.max(0, policy.maxConcurrentSubagents - workers.length) : 0;
+  const orchestratorTarget = coordinator
+    ? { provider: coordinator, model: coordinatorModel }
+    : undefined;
+  const candidates = state.models.flatMap(model => {
+    const { provider, id } = model;
+    const availability = state.quotas[provider].availability;
+    if (!slots || !model.isAvailable || model.isHidden ||
+        !['available', 'partially_available'].includes(availability)) return [];
+
+    const efforts = model.supportedEfforts.filter(e => isEffortAllowedByPolicy(e, policy.maxEffort));
+    const effort = efforts[0];
+    if (!effort) return [];
+    const permissions = policy.allowedPermissionModes.filter(permissionMode =>
+      evaluateSpawnAgainstPolicy({
+        policy,
+        presets,
+        ...state,
+        activeSubagentCount: workers.length,
+        orchestratorTarget,
+        request: { provider, model: id, effort, permissionMode, workspaceMode: 'shared' },
+      }).allowed);
+    if (!permissions.length) return [];
+
+    const roles = presets.filter(p => p.provider === provider && p.model === id &&
+      permissions.includes(p.permissionMode)).map(p => ({ role: p.role, permissionMode: p.permissionMode }));
+    const isLocal = provider === 'lmstudio';
+    const quota = getModelRemainingQuota(provider, id, state.quotas, state.models);
+    const runwaySummary = isLocal
+      ? 'local · unlimited (0% cloud quota)'
+      : formatCandidateRunwaySummary(quota);
+    return [{
+      provider,
+      model: id,
+      efforts,
+      permissions,
+      roles,
+      isLocal,
+      bucketLabel: quota.bucketLabel,
+      remaining5hPercent: isLocal ? undefined : quota.remaining5hPercent,
+      remainingWeeklyPercent: isLocal ? undefined : quota.remainingWeeklyPercent,
+      resets5hAt: quota.resets5hAt,
+      resetsWeeklyAt: quota.resetsWeeklyAt,
+      minRemainingPercent: quota.minRemainingPercent,
+      burnRatePerHour: isLocal ? 0 : quota.burnRatePerHour,
+      effectiveRunwayMinutes: isLocal ? undefined : quota.effectiveRunwayMinutes,
+      limitingWindow: isLocal ? undefined : quota.limitingWindow,
+      lastsUntilReset: isLocal ? true : quota.lastsUntilReset,
+      runwaySummary,
+      activeWorkers: workers.filter(worker => worker.provider === provider).length,
+    }];
+  });
+  candidates.sort((a, b) => {
+    const aTightRunway =
+      a.lastsUntilReset === false &&
+      a.effectiveRunwayMinutes !== undefined &&
+      a.effectiveRunwayMinutes < 45
+        ? 1
+        : 0;
+    const bTightRunway =
+      b.lastsUntilReset === false &&
+      b.effectiveRunwayMinutes !== undefined &&
+      b.effectiveRunwayMinutes < 45
+        ? 1
+        : 0;
+    return (
+      aTightRunway - bTightRunway ||
+      Number(a.provider === coordinator) - Number(b.provider === coordinator) ||
+      a.activeWorkers - b.activeWorkers ||
+      b.minRemainingPercent - a.minRemainingPercent
+    );
+  });
+  return { coordinator, slots, candidates };
+}
+
+export function formatCandidateRunwaySummary(quota: {
+  effectiveRunwayMinutes?: number;
+  limitingWindow?: '5h' | 'weekly';
+  burnRatePerHour?: number;
+  lastsUntilReset?: boolean;
+  runwaySource?: 'observed' | 'window_avg' | 'idle';
+}): string | undefined {
+  if (!quota.runwaySource || quota.runwaySource === 'idle') return undefined;
+  const dur = formatDurationMinutes(quota.effectiveRunwayMinutes);
+  const rate =
+    quota.burnRatePerHour !== undefined && quota.burnRatePerHour > 0
+      ? `${quota.burnRatePerHour}%/h`
+      : undefined;
+  const win = quota.limitingWindow === 'weekly' ? '7d' : '5h';
+  const approx = quota.runwaySource === 'window_avg' ? ' avg' : '';
+  if (quota.lastsUntilReset === true) {
+    return rate ? `safe until reset (${win} @ ${rate}${approx})` : 'safe until reset';
+  }
+  if (dur) {
+    return rate ? `~${dur} left (${win} @ ${rate}${approx})` : `~${dur} left (${win})`;
+  }
+  return undefined;
+}
+
+export function buildOrchestratorReserveWarning(
+  policy: OrchestratorPolicy,
+  state: AggregatedProviderState,
+  provider: ProviderId,
+  modelId: string,
+): { triggered: boolean; remainingPercent: number; bucketLabel?: string; text?: string } {
+  const reserve = policy.orchestratorReserveQuotaPercent ?? 0;
+  if (reserve <= 0) {
+    return { triggered: false, remainingPercent: 100 };
+  }
+  const quota = getModelRemainingQuota(provider, modelId, state.quotas, state.models);
+  const hasRealWindow =
+    quota.remaining5hPercent !== undefined || quota.remainingWeeklyPercent !== undefined;
+  if (!hasRealWindow || quota.minRemainingPercent <= 0 || quota.minRemainingPercent > reserve) {
+    return {
+      triggered: false,
+      remainingPercent: quota.minRemainingPercent,
+      bucketLabel: quota.limitingBucketLabel,
+    };
+  }
+
+  const parts: string[] = [];
+  if (quota.remaining5hPercent !== undefined) {
+    const r = formatDurationUntil(quota.resets5hAt);
+    parts.push(`5h: ${quota.remaining5hPercent}% left${r ? ` (resets in ${r})` : ''}`);
+  }
+  if (quota.remainingWeeklyPercent !== undefined) {
+    const r = formatDurationUntil(quota.resetsWeeklyAt);
+    parts.push(`7d: ${quota.remainingWeeklyPercent}% left${r ? ` (resets in ${r})` : ''}`);
+  }
+
+  const label = quota.limitingBucketLabel ?? `${provider}/${modelId}`;
+  const runwayText = formatCandidateRunwaySummary(quota);
+  const text = [
+    '<orchestrator_quota_reserve_warning>',
+    `CRITICAL QUOTA RESERVE REACHED: Your active provider bucket "${label}" is at ${quota.minRemainingPercent}% remaining (${parts.join(', ')}${runwayText ? `; pace: ${runwayText}` : ''}), which is within your ${reserve}% Orchestrator reserve.`,
+    'Subagent spawning on this bucket is now paused to keep this final headroom for you.',
+    'IMMEDIATE ACTION REQUIRED: Before your usage is exhausted, call `memory_write` (category: "handoffs") to record the complete current state of everything: overall goal, completed work, exact files modified/created, running/finished subagents and their findings, key decisions, open questions, and concrete next steps so work can resume seamlessly on another provider or after reset.',
+    '</orchestrator_quota_reserve_warning>',
+  ].join('\n');
+
+  return {
+    triggered: true,
+    remainingPercent: quota.minRemainingPercent,
+    bucketLabel: label,
+    text,
+  };
+}
+
+const delegationGuidance = [
+  'For substantial tasks, proactively delegate useful independent work via Vexil MCP without waiting for the user to request agents. Respect explicit user instructions about delegation and providers.',
+  'Call `list_available_models` before dispatch. Match each assignment to the best eligible model using its description, saved roles, effort, permissions and remaining quota. Treat role names as hints only.',
+  'Multi-bucket providers (e.g. Antigravity with separate Gemini vs Claude/GPT pools, or Codex/Claude split pools) report `partially_available` when one model group is exhausted while another still has quota. NEVER ignore a `partially_available` provider — every model listed in `delegation.candidates` belongs to a healthy, non-exhausted bucket and is fully available.',
+  'Prefer a different provider from your own when similarly suited. Spread parallel assignments across suitable providers, favoring those with fewer active workers, stronger remaining quota, and longer projected runway. For known longer-running tasks, check each candidate\'s projected runway (`effectiveRunwayMinutes` / `lastsUntilReset`) early and pick a provider/bucket (or lower effort) that can sustain the task without hitting a rate limit mid-run.',
+  'When a local LM Studio model (`provider: "lmstudio"`) is listed among candidates, it runs locally at ZERO cloud quota cost and has full workspace file/search/edit/command tools (within its assigned permissionMode & worktree). Proactively offload simpler, well-scoped tasks to it — such as codebase/file summaries, docs/comments, boilerplate or test scaffolding, log parsing, formatting, quick read-only searches, or straightforward edits — especially when cloud quotas or runway are tight. Reserve frontier cloud models for complex architecture, deep multi-file debugging, and hard reasoning. Because LM Studio runs one loaded model on local GPU, avoid spawning multiple concurrent `lmstudio` workers at once (prefer at most 1 active local worker at a time).',
+  'Use `spawn_subagent` with a focused deliverable and minimum permissions. Keep ownership of edits disjoint. Work on the critical path yourself, then use `wait_for_subagents`, check results and integrate them.',
+  'Use only Vexil for delegation. If one provider fits, use it. Handle simple or tightly coupled tasks directly. Never duplicate work or spawn just to diversify.',
+].join('\n');
+
+export function formatPolicyForPrompt(
+  policy: OrchestratorPolicy,
+  state: AggregatedProviderState,
+  presets: readonly SubagentPreset[],
+  coordinator: ProviderId,
+  runs: Iterable<SubagentRun>,
+  coordinatorModel?: string,
+): string {
+  const { candidates, slots } = delegationOptions(
+    policy,
+    state,
+    presets,
+    coordinator,
+    runs,
+    coordinatorModel,
+  );
+  const lines = [
+    '<orchestrator_policy>',
+    `allowSubagents: ${policy.allowSubagents}`,
+    `maxConcurrentSubagents: ${policy.maxConcurrentSubagents} (Vexil subagents via MCP, excluding the Orchestrator itself)`,
+    `allowedProviders: ${policy.allowedProviders.join(', ') || 'none'}`,
+    `maxEffort: ${policy.maxEffort}`,
+    `allowedPermissionModes: ${policy.allowedPermissionModes.join(', ')}`,
+    `requireWorktreeForWrites: ${policy.requireWorktreeForWrites}`,
+  ];
+  if (policy.onlyAllowPresets) {
+    lines.push('onlyAllowPresets: true (only models matching saved presets are permitted)');
+  }
+  if (policy.minRemainingQuotaPercent > 0) {
+    lines.push(`minRemainingQuotaPercent: ${policy.minRemainingQuotaPercent}%`);
+  }
+  if ((policy.orchestratorReserveQuotaPercent ?? 0) > 0) {
+    lines.push(
+      `orchestratorReserveQuotaPercent: ${policy.orchestratorReserveQuotaPercent}% (reserved on your active provider/bucket so you can persist full state via memory_write before exhaustion)`,
+    );
+  }
+
+  if (policy.allowSubagents) {
+    lines.push(delegationGuidance, `Available worker slots at turn start: ${slots}`);
+    lines.push('Eligible models at turn start (task fit comes first; all listed models have healthy quota):');
+    for (const candidate of candidates) {
+      const {
+        provider,
+        model,
+        efforts,
+        permissions,
+        roles,
+        bucketLabel,
+        isLocal,
+        remaining5hPercent,
+        remainingWeeklyPercent,
+        runwaySummary,
+      } = candidate;
+      const quotaParts: string[] = [];
+      if (remaining5hPercent !== undefined) quotaParts.push(`5h:${Math.round(remaining5hPercent)}%`);
+      if (remainingWeeklyPercent !== undefined) quotaParts.push(`7d:${Math.round(remainingWeeklyPercent)}%`);
+      const localTag = isLocal ? ' [LOCAL · ZERO CLOUD QUOTA]' : '';
+      const runwayPart = runwaySummary ? `, runway: ${runwaySummary}` : '';
+      const quotaInfo =
+        quotaParts.length > 0
+          ? `, quota: ${quotaParts.join(' ')}${bucketLabel ? ` [${bucketLabel}]` : ''}${runwayPart}`
+          : runwayPart;
+      lines.push(`- ${provider}/${model}${localTag} (efforts: ${efforts.join('|')}, permissions: ${permissions.join('|')}${quotaInfo})` +
+        (roles.length ? ` saved roles: ${JSON.stringify(roles.map(r => r.role))}` : ''));
+    }
+    if (!candidates.length) lines.push('No eligible workers now. Continue directly while capacity is unavailable.');
+  } else {
+    lines.push('Complete the task yourself. Do not delegate to any agents.');
+  }
+
+  if (policy.blockedModelKeys.length > 0) {
+    lines.push(`blockedModels: ${policy.blockedModelKeys.join(', ')}`);
+  }
+  lines.push('</orchestrator_policy>');
+
+  if (coordinatorModel) {
+    const reserveWarn = buildOrchestratorReserveWarning(policy, state, coordinator, coordinatorModel);
+    if (reserveWarn.triggered && reserveWarn.text) {
+      lines.push('', reserveWarn.text);
+    }
+  }
+
+  return lines.join('\n');
+}

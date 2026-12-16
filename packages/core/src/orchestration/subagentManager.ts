@@ -1,0 +1,1843 @@
+import crypto from 'node:crypto';
+import path from 'node:path';
+import {
+  DEFAULT_ORCHESTRATOR_POLICY,
+  DEFAULT_USAGE_CAP_POLICY,
+  evaluateSpawnAgainstPolicy,
+  formatToolCallDisplay,
+  isEffortAllowedByPolicy,
+  isModelAllowedByPolicy,
+  resolveValidEffort,
+  type ApprovalRequest,
+  type AttachmentRef,
+  type EffortLevel,
+  type LiveUpdateMode,
+  type LiveUpdateRecord,
+  type LiveUpdateSource,
+  type OrchestratorPolicy,
+  type PendingSubagentQuestion,
+  type PendingUserQuestion,
+  type ProviderId,
+  type SpawnSubagentRequest,
+  type SubagentPreset,
+  type SubagentRun,
+  type SubagentTodoItem,
+  type UsageCapPolicy,
+  type UserQuestionItem,
+  type UserQuestionOption,
+} from '@drommedhar/shared';
+import type { SharedMemoryManager } from '../memory/sharedMemoryManager.js';
+import type { LiveRunHandle, ProviderAdapter, StreamedRunEvent } from '../providers/base.js';
+import type { QuotaAggregator } from '../quota/quotaAggregator.js';
+import { formatPolicyForPrompt, activeWorkers } from './delegation.js';
+import {
+  extractLatestStepLine,
+  findEarliestResetIso,
+  isRateLimitErrorMessage,
+  pickFallbackModel,
+} from './usageCapRecovery.js';
+import type { WorktreeManager } from './worktreeManager.js';
+
+export interface McpBridgeConnectionInfo {
+  scriptPath: string;
+  controlUrl: string;
+  controlToken: string;
+}
+
+export interface StreamDeltaPayload {
+  runId: string;
+  isOrchestrator: boolean;
+  kind: 'text' | 'thought';
+  delta: string;
+  latestStep?: string;
+}
+
+export interface SubagentManagerOptions {
+  adapters: Record<ProviderId, ProviderAdapter>;
+  quotaAggregator: QuotaAggregator;
+  memoryManager: SharedMemoryManager;
+  worktreeManager: WorktreeManager;
+  defaultCwd: string;
+  getMcpBridgeInfo?: () => McpBridgeConnectionInfo | undefined;
+  getPolicy?: () => OrchestratorPolicy;
+  getPresets?: () => SubagentPreset[];
+  getUsageCapPolicy?: () => UsageCapPolicy;
+  getOrchestratorTarget?: () => { provider: ProviderId; model?: string } | undefined;
+  onStreamDelta?: (payload: StreamDeltaPayload) => void;
+  onSubagentQuestion?: (question: PendingSubagentQuestion) => void;
+  onSubagentTerminal?: (run: SubagentRun) => void;
+  onBeforeChildSpawn?: (parentRunId: string) => void;
+  onNotice?: (message: string) => void;
+  quotaPollIntervalMs?: number;
+}
+
+interface PendingApprovalEntry {
+  request: ApprovalRequest;
+  respond: (approved: boolean) => Promise<void>;
+}
+
+export interface UserQuestionAnswerInput {
+  itemId: string;
+  selectedOptions: string[];
+  customAnswer?: string;
+}
+
+interface PendingUserQuestionEntry {
+  question: PendingUserQuestion;
+  relayToSubagentQuestionId?: string;
+  resolve: (answers: UserQuestionAnswerInput[]) => void;
+  reject: (err: Error) => void;
+}
+
+interface PendingSubagentQuestionEntry {
+  record: PendingSubagentQuestion;
+  resolve: (res: { answeredBy: 'coordinator' | 'user'; answer: string }) => void;
+  reject: (err: Error) => void;
+}
+
+interface PendingPeerRequestEntry {
+  requestId: string;
+  fromRunId: string;
+  toRunId: string;
+  resolve: (res: {
+    delivered: boolean;
+    answered: boolean;
+    targetRunId: string;
+    targetRole: string;
+    reply?: string;
+    reason?: string;
+  }) => void;
+}
+
+export class SubagentManager {
+  private readonly runs = new Map<string, SubagentRun>();
+  private readonly handles = new Map<string, LiveRunHandle>();
+  private readonly completionPromises = new Map<string, Promise<SubagentRun>>();
+  private readonly pendingApprovals = new Map<string, PendingApprovalEntry>();
+  private readonly pendingUserQuestions = new Map<string, PendingUserQuestionEntry>();
+  private readonly pendingSubagentQuestions = new Map<string, PendingSubagentQuestionEntry>();
+  private readonly pendingPeerRequests = new Map<string, PendingPeerRequestEntry>();
+  private readonly reportedTerminalRunIds = new Set<string>();
+  private readonly subagentQuestionWaiters = new Set<() => boolean>();
+  private readonly runStateWaiters = new Set<(run: SubagentRun) => void>();
+  private readonly waitingRunIds = new Set<string>();
+  private readonly quotaWaitAborters = new Map<string, () => void>();
+  private readonly pendingProviderSwitches = new Map<
+    string,
+    {
+      provider: ProviderId;
+      model: string;
+      effort: EffortLevel;
+      message: string;
+      attachments?: AttachmentRef[];
+    }
+  >();
+  private readonly listeners = new Set<() => void>();
+
+  constructor(private readonly options: SubagentManagerOptions) {}
+
+  onChange(listener: () => void): () => void {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  }
+
+  getRuns(): SubagentRun[] {
+    return Array.from(this.runs.values()).sort((a, b) => b.startedAt.localeCompare(a.startedAt));
+  }
+
+  getRun(runId: string): SubagentRun | undefined {
+    return this.runs.get(runId);
+  }
+
+  setRunTurnMessageId(runId: string, turnMessageId: string): void {
+    const run = this.runs.get(runId);
+    if (run) {
+      run.turnMessageId = turnMessageId;
+    }
+  }
+
+  isRunWaiting(runId: string): boolean {
+    if (this.waitingRunIds.has(runId)) return true;
+    const run = this.runs.get(runId);
+    if (run && (run.status === 'waiting_approval' || run.status === 'waiting_for_quota')) {
+      return true;
+    }
+    return Array.from(this.pendingUserQuestions.values()).some(
+      (entry) => entry.question.runId === runId,
+    );
+  }
+
+  getPendingApprovals(): ApprovalRequest[] {
+    return Array.from(this.pendingApprovals.values()).map((entry) => entry.request);
+  }
+
+  getPendingUserQuestions(): PendingUserQuestion[] {
+    return Array.from(this.pendingUserQuestions.values()).map((entry) => entry.question);
+  }
+
+  getPendingSubagentQuestions(): PendingSubagentQuestion[] {
+    return Array.from(this.pendingSubagentQuestions.values())
+      .map((entry) => entry.record)
+      .filter((r) => r.status !== 'answered');
+  }
+
+  isRunReported(runId: string): boolean {
+    return this.reportedTerminalRunIds.has(runId);
+  }
+
+  markRunReported(runId: string): void {
+    this.reportedTerminalRunIds.add(runId);
+  }
+
+  listPeers(callerRunId?: string): Array<{
+    runId: string;
+    role: string;
+    provider: ProviderId;
+    model: string;
+    status: SubagentRun['status'];
+    worktreePath?: string;
+    latestStep?: string;
+    currentTodo?: string;
+    todoProgress?: string;
+    taskPreview: string;
+  }> {
+    const caller = callerRunId ? this.runs.get(callerRunId) : undefined;
+    const convId = caller?.conversationId;
+    return this.getRuns()
+      .filter((r) => {
+        if (r.role === 'Orchestrator') return false;
+        if (callerRunId && r.id === callerRunId) return false;
+        if (convId && r.conversationId && r.conversationId !== convId) return false;
+        return true;
+      })
+      .map((r) => {
+        const doneCount = r.todos.filter((t) => t.status === 'completed').length;
+        const activeTodo = r.todos.find((t) => t.status === 'in_progress')?.text;
+        return {
+          runId: r.id,
+          role: r.role,
+          provider: r.provider,
+          model: r.model,
+          status: r.status,
+          worktreePath: r.worktreePath,
+          latestStep: r.latestStep,
+          currentTodo: activeTodo,
+          todoProgress: r.todos.length > 0 ? `${doneCount}/${r.todos.length}` : undefined,
+          taskPreview: r.prompt.replace(/\s+/g, ' ').trim().slice(0, 180),
+        };
+      });
+  }
+
+  updateSubagentTodos(
+    runId: string,
+    todos: SubagentTodoItem[],
+  ): {
+    runId: string;
+    total: number;
+    completed: number;
+    inProgress?: string;
+    blocked: number;
+    todos: SubagentTodoItem[];
+  } {
+    const run = this.runs.get(runId);
+    if (!run) {
+      throw new Error(`Subagent run not found: ${runId}`);
+    }
+    run.todos = todos.map((item, idx) => ({
+      id: item.id || `todo-${idx + 1}`,
+      text: item.text.trim(),
+      status: item.status,
+    }));
+    const completed = run.todos.filter((t) => t.status === 'completed').length;
+    const blocked = run.todos.filter((t) => t.status === 'blocked').length;
+    const active = run.todos.find((t) => t.status === 'in_progress');
+    if (run.status === 'running') {
+      if (active) {
+        run.latestStep = `☑ [${completed}/${run.todos.length}] ${active.text.slice(0, 80)}`;
+      } else if (run.todos.length > 0) {
+        run.latestStep = `☑ [${completed}/${run.todos.length}] checklist updated`;
+      }
+    }
+    this.emit();
+    return {
+      runId,
+      total: run.todos.length,
+      completed,
+      inProgress: active?.text,
+      blocked,
+      todos: run.todos,
+    };
+  }
+
+  async messagePeer(params: {
+    fromRunId: string;
+    targetRunId?: string;
+    targetRole?: string;
+    message: string;
+    expectReply?: boolean;
+    timeoutSec?: number;
+  }): Promise<{
+    delivered: boolean;
+    answered?: boolean;
+    targetRunId: string;
+    targetRole: string;
+    deliveryStatus?: LiveUpdateRecord['status'];
+    reply?: string;
+    reason?: string;
+    error?: string;
+  }> {
+    const sender = this.runs.get(params.fromRunId);
+    const senderRole = sender?.role ?? 'Subagent';
+    const peers = this.getRuns().filter(
+      (r) =>
+        r.role !== 'Orchestrator' &&
+        r.id !== params.fromRunId &&
+        (!sender?.conversationId || !r.conversationId || r.conversationId === sender.conversationId),
+    );
+
+    let target: SubagentRun | undefined;
+    if (params.targetRunId) {
+      target = this.runs.get(params.targetRunId);
+      if (target && (target.role === 'Orchestrator' || target.id === params.fromRunId)) {
+        throw new Error('message_peer can only target another sibling subagent, not yourself or the Orchestrator.');
+      }
+    } else if (params.targetRole) {
+      const needle = params.targetRole.trim().toLowerCase();
+      const isLive = (r: SubagentRun) =>
+        r.status === 'running' ||
+        r.status === 'queued' ||
+        r.status === 'waiting_approval' ||
+        r.status === 'waiting_for_quota';
+      const sorted = [...peers].sort((a, b) => Number(isLive(b)) - Number(isLive(a)));
+      target =
+        sorted.find((r) => r.role.toLowerCase() === needle) ??
+        sorted.find((r) => r.role.toLowerCase().includes(needle));
+    }
+
+    if (!target) {
+      throw new Error(
+        `No matching sibling subagent found for ${params.targetRunId ?? params.targetRole ?? '(unspecified target)'}. Call list_peers first to inspect available sibling runIds and roles.`,
+      );
+    }
+
+    if (!params.expectReply) {
+      const formatted = `[PEER MESSAGE from ${senderRole} (runId=${params.fromRunId})]\n${params.message}`;
+      const rec = await this.updateSubagent({
+        runId: target.id,
+        message: formatted,
+        mode: 'steer',
+        source: 'peer',
+      });
+      return {
+        delivered: rec.status !== 'failed',
+        targetRunId: target.id,
+        targetRole: target.role,
+        deliveryStatus: rec.status,
+        error: rec.error,
+      };
+    }
+
+    const requestId = `peer-${Date.now().toString(36)}-${crypto.randomBytes(3).toString('hex')}`;
+    const formatted = [
+      `[PEER QUESTION from ${senderRole} (runId=${params.fromRunId}, requestId=${requestId})]`,
+      params.message,
+      '',
+      `Respond directly to ${senderRole} by calling \`reply_to_peer\` with requestId="${requestId}" and your answer. Do NOT escalate to the Orchestrator unless a user or top-level architectural decision is required.`,
+    ].join('\n');
+
+    const timeoutMs = Math.max(10, params.timeoutSec ?? 180) * 1000;
+    const waitPromise = new Promise<{
+      delivered: boolean;
+      answered: boolean;
+      targetRunId: string;
+      targetRole: string;
+      reply?: string;
+      reason?: string;
+    }>((resolve) => {
+      const timer = setTimeout(() => {
+        if (!this.pendingPeerRequests.delete(requestId)) return;
+        resolve({
+          delivered: true,
+          answered: false,
+          targetRunId: target.id,
+          targetRole: target.role,
+          reason: `Peer "${target.role}" did not reply within ${Math.round(timeoutMs / 1000)}s.`,
+        });
+      }, timeoutMs);
+
+      this.pendingPeerRequests.set(requestId, {
+        requestId,
+        fromRunId: params.fromRunId,
+        toRunId: target.id,
+        resolve: (res) => {
+          clearTimeout(timer);
+          resolve(res);
+        },
+      });
+    });
+
+    const rec = await this.updateSubagent({
+      runId: target.id,
+      message: formatted,
+      mode: 'steer',
+      source: 'peer',
+    });
+
+    if (rec.status === 'failed') {
+      this.pendingPeerRequests.delete(requestId);
+      return {
+        delivered: false,
+        answered: false,
+        targetRunId: target.id,
+        targetRole: target.role,
+        deliveryStatus: rec.status,
+        error: rec.error,
+      };
+    }
+
+    if (sender && sender.status === 'running') {
+      sender.latestStep = `Waiting for peer ${target.role}…`;
+      this.emit();
+    }
+
+    const result = await waitPromise;
+    if (sender && sender.status === 'running') {
+      sender.latestStep = result.answered
+        ? `Received reply from ${target.role} — continuing…`
+        : `Peer ${target.role} did not reply — continuing…`;
+      this.emit();
+    }
+    return { ...result, deliveryStatus: rec.status };
+  }
+
+  replyToPeer(
+    requestId: string,
+    reply: string,
+    responderRunId: string,
+  ): { replied: boolean; requestId: string; toRunId: string; toRole: string } {
+    const entry = this.pendingPeerRequests.get(requestId);
+    if (!entry) {
+      throw new Error(`No pending peer question found with requestId "${requestId}".`);
+    }
+    this.pendingPeerRequests.delete(requestId);
+    const responder = this.runs.get(responderRunId);
+    const requester = this.runs.get(entry.fromRunId);
+    entry.resolve({
+      delivered: true,
+      answered: true,
+      targetRunId: responderRunId,
+      targetRole: responder?.role ?? 'Subagent',
+      reply,
+    });
+    this.emit();
+    return {
+      replied: true,
+      requestId,
+      toRunId: entry.fromRunId,
+      toRole: requester?.role ?? 'Subagent',
+    };
+  }
+
+  async askUser(params: {
+    runId: string;
+    title?: string;
+    questions: UserQuestionItem[];
+    relayToSubagentQuestionId?: string;
+  }): Promise<{
+    questionId: string;
+    answers: Array<{
+      itemId: string;
+      question: string;
+      selectedOptions: string[];
+      customAnswer?: string;
+      summary: string;
+    }>;
+  }> {
+    const run = this.runs.get(params.runId);
+    const id = `q-${Date.now().toString(36)}-${crypto.randomBytes(3).toString('hex')}`;
+
+    let forwardedFromSubagent: PendingUserQuestion['forwardedFromSubagent'];
+    if (params.relayToSubagentQuestionId) {
+      const subEntry = this.pendingSubagentQuestions.get(params.relayToSubagentQuestionId);
+      if (subEntry) {
+        subEntry.record.status = 'escalated_to_user';
+        const subRun = this.runs.get(subEntry.record.runId);
+        if (subRun && subRun.status === 'running') {
+          subRun.latestStep = 'Waiting for your answer (via Orchestrator)…';
+        }
+        forwardedFromSubagent = {
+          questionId: subEntry.record.id,
+          runId: subEntry.record.runId,
+          role: subEntry.record.role,
+          provider: subEntry.record.provider,
+          model: subEntry.record.model,
+        };
+      }
+    }
+
+    const normalizedQuestions: UserQuestionItem[] = params.questions.map((q, idx) => ({
+      id: q.id || `item-${idx + 1}`,
+      question: q.question,
+      options: q.options ?? [],
+      allowMultiple: q.allowMultiple,
+    }));
+
+    const question: PendingUserQuestion = {
+      id,
+      runId: params.runId,
+      role: run?.role ?? 'Orchestrator',
+      provider: run?.provider ?? 'codex',
+      model: run?.model ?? 'unknown',
+      title: params.title,
+      questions: normalizedQuestions,
+      forwardedFromSubagent,
+      createdAt: new Date().toISOString(),
+    };
+
+    if (run) {
+      run.latestStep = '❓ Waiting for your answer…';
+    }
+
+    const rawAnswers = await new Promise<UserQuestionAnswerInput[]>((resolve, reject) => {
+      this.pendingUserQuestions.set(id, {
+        question,
+        relayToSubagentQuestionId: params.relayToSubagentQuestionId,
+        resolve,
+        reject,
+      });
+      this.emit();
+    });
+
+    if (run && run.status === 'running') {
+      run.latestStep = 'Processing your answer…';
+      this.emit();
+    }
+
+    const formatted = normalizedQuestions.map((item) => {
+      const ans = rawAnswers.find((a) => a.itemId === item.id);
+      const selected = ans?.selectedOptions ?? [];
+      const custom = ans?.customAnswer?.trim();
+      const parts = [...selected];
+      if (custom) parts.push(custom);
+      return {
+        itemId: item.id,
+        question: item.question,
+        selectedOptions: selected,
+        customAnswer: custom || undefined,
+        summary: parts.join(' | ') || '(no answer provided)',
+      };
+    });
+
+    if (params.relayToSubagentQuestionId) {
+      const combined = formatted.map((f) => f.summary).join('\n');
+      this.answerSubagentQuestion(params.relayToSubagentQuestionId, combined, 'user');
+    }
+
+    return { questionId: id, answers: formatted };
+  }
+
+  answerUserQuestion(questionId: string, answers: UserQuestionAnswerInput[]): boolean {
+    const entry = this.pendingUserQuestions.get(questionId);
+    if (!entry) return false;
+    this.pendingUserQuestions.delete(questionId);
+    entry.resolve(answers);
+    this.emit();
+    return true;
+  }
+
+  async askCoordinator(params: {
+    runId: string;
+    question: string;
+    context?: string;
+    options?: UserQuestionOption[];
+  }): Promise<{ answeredBy: 'coordinator' | 'user'; answer: string }> {
+    const run = this.runs.get(params.runId);
+    const parentRunId = run?.parentRunId;
+
+    const id = `sq-${Date.now().toString(36)}-${crypto.randomBytes(3).toString('hex')}`;
+    const record: PendingSubagentQuestion = {
+      id,
+      runId: params.runId,
+      parentRunId,
+      role: run?.role ?? 'Subagent',
+      provider: run?.provider ?? 'codex',
+      model: run?.model ?? 'unknown',
+      question: params.question,
+      context: params.context,
+      options: params.options ?? [],
+      status: 'waiting_coordinator',
+      createdAt: new Date().toISOString(),
+    };
+
+    if (run) {
+      run.latestStep = 'Waiting for Orchestrator…';
+    }
+
+    const resultPromise = new Promise<{ answeredBy: 'coordinator' | 'user'; answer: string }>(
+      (resolve, reject) => {
+        this.pendingSubagentQuestions.set(id, { record, resolve, reject });
+        this.emit();
+        // Wake up any orchestrator currently blocked in waitForSubagents.
+        for (const wake of this.subagentQuestionWaiters) {
+          wake();
+        }
+        this.options.onSubagentQuestion?.(record);
+      },
+    );
+
+    const res = await resultPromise;
+    if (run && run.status === 'running') {
+      run.latestStep = `Received answer from ${res.answeredBy === 'coordinator' ? 'Orchestrator' : 'user'} — continuing…`;
+      this.emit();
+    }
+    return res;
+  }
+
+  answerSubagentQuestion(
+    questionId: string,
+    answer: string,
+    answeredBy: 'coordinator' | 'user' = 'coordinator',
+  ): boolean {
+    const entry = this.pendingSubagentQuestions.get(questionId);
+    if (!entry) return false;
+    entry.record.status = 'answered';
+    entry.record.answer = answer;
+    entry.record.answeredBy = answeredBy;
+    this.pendingSubagentQuestions.delete(questionId);
+    entry.resolve({ answeredBy, answer });
+    this.emit();
+    return true;
+  }
+
+  failSubagentQuestion(questionId: string, reason: string): boolean {
+    const entry = this.pendingSubagentQuestions.get(questionId);
+    if (!entry) return false;
+    this.pendingSubagentQuestions.delete(questionId);
+    entry.reject(new Error(reason));
+    this.emit();
+    return true;
+  }
+
+  async spawnSubagent(
+    req: SpawnSubagentRequest,
+    extra?: { isOrchestrator?: boolean; resumeSessionId?: string; enforcePolicy?: boolean },
+  ): Promise<SubagentRun> {
+    const state = this.options.quotaAggregator.getState();
+    const policy = this.options.getPolicy?.() ?? DEFAULT_ORCHESTRATOR_POLICY;
+    const capPolicy = this.options.getUsageCapPolicy?.() ?? DEFAULT_USAGE_CAP_POLICY;
+    const presets = this.options.getPresets?.() ?? [];
+    if (req.parentRunId && !extra?.isOrchestrator) {
+      this.options.onBeforeChildSpawn?.(req.parentRunId);
+    }
+    const parentRun = req.parentRunId ? this.runs.get(req.parentRunId) : undefined;
+    const orchestratorTarget = extra?.isOrchestrator
+      ? undefined
+      : parentRun?.role === 'Orchestrator'
+        ? { provider: parentRun.provider, model: parentRun.model }
+        : this.options.getOrchestratorTarget?.();
+
+    let effectiveReq = req;
+    let resumeSessionId = extra?.resumeSessionId;
+    let fallbackNotice: string | undefined;
+    let preflightWaitForQuota = false;
+
+    const initialProviderSnap = state.quotas[effectiveReq.provider];
+    const initialModel = state.models.find(
+      (m) => m.provider === effectiveReq.provider && m.id === effectiveReq.model,
+    );
+    const isHardUnavailable =
+      initialProviderSnap &&
+      (initialProviderSnap.availability === 'cli_missing' ||
+        initialProviderSnap.availability === 'unauthenticated');
+    const isQuotaCapped =
+      initialProviderSnap?.availability === 'rate_limited' ||
+      Boolean(initialModel && !initialModel.isAvailable);
+
+    if (isHardUnavailable) {
+      throw new Error(
+        `Provider ${effectiveReq.provider} is currently unavailable: ${initialProviderSnap.unavailableReason ?? initialProviderSnap.availability}`,
+      );
+    }
+
+    if (isQuotaCapped) {
+      const capReason =
+        initialModel?.unavailableReason ??
+        initialProviderSnap?.unavailableReason ??
+        'usage cap reached';
+
+      if (capPolicy.behavior === 'fallback_model') {
+        const fallback = pickFallbackModel({
+          failedProvider: effectiveReq.provider,
+          failedModel: effectiveReq.model,
+          requestedEffort: effectiveReq.effort ?? 'default',
+          capPolicy,
+          orchestratorPolicy: policy,
+          enforcePolicy: Boolean(extra?.enforcePolicy),
+          presets,
+          quotas: state.quotas,
+          models: state.models,
+          orchestratorTarget,
+        });
+        if (!fallback) {
+          throw new Error(
+            `Model ${effectiveReq.provider}/${effectiveReq.model} hit usage cap (${capReason}), and no other available provider/model is free for fallback.`,
+          );
+        }
+        const origLabel = `${effectiveReq.provider}/${effectiveReq.model}`;
+        if (fallback.model.provider !== effectiveReq.provider) {
+          resumeSessionId = undefined;
+        }
+        effectiveReq = {
+          ...effectiveReq,
+          provider: fallback.model.provider,
+          model: fallback.model.id,
+          effort: fallback.effort,
+        };
+        fallbackNotice = `Auto-switched from ${origLabel} to ${fallback.model.displayName} (${fallback.model.provider}) due to usage cap`;
+        this.options.onNotice?.(fallbackNotice);
+      } else if (capPolicy.behavior === 'wait_for_reset') {
+        preflightWaitForQuota = true;
+      } else {
+        throw new Error(
+          `Model ${initialModel?.displayName ?? effectiveReq.model} is currently unavailable: ${capReason}`,
+        );
+      }
+    }
+
+    if (extra?.enforcePolicy) {
+      const activeSubagentCount = activeWorkers(this.runs.values()).length;
+      const check = evaluateSpawnAgainstPolicy({
+        policy,
+        request: effectiveReq,
+        activeSubagentCount,
+        presets,
+        quotas: state.quotas,
+        models: state.models,
+        orchestratorTarget,
+      });
+      if (!check.allowed && !preflightWaitForQuota) {
+        throw new Error(`Orchestrator policy blocked subagent spawn: ${check.reason}`);
+      }
+      if (check.enforcedWorkspaceMode && check.enforcedWorkspaceMode !== effectiveReq.workspaceMode) {
+        effectiveReq = { ...effectiveReq, workspaceMode: check.enforcedWorkspaceMode };
+      }
+    }
+
+    const resolvedModelDesc = state.models.find(
+      (m) => m.provider === effectiveReq.provider && m.id === effectiveReq.model,
+    );
+    const normalizedEffort = resolvedModelDesc
+      ? resolveValidEffort(resolvedModelDesc, effectiveReq.effort ?? 'default')
+      : (effectiveReq.effort ?? 'default');
+    effectiveReq = { ...effectiveReq, effort: normalizedEffort };
+
+    const runId = `run-${Date.now().toString(36)}-${crypto.randomBytes(3).toString('hex')}`;
+    const baseCwd = effectiveReq.cwd || this.options.defaultCwd;
+    let effectiveCwd = baseCwd;
+    let worktreePath: string | undefined;
+
+    if (effectiveReq.workspaceMode === 'worktree' && effectiveReq.permissionMode !== 'read-only') {
+      const wt = await this.options.worktreeManager.createWorktree(baseCwd, runId);
+      if (wt) {
+        effectiveCwd = wt.worktreePath;
+        worktreePath = wt.worktreePath;
+      }
+    }
+
+    const run: SubagentRun = {
+      id: runId,
+      parentRunId: effectiveReq.parentRunId,
+      conversationId: effectiveReq.conversationId ?? parentRun?.conversationId,
+      turnMessageId:
+        parentRun?.role === 'Orchestrator'
+          ? (parentRun.turnMessageId ?? effectiveReq.turnMessageId)
+          : effectiveReq.turnMessageId,
+      role: effectiveReq.role,
+      provider: effectiveReq.provider,
+      model: effectiveReq.model,
+      effort: effectiveReq.effort ?? 'default',
+      permissionMode: effectiveReq.permissionMode ?? 'read-only',
+      workspaceMode: worktreePath ? 'worktree' : 'shared',
+      cwd: effectiveCwd,
+      worktreePath,
+      sessionId: resumeSessionId,
+      status: preflightWaitForQuota ? 'waiting_for_quota' : 'running',
+      prompt: effectiveReq.prompt,
+      attachments: effectiveReq.attachments,
+      startedAt: new Date().toISOString(),
+      outputText: '',
+      thoughtsText: '',
+      latestStep: preflightWaitForQuota
+        ? `⏳ Waiting for ${effectiveReq.provider} quota reset…`
+        : fallbackNotice
+          ? `Switched to ${effectiveReq.provider}/${effectiveReq.model}…`
+          : 'Starting…',
+      fallbackNotice,
+      toolCalls: [],
+      updates: [],
+      todos: (effectiveReq.todos ?? []).map((item, idx) => ({
+        id: item.id || `todo-${idx + 1}`,
+        text: item.text.trim(),
+        status: item.status ?? 'pending',
+      })),
+    };
+
+    this.runs.set(runId, run);
+    this.emit();
+
+    const memoryBriefing = await this.options.memoryManager.buildContextBriefing();
+    const policySummary = extra?.isOrchestrator
+      ? formatPolicyForPrompt(
+          policy,
+          state,
+          presets,
+          effectiveReq.provider,
+          this.runs.values(),
+          effectiveReq.model,
+        )
+      : undefined;
+    const roleHeader = extra?.isOrchestrator
+      ? [
+          'You are the Main Orchestrator of Vexil.',
+          'USER QUESTIONS: Whenever you need clarification or a user decision, use the `ask_user` MCP tool with concise prefilled options (the harness automatically lets the user pick an option or type a custom answer).',
+          'SUBAGENT QUESTIONS: Subagents route all questions to you first via `ask_coordinator` — they are never shown directly to the user. Whenever you receive pending subagent questions (via `wait_for_subagents`, `list_subagent_questions`, or a routed prompt), decide whether to: (1) answer directly via `answer_subagent_question` if you have enough context, (2) investigate or take action first (read files, run tools, check memory, etc.) and then call `answer_subagent_question`, or (3) forward the question to the user via `ask_user` (passing `relayToSubagentQuestionId` to automatically forward the user answer back to the waiting subagent).',
+          ...(policy.allowSubagents
+            ? [
+                'QUOTA EFFICIENCY (EVENT-DRIVEN COORDINATION): You run on a high-effort model, so minimize unnecessary turns. Never poll subagents with short timeouts. Either (a) yield your turn cleanly after spawning/updating long-running subagents — Vexil is event-driven and automatically wakes you when all workers complete, if any worker fails, or if a worker calls `ask_coordinator` — OR (b) call `wait_for_subagents` with `timeoutSec: 0` (pure event wait with no timer polls; pass `waitMode: "any"` if you want to react as soon as the first agent finishes).',
+                'PEER COORDINATION: Sibling subagents can talk directly to each other using `list_peers`, `message_peer`, and `reply_to_peer`. Tell cooperating subagents to resolve routine ownership, handoffs, or shared-resource coordination directly with their peers before escalating to you.',
+                'SUBAGENT CHECKLISTS: When spawning a subagent for a multi-step assignment, you may pass an initial `todos` array to `spawn_subagent` (or let the subagent create and update its own checklist via `update_todo_list`) so the user can see live progress in the subagent view.',
+                'After handling pending subagent questions during a wait, call `wait_for_subagents` (with `timeoutSec: 0`) or yield cleanly if subagents are still running.',
+                'The <orchestrator_policy> block below is the authoritative live policy enforced by the harness (excluding you, the Orchestrator itself). You can also call `list_available_models` at any time for live 5h/weekly quota percentages.',
+              ]
+            : []),
+          policySummary,
+        ]
+          .filter(Boolean)
+          .join('\n')
+      : [
+          `You are a subagent with role "${effectiveReq.role}" running inside Vexil.`,
+          'You have direct access to the `vexil` MCP tools (`update_todo_list`, `list_peers`, `message_peer`, `reply_to_peer`, `web_fetch`, `memory_search`, `memory_read`, `memory_write`, `ask_coordinator`).',
+          run.todos.length > 0
+            ? `PROGRESS CHECKLIST (ASSIGNED BY ORCHESTRATOR):\n${run.todos.map((t, i) => `${i + 1}. [${t.status}] ${t.text}`).join('\n')}\nKeep this checklist up to date via \`update_todo_list\` as you start (\`in_progress\`), finish (\`completed\`), or block (\`blocked\`) steps.`
+            : 'PROGRESS CHECKLIST: For any multi-step task, immediately call `update_todo_list` with 3-8 concise steps, marking your active step `in_progress`, and update statuses as you complete steps (`completed`) or hit blockers (`blocked`) so the subagent list shows live progress.',
+          'PEER COORDINATION (PREFER DIRECT OVER ORCHESTRATOR): Before calling `ask_coordinator` for ownership questions, shared-resource handoffs, file boundaries, or quick status checks with another agent, call `list_peers` and message your sibling subagent directly with `message_peer` (`expectReply: true` to get an immediate direct answer). When you receive a `[PEER QUESTION]` with a `requestId`, answer it promptly via `reply_to_peer` so your peer unblocks immediately without wasting Orchestrator quota.',
+          'WEB ACCESS: If you need external web pages, wikis, docs, or JSON APIs, you can fetch them directly with `web_fetch` (or your native web tools) without waiting on the Orchestrator.',
+          effectiveReq.permissionMode === 'read-only'
+            ? 'PERMISSION SCOPE: read-only — do not modify repository files; you may read files, fetch web resources, and save shared memory notes.'
+            : '',
+          'Only call `ask_coordinator` when sibling peers cannot resolve the blocker and a coordinator or user decision is genuinely needed.',
+          'Leave spawning to the coordinator. If another provider could help with a specialized follow-up or independent verification, include a concrete handoff in your result.',
+          'Persist important findings or handoff notes via `memory_write` so agents on other providers can use them.',
+          'If you receive a `[LIVE UPDATE]` or `[PEER MESSAGE]` while working, incorporate the new information immediately.',
+        ]
+          .filter(Boolean)
+          .join('\n');
+
+    const fullSystemPrompt = [roleHeader, effectiveReq.systemPrompt, memoryBriefing]
+      .filter((part): part is string => Boolean(part && part.trim().length > 0))
+      .join('\n\n');
+
+    // On resumed orchestrator turns, providers do not re-apply developer/system instructions,
+    // so prepend the live <orchestrator_policy> block to ensure policy edits take effect immediately.
+    const attachmentsBlock = formatAttachmentsBlock(effectiveReq.attachments);
+    const promptWithAttachments = attachmentsBlock
+      ? `${attachmentsBlock}\n\n${effectiveReq.prompt}`
+      : effectiveReq.prompt;
+
+    const effectivePrompt =
+      extra?.isOrchestrator && resumeSessionId && policySummary
+        ? `${policySummary}\n\n[USER MESSAGE]\n${promptWithAttachments}`
+        : promptWithAttachments;
+
+    const addDirs = mergeAddDirs(
+      this.options.memoryManager.getAllActiveDirs(),
+      effectiveReq.attachments,
+      effectiveCwd,
+    );
+
+    const completionPromise = this.executeRunLifecycle({
+      run,
+      initialPrompt: effectivePrompt,
+      basePromptWithAttachments: promptWithAttachments,
+      systemPrompt: fullSystemPrompt,
+      addDirs,
+      attachments: effectiveReq.attachments,
+      isOrchestrator: Boolean(extra?.isOrchestrator),
+      enforcePolicy: Boolean(extra?.enforcePolicy),
+      preflightWaitForQuota,
+      policy,
+      presets,
+    });
+
+    this.completionPromises.set(runId, completionPromise);
+    return run;
+  }
+
+  private async executeRunLifecycle(ctx: {
+    run: SubagentRun;
+    initialPrompt: string;
+    basePromptWithAttachments: string;
+    systemPrompt: string;
+    addDirs: string[];
+    attachments?: AttachmentRef[];
+    isOrchestrator: boolean;
+    enforcePolicy: boolean;
+    preflightWaitForQuota: boolean;
+    policy: OrchestratorPolicy;
+    presets: SubagentPreset[];
+  }): Promise<SubagentRun> {
+    const { run } = ctx;
+    let promptToSend = ctx.initialPrompt;
+    let resumeId = run.sessionId;
+    let fallbackHops = 0;
+    let quotaWaits = 0;
+
+    if (ctx.preflightWaitForQuota) {
+      const capPolicy = this.options.getUsageCapPolicy?.() ?? DEFAULT_USAGE_CAP_POLICY;
+      const resumed = await this.waitForQuotaReset(run, capPolicy.maxWaitMinutes);
+      if (!resumed) {
+        return run;
+      }
+      quotaWaits += 1;
+    }
+
+    const consumePendingProviderSwitch = (): boolean => {
+      const pending = this.pendingProviderSwitches.get(run.id);
+      if (!pending) return false;
+      this.pendingProviderSwitches.delete(run.id);
+      const prevLabel = `${run.provider}/${run.model}`;
+      const changedProvider = pending.provider !== run.provider;
+      run.provider = pending.provider;
+      run.model = pending.model;
+      run.effort = pending.effort;
+      run.error = undefined;
+      run.status = 'running';
+      if (changedProvider) {
+        run.sessionId = undefined;
+        resumeId = undefined;
+      }
+      if (pending.attachments && pending.attachments.length > 0) {
+        ctx.attachments = [...(ctx.attachments ?? []), ...pending.attachments];
+        ctx.addDirs = mergeAddDirs(ctx.addDirs, pending.attachments, run.cwd);
+      }
+      run.fallbackNotice = `Switched from ${prevLabel} to ${run.provider}/${run.model}`;
+      run.latestStep = `Switched to ${run.provider}/${run.model}…`;
+      promptToSend = `[PROVIDER/MODEL SWITCH HANDOFF]\nYou are taking over this task from ${prevLabel}. Continue seamlessly from the progress so far and incorporate the live update below.\n\nOriginal task:\n${ctx.basePromptWithAttachments}${
+        run.outputText.trim().length > 0
+          ? `\n\nProgress produced so far:\n${run.outputText.slice(-3000)}`
+          : ''
+      }\n\n[LIVE UPDATE]\n${pending.message}`;
+      this.emit();
+      return true;
+    };
+
+    while (true) {
+      if (run.status === 'cancelled') {
+        return run;
+      }
+
+      consumePendingProviderSwitch();
+
+      const mcpInfo = this.options.getMcpBridgeInfo?.();
+      const adapter = this.options.adapters[run.provider];
+      const onEvent = (event: StreamedRunEvent): void => {
+        this.handleStreamEvent(run.id, event);
+      };
+
+      try {
+        const handle = await adapter.startRun({
+          runId: run.id,
+          model: run.model,
+          effort: run.effort,
+          prompt: promptToSend,
+          systemPrompt: ctx.systemPrompt,
+          cwd: run.cwd,
+          addDirs: ctx.addDirs,
+          attachments: ctx.attachments,
+          permissionMode: run.permissionMode,
+          resumeSessionId: resumeId,
+          mcpServerScriptPath: mcpInfo?.scriptPath,
+          mcpServerEnv: mcpInfo
+            ? {
+                DROMMEDHAR_CONTROL_URL: mcpInfo.controlUrl,
+                DROMMEDHAR_CONTROL_TOKEN: mcpInfo.controlToken,
+                DROMMEDHAR_RUN_ID: run.id,
+                DROMMEDHAR_PROVIDER: run.provider,
+                DROMMEDHAR_MODEL: run.model,
+                DROMMEDHAR_IS_ORCHESTRATOR: ctx.isOrchestrator ? '1' : '0',
+                DROMMEDHAR_ALLOW_ORCHESTRATION:
+                  ctx.isOrchestrator && ctx.policy.allowSubagents ? '1' : '0',
+              }
+            : undefined,
+          onEvent,
+        });
+
+        this.handles.set(run.id, handle);
+        const res = await handle.waitForCompletion();
+        this.handles.delete(run.id);
+
+        if (consumePendingProviderSwitch()) {
+          continue;
+        }
+
+        if (res.sessionId) run.sessionId = res.sessionId;
+        if (!run.outputText && res.outputText) {
+          run.outputText = res.outputText;
+        }
+
+        // Check if the run silently ended with a mid-run rate-limit error event
+        if (run.error && isRateLimitErrorMessage(run.error)) {
+          throw new Error(run.error);
+        }
+
+        if (run.status === 'running' || run.status === 'waiting_approval') {
+          run.status = 'completed';
+          run.latestStep = 'Completed';
+        }
+        run.finishedAt = new Date().toISOString();
+        if (run.worktreePath) {
+          run.changedFiles = await this.options.worktreeManager.getChangedFiles(run.worktreePath);
+        }
+        this.markPendingUpdatesAcknowledged(run);
+        this.notifyRunTerminal(run);
+        this.emit();
+        return run;
+      } catch (err: unknown) {
+        this.handles.delete(run.id);
+        if (consumePendingProviderSwitch()) {
+          continue;
+        }
+        if (this.runs.get(run.id)?.status === 'cancelled') {
+          return run;
+        }
+
+        const errMessage = err instanceof Error ? err.message : String(err);
+        const capPolicy = this.options.getUsageCapPolicy?.() ?? DEFAULT_USAGE_CAP_POLICY;
+
+        if (isRateLimitErrorMessage(errMessage) && capPolicy.behavior !== 'fail') {
+          try {
+            await this.options.quotaAggregator.refreshAll({ allowProbe: false });
+          } catch {
+            // Keep existing quota state if refresh fails transiently
+          }
+
+          if (capPolicy.behavior === 'fallback_model' && fallbackHops < 2) {
+            const latestState = this.options.quotaAggregator.getState();
+            const fallback = pickFallbackModel({
+              failedProvider: run.provider,
+              failedModel: run.model,
+              requestedEffort: run.effort,
+              capPolicy,
+              orchestratorPolicy: ctx.policy,
+              enforcePolicy: ctx.enforcePolicy,
+              presets: ctx.presets,
+              quotas: latestState.quotas,
+              models: latestState.models,
+              orchestratorTarget: ctx.isOrchestrator
+                ? undefined
+                : this.options.getOrchestratorTarget?.(),
+            });
+            if (fallback) {
+              fallbackHops += 1;
+              const prevLabel = `${run.provider}/${run.model}`;
+              const changedProvider = fallback.model.provider !== run.provider;
+              run.provider = fallback.model.provider;
+              run.model = fallback.model.id;
+              run.effort = fallback.effort;
+              run.error = undefined;
+              run.status = 'running';
+              if (changedProvider) {
+                run.sessionId = undefined;
+                resumeId = undefined;
+              }
+              const notice = `Auto-switched from ${prevLabel} to ${fallback.model.displayName} (${fallback.model.provider}) after mid-run usage cap`;
+              run.fallbackNotice = notice;
+              run.latestStep = `Switched to ${fallback.model.displayName} (usage cap)`;
+              this.options.onNotice?.(notice);
+              if (run.outputText.trim().length > 0) {
+                promptToSend = `[HANDOFF AFTER USAGE CAP]\nThe previous model (${prevLabel}) hit its usage cap mid-run. Continue and finish the task seamlessly.\n\nOriginal request:\n${ctx.basePromptWithAttachments}\n\nProgress produced so far:\n${run.outputText.slice(-3000)}`;
+              } else {
+                promptToSend = ctx.basePromptWithAttachments;
+              }
+              this.emit();
+              continue;
+            }
+          }
+
+          if (capPolicy.behavior === 'wait_for_reset' && quotaWaits < 2) {
+            quotaWaits += 1;
+            const resumed = await this.waitForQuotaReset(run, capPolicy.maxWaitMinutes);
+            if (resumed) {
+              run.error = undefined;
+              resumeId = run.sessionId;
+              promptToSend = resumeId
+                ? 'Your previous turn was paused due to a usage limit that has now reset. Please continue and complete the task.'
+                : ctx.basePromptWithAttachments;
+              continue;
+            }
+            return run;
+          }
+        }
+
+        run.status = 'failed';
+        run.error = errMessage;
+        run.latestStep = `✕ ${errMessage.slice(0, 90)}`;
+        run.finishedAt = new Date().toISOString();
+        this.notifyRunTerminal(run);
+        this.emit();
+        return run;
+      }
+    }
+  }
+
+  private async waitForQuotaReset(run: SubagentRun, maxWaitMinutes: number): Promise<boolean> {
+    const deadlineMs = Date.now() + Math.max(1, maxWaitMinutes) * 60_000;
+    const pollIntervalMs = this.options.quotaPollIntervalMs ?? 30_000;
+
+    run.status = 'waiting_for_quota';
+    const updateWaitingLabel = () => {
+      const state = this.options.quotaAggregator.getState();
+      const resetIso = findEarliestResetIso(state.quotas[run.provider], run.model, state.models);
+      if (resetIso) {
+        const diffMin = Math.max(1, Math.ceil((Date.parse(resetIso) - Date.now()) / 60_000));
+        run.latestStep = `⏳ Waiting for ${run.provider} quota reset (~${diffMin}m remaining)…`;
+      } else {
+        run.latestStep = `⏳ Waiting for ${run.provider} quota to become available…`;
+      }
+    };
+    updateWaitingLabel();
+    this.options.onNotice?.(
+      `${run.role} (${run.provider}/${run.model}) hit usage cap — waiting up to ${maxWaitMinutes}m for reset.`,
+    );
+    this.emit();
+
+    while (run.status === 'waiting_for_quota') {
+      const remainingMs = deadlineMs - Date.now();
+      if (remainingMs <= 0) {
+        run.status = 'failed';
+        run.error = `Timed out waiting ${maxWaitMinutes}m for ${run.provider} quota reset.`;
+        run.latestStep = `✕ Timed out waiting for ${run.provider} quota`;
+        run.finishedAt = new Date().toISOString();
+        this.emit();
+        return false;
+      }
+
+      const sleepMs = Math.min(pollIntervalMs, remainingMs);
+      const aborted = await new Promise<boolean>((resolve) => {
+        const timer = setTimeout(() => {
+          this.quotaWaitAborters.delete(run.id);
+          resolve(false);
+        }, sleepMs);
+        this.quotaWaitAborters.set(run.id, () => {
+          clearTimeout(timer);
+          this.quotaWaitAborters.delete(run.id);
+          resolve(true);
+        });
+      });
+
+      if (aborted || run.status !== 'waiting_for_quota') {
+        if (this.pendingProviderSwitches.has(run.id)) {
+          run.status = 'running';
+          return true;
+        }
+        return false;
+      }
+
+      try {
+        await this.options.quotaAggregator.refreshProvider(run.provider, { allowProbe: false });
+      } catch {
+        // Keep waiting until next poll or deadline
+      }
+
+      const state = this.options.quotaAggregator.getState();
+      const snap = state.quotas[run.provider];
+      const modelDesc = state.models.find((m) => m.provider === run.provider && m.id === run.model);
+      const providerReady =
+        snap && (snap.availability === 'available' || snap.availability === 'partially_available');
+      const modelReady = !modelDesc || modelDesc.isAvailable;
+
+      if (providerReady && modelReady) {
+        run.status = 'running';
+        run.latestStep = `Quota restored on ${run.provider} — resuming…`;
+        this.options.onNotice?.(`Quota restored for ${run.provider}/${run.model} — resuming ${run.role}.`);
+        this.emit();
+        return true;
+      }
+
+      updateWaitingLabel();
+      this.emit();
+    }
+
+    return false;
+  }
+
+  async updateSubagent(params: {
+    runId: string;
+    message: string;
+    mode: LiveUpdateMode;
+    source: LiveUpdateSource;
+    newProvider?: ProviderId;
+    newModel?: string;
+    newEffort?: EffortLevel;
+    attachments?: AttachmentRef[];
+    enforcePolicy?: boolean;
+  }): Promise<LiveUpdateRecord> {
+    const run = this.runs.get(params.runId);
+    if (!run) {
+      throw new Error(`Subagent run not found: ${params.runId}`);
+    }
+
+    const latestState = this.options.quotaAggregator.getState();
+    let targetProvider: ProviderId = params.newProvider ?? run.provider;
+    const targetModel: string = params.newModel ?? run.model;
+
+    // Auto-resolve provider if caller passed a model ID belonging to another provider
+    if (params.newModel && !params.newProvider) {
+      const sameProviderMatch = latestState.models.find(
+        (m) => m.provider === run.provider && m.id === params.newModel,
+      );
+      if (!sameProviderMatch) {
+        const otherProviderMatch = latestState.models.find((m) => m.id === params.newModel);
+        if (otherProviderMatch) {
+          targetProvider = otherProviderMatch.provider;
+        }
+      }
+    }
+
+    const targetModelDesc = latestState.models.find(
+      (m) => m.provider === targetProvider && m.id === targetModel,
+    );
+    const requestedEffort = params.newEffort ?? (params.newModel ? targetModelDesc?.defaultEffort ?? run.effort : run.effort);
+    const normalizedNewEffort: EffortLevel | undefined =
+      params.newEffort !== undefined || params.newModel !== undefined || targetProvider !== run.provider
+        ? targetModelDesc
+          ? resolveValidEffort(targetModelDesc, requestedEffort)
+          : requestedEffort
+        : undefined;
+
+    if (params.enforcePolicy) {
+      const policy = this.options.getPolicy?.() ?? DEFAULT_ORCHESTRATOR_POLICY;
+      const presets = this.options.getPresets?.() ?? [];
+      if (params.newModel || targetProvider !== run.provider) {
+        const modelCheck = isModelAllowedByPolicy(policy, targetProvider, targetModel, presets);
+        if (!modelCheck.allowed) {
+          throw new Error(`Orchestrator policy blocked model switch: ${modelCheck.reason}`);
+        }
+      }
+      if (normalizedNewEffort && !isEffortAllowedByPolicy(normalizedNewEffort, policy.maxEffort)) {
+        throw new Error(
+          `Orchestrator policy blocked effort "${normalizedNewEffort}" (maxEffort is "${policy.maxEffort}").`,
+        );
+      }
+    }
+
+    const record: LiveUpdateRecord = {
+      updateId: `upd-${Date.now().toString(36)}-${crypto.randomBytes(2).toString('hex')}`,
+      runId: params.runId,
+      message: params.message,
+      mode: params.mode,
+      source: params.source,
+      status: 'queued',
+      requestedAt: new Date().toISOString(),
+      newModel: params.newModel,
+      newEffort: normalizedNewEffort,
+      attachments: params.attachments,
+    };
+
+    run.updates.push(record);
+    this.emit();
+
+    const attBlock = formatAttachmentsBlock(params.attachments);
+    const fullUpdateMessage = attBlock ? `${attBlock}\n\n${params.message}` : params.message;
+    const isCrossProviderSwitch = targetProvider !== run.provider;
+
+    // Cross-provider switch while running or waiting_for_quota: swap provider seamlessly in-place.
+    if (isCrossProviderSwitch && (this.handles.has(params.runId) || run.status === 'waiting_for_quota')) {
+      this.pendingProviderSwitches.set(run.id, {
+        provider: targetProvider,
+        model: targetModel,
+        effort: normalizedNewEffort ?? targetModelDesc?.defaultEffort ?? 'default',
+        message: fullUpdateMessage,
+        attachments: params.attachments,
+      });
+
+      const abortWait = this.quotaWaitAborters.get(run.id);
+      if (abortWait) {
+        abortWait();
+      }
+      const existingHandle = this.handles.get(params.runId);
+      if (existingHandle) {
+        await existingHandle.cancel();
+      }
+      record.status = 'interrupted_and_resumed';
+      record.deliveredAt = new Date().toISOString();
+      this.emit();
+      return record;
+    }
+
+    const handle = this.handles.get(params.runId);
+    if (handle) {
+      try {
+        const delivery = await handle.sendLiveUpdate({
+          message: fullUpdateMessage,
+          mode: params.mode,
+          newModel: params.newModel,
+          newEffort: normalizedNewEffort,
+          attachments: params.attachments,
+        });
+        record.status = delivery;
+        record.deliveredAt = new Date().toISOString();
+        if (params.newModel) run.model = params.newModel;
+        if (normalizedNewEffort) run.effort = normalizedNewEffort;
+        this.emit();
+        return record;
+      } catch (err: unknown) {
+        record.status = 'failed';
+        record.error = err instanceof Error ? err.message : String(err);
+        this.emit();
+        return record;
+      }
+    }
+
+    if (run.status === 'waiting_for_quota') {
+      record.status = 'failed';
+      record.error = `${run.role} is paused waiting for ${run.provider} quota reset and cannot accept live updates until it resumes.`;
+      this.emit();
+      return record;
+    }
+
+    if (run.status === 'cancelled' || run.status === 'failed') {
+      record.status = 'failed';
+      record.error = `${run.role} already ${run.status} before the update could be delivered.`;
+      this.emit();
+      return record;
+    }
+
+    // If the subagent already finished, seamlessly resume (same provider) or hand off (cross-provider)!
+    if (run.sessionId || isCrossProviderSwitch) {
+      try {
+        const prevLabel = `${run.provider}/${run.model}`;
+        run.status = 'running';
+        run.finishedAt = undefined;
+        run.provider = targetProvider;
+        run.model = targetModel;
+        if (normalizedNewEffort) run.effort = normalizedNewEffort;
+        if (isCrossProviderSwitch) {
+          run.sessionId = undefined;
+          run.fallbackNotice = `Switched from ${prevLabel} to ${run.provider}/${run.model}`;
+        }
+        this.emit();
+
+        const adapter = this.options.adapters[run.provider];
+        const mcpInfo = this.options.getMcpBridgeInfo?.();
+        const resumePrompt = isCrossProviderSwitch
+          ? `[PROVIDER/MODEL SWITCH HANDOFF]\nYou are continuing this task previously handled by ${prevLabel}.\n\nOriginal task:\n${run.prompt}${
+              run.outputText.trim().length > 0
+                ? `\n\nPrevious output:\n${run.outputText.slice(-3000)}`
+                : ''
+            }\n\n[LIVE UPDATE]\n${fullUpdateMessage}`
+          : `[LIVE UPDATE]\n${fullUpdateMessage}`;
+        const resumedHandle = await adapter.startRun({
+          runId: run.id,
+          model: run.model,
+          effort: run.effort,
+          prompt: resumePrompt,
+          cwd: run.cwd,
+          addDirs: mergeAddDirs(
+            this.options.memoryManager.getAllActiveDirs(),
+            params.attachments,
+            run.cwd,
+          ),
+          attachments: params.attachments,
+          permissionMode: run.permissionMode,
+          resumeSessionId: isCrossProviderSwitch ? undefined : run.sessionId,
+          mcpServerScriptPath: mcpInfo?.scriptPath,
+          mcpServerEnv: mcpInfo
+            ? {
+                DROMMEDHAR_CONTROL_URL: mcpInfo.controlUrl,
+                DROMMEDHAR_CONTROL_TOKEN: mcpInfo.controlToken,
+                DROMMEDHAR_RUN_ID: run.id,
+                DROMMEDHAR_PROVIDER: run.provider,
+                DROMMEDHAR_MODEL: run.model,
+                DROMMEDHAR_IS_ORCHESTRATOR: run.role === 'Orchestrator' ? '1' : '0',
+                DROMMEDHAR_ALLOW_ORCHESTRATION: '0',
+              }
+            : undefined,
+          onEvent: (event) => this.handleStreamEvent(run.id, event),
+        });
+
+        this.handles.set(run.id, resumedHandle);
+        record.status = 'delivered_next_turn';
+        record.deliveredAt = new Date().toISOString();
+        this.emit();
+
+        const completionPromise = resumedHandle.waitForCompletion().then(async (res) => {
+          run.status = 'completed';
+          run.finishedAt = new Date().toISOString();
+          if (res.sessionId) run.sessionId = res.sessionId;
+          if (run.worktreePath) {
+            run.changedFiles = await this.options.worktreeManager.getChangedFiles(run.worktreePath);
+          }
+          this.markPendingUpdatesAcknowledged(run);
+          this.handles.delete(run.id);
+          this.notifyRunTerminal(run);
+          this.emit();
+          return run;
+        });
+        this.completionPromises.set(run.id, completionPromise);
+        return record;
+      } catch (err: unknown) {
+        record.status = 'failed';
+        record.error = err instanceof Error ? err.message : String(err);
+        run.status = 'failed';
+        this.emit();
+        return record;
+      }
+    }
+
+    record.status = 'failed';
+    record.error = 'Subagent is not running and has no resumable session ID.';
+    this.emit();
+    return record;
+  }
+
+  async broadcastUpdate(params: {
+    runIds: 'all_running' | string[];
+    message: string;
+    mode: LiveUpdateMode;
+    source: LiveUpdateSource;
+  }): Promise<LiveUpdateRecord[]> {
+    const targetIds =
+      params.runIds === 'all_running'
+        ? Array.from(this.runs.values())
+            .filter((r) => r.status === 'running' || r.status === 'waiting_approval')
+            .map((r) => r.id)
+        : params.runIds;
+
+    return Promise.all(
+      targetIds.map((runId) =>
+        this.updateSubagent({
+          runId,
+          message: params.message,
+          mode: params.mode,
+          source: params.source,
+        }),
+      ),
+    );
+  }
+
+  async waitForCompletion(runId: string): Promise<void> {
+    await this.completionPromises.get(runId);
+  }
+
+  async waitForSubagents(
+    runIds: readonly string[],
+    timeoutSec = 0,
+    options?: {
+      wakeOnSubagentQuestion?: boolean;
+      wakeOnFailure?: boolean;
+      waitMode?: 'all' | 'any';
+      callerRunId?: string;
+    },
+  ): Promise<{
+    wokeForSubagentQuestions: boolean;
+    wakeReason: 'completed' | 'any_finished' | 'failure' | 'question' | 'timeout';
+    pendingSubagentQuestions: PendingSubagentQuestion[];
+    runs: Array<{
+      runId: string;
+      role: string;
+      provider: ProviderId;
+      model: string;
+      effort: EffortLevel;
+      status: SubagentRun['status'];
+      outputText: string;
+      changedFiles?: string[];
+      error?: string;
+    }>;
+  }> {
+    const waitMode = options?.waitMode ?? 'all';
+    const wakeOnFailure = options?.wakeOnFailure ?? true;
+    const watchedIds = new Set(runIds);
+    const isTerminal = (status: SubagentRun['status']) =>
+      status === 'completed' || status === 'failed' || status === 'cancelled';
+
+    const relevantPendingQuestions = () =>
+      this.getPendingSubagentQuestions().filter((q) => q.status === 'waiting_coordinator');
+
+    const buildResult = (
+      wakeReason: 'completed' | 'any_finished' | 'failure' | 'question' | 'timeout',
+    ) => {
+      const matchedRuns = runIds
+        .map((id) => this.runs.get(id))
+        .filter((r): r is SubagentRun => r !== undefined);
+      for (const r of matchedRuns) {
+        if (isTerminal(r.status)) {
+          this.reportedTerminalRunIds.add(r.id);
+        }
+      }
+      return {
+        wokeForSubagentQuestions: wakeReason === 'question',
+        wakeReason,
+        pendingSubagentQuestions: relevantPendingQuestions(),
+        runs: matchedRuns.map((r) => ({
+          runId: r.id,
+          role: r.role,
+          provider: r.provider,
+          model: r.model,
+          effort: r.effort,
+          status: r.status,
+          outputText: r.outputText,
+          changedFiles: r.changedFiles,
+          error: r.error,
+        })),
+      };
+    };
+
+    if (options?.wakeOnSubagentQuestion && relevantPendingQuestions().length > 0) {
+      return buildResult('question');
+    }
+
+    const existingWatched = runIds
+      .map((id) => this.runs.get(id))
+      .filter((r): r is SubagentRun => r !== undefined);
+
+    if (existingWatched.every((r) => isTerminal(r.status))) {
+      return buildResult('completed');
+    }
+
+    if (waitMode === 'any' && existingWatched.some((r) => isTerminal(r.status))) {
+      const hasFailure = existingWatched.some((r) => r.status === 'failed');
+      return buildResult(hasFailure ? 'failure' : 'any_finished');
+    }
+
+    if (wakeOnFailure && existingWatched.some((r) => r.status === 'failed')) {
+      return buildResult('failure');
+    }
+
+    type WakeReason = 'completed' | 'any_finished' | 'failure' | 'question' | 'timeout';
+    const racers: Array<Promise<WakeReason>> = [];
+    const cleanups: Array<() => void> = [];
+
+    const runEventPromise = new Promise<WakeReason>((resolve) => {
+      const onTerminal = (changedRun: SubagentRun) => {
+        if (!watchedIds.has(changedRun.id)) return;
+        const current = runIds
+          .map((id) => this.runs.get(id))
+          .filter((r): r is SubagentRun => r !== undefined);
+        if (current.every((r) => isTerminal(r.status))) {
+          resolve(current.some((r) => r.status === 'failed') ? 'failure' : 'completed');
+          return;
+        }
+        if (wakeOnFailure && changedRun.status === 'failed') {
+          resolve('failure');
+          return;
+        }
+        if (waitMode === 'any' && isTerminal(changedRun.status)) {
+          resolve('any_finished');
+        }
+      };
+      this.runStateWaiters.add(onTerminal);
+      cleanups.push(() => this.runStateWaiters.delete(onTerminal));
+    });
+    racers.push(runEventPromise);
+
+    if (timeoutSec > 0) {
+      const timeoutPromise = new Promise<WakeReason>((resolve) => {
+        const timer = setTimeout(() => resolve('timeout'), timeoutSec * 1000);
+        cleanups.push(() => clearTimeout(timer));
+      });
+      racers.push(timeoutPromise);
+    }
+
+    if (options?.wakeOnSubagentQuestion) {
+      const questionWake = new Promise<WakeReason>((resolve) => {
+        const onWake = (): boolean => {
+          if (relevantPendingQuestions().length > 0) {
+            this.subagentQuestionWaiters.delete(onWake);
+            resolve('question');
+            return true;
+          }
+          return false;
+        };
+        this.subagentQuestionWaiters.add(onWake);
+        cleanups.push(() => this.subagentQuestionWaiters.delete(onWake));
+      });
+      racers.push(questionWake);
+    }
+
+    const callerRunId = options?.callerRunId;
+    if (callerRunId) {
+      this.waitingRunIds.add(callerRunId);
+      this.emit();
+    }
+
+    try {
+      const outcome = await Promise.race(racers);
+      return buildResult(outcome);
+    } finally {
+      for (const cleanup of cleanups) {
+        cleanup();
+      }
+      if (callerRunId) {
+        this.waitingRunIds.delete(callerRunId);
+        this.emit();
+      }
+    }
+  }
+
+  private notifyRunTerminal(run: SubagentRun): void {
+    // Unblock any peer subagent waiting for a reply from this run so it never hangs.
+    for (const [reqId, pending] of this.pendingPeerRequests.entries()) {
+      if (pending.toRunId === run.id) {
+        this.pendingPeerRequests.delete(reqId);
+        pending.resolve({
+          delivered: true,
+          answered: false,
+          targetRunId: run.id,
+          targetRole: run.role,
+          reason: `Peer "${run.role}" finished (${run.status}) without sending an explicit reply.`,
+        });
+      }
+    }
+    for (const waiter of Array.from(this.runStateWaiters)) {
+      waiter(run);
+    }
+    if (run.role !== 'Orchestrator') {
+      this.options.onSubagentTerminal?.(run);
+    }
+  }
+
+  async cancelSubagent(runId: string): Promise<void> {
+    this.pendingProviderSwitches.delete(runId);
+    const run = this.runs.get(runId);
+    const abortWait = this.quotaWaitAborters.get(runId);
+    if (abortWait) {
+      abortWait();
+    }
+    const cancelledSubQuestionIds = new Set<string>();
+    for (const [qId, sq] of this.pendingSubagentQuestions.entries()) {
+      if (sq.record.runId === runId) {
+        cancelledSubQuestionIds.add(qId);
+        this.pendingSubagentQuestions.delete(qId);
+        sq.reject(new Error('Subagent was cancelled'));
+      }
+    }
+    for (const [qId, uq] of this.pendingUserQuestions.entries()) {
+      if (
+        uq.question.runId === runId ||
+        (uq.relayToSubagentQuestionId && cancelledSubQuestionIds.has(uq.relayToSubagentQuestionId))
+      ) {
+        if (
+          uq.question.runId === runId &&
+          uq.relayToSubagentQuestionId &&
+          !cancelledSubQuestionIds.has(uq.relayToSubagentQuestionId)
+        ) {
+          const relayed = this.pendingSubagentQuestions.get(uq.relayToSubagentQuestionId);
+          if (relayed && relayed.record.status === 'escalated_to_user') {
+            relayed.record.status = 'waiting_coordinator';
+          }
+        }
+        this.pendingUserQuestions.delete(qId);
+        uq.reject(new Error('Run was cancelled'));
+      }
+    }
+    const handle = this.handles.get(runId);
+    if (handle) {
+      await handle.cancel();
+      this.handles.delete(runId);
+    }
+    if (
+      run &&
+      (run.status === 'running' ||
+        run.status === 'waiting_approval' ||
+        run.status === 'waiting_for_quota')
+    ) {
+      run.status = 'cancelled';
+      run.latestStep = 'Cancelled';
+      run.finishedAt = new Date().toISOString();
+      this.notifyRunTerminal(run);
+      this.emit();
+    }
+  }
+
+  async respondApproval(approvalId: string, approved: boolean): Promise<void> {
+    const entry = this.pendingApprovals.get(approvalId);
+    if (!entry) return;
+    this.pendingApprovals.delete(approvalId);
+    const run = this.runs.get(entry.request.runId);
+    if (run && run.status === 'waiting_approval') {
+      run.status = 'running';
+    }
+    this.emit();
+    await entry.respond(approved);
+  }
+
+  private handleStreamEvent(runId: string, event: StreamedRunEvent): void {
+    const run = this.runs.get(runId);
+    if (!run) return;
+    const isOrchestrator = run.role === 'Orchestrator';
+
+    switch (event.type) {
+      case 'session_init':
+        run.sessionId = event.sessionId;
+        if (run.latestStep === 'Starting…') {
+          run.latestStep = 'Thinking…';
+        }
+        break;
+      case 'text_delta':
+      case 'thought_delta': {
+        const isText = event.type === 'text_delta';
+        const field = isText ? 'outputText' : 'thoughtsText';
+        run[field] += event.text;
+        const step = extractLatestStepLine(run[field]);
+        if (step) run.latestStep = `${isText ? '✍' : '💭'} ${step}`;
+        if (isText) this.markPendingUpdatesAcknowledged(run);
+        if (this.options.onStreamDelta) {
+          this.options.onStreamDelta({
+            runId,
+            isOrchestrator,
+            kind: isText ? 'text' : 'thought',
+            delta: event.text,
+            latestStep: run.latestStep,
+          });
+          return;
+        }
+        break;
+      }
+      case 'tool_start': {
+        run.toolCalls.push(event.toolCall);
+        const display = formatToolCallDisplay(event.toolCall, {
+          resolveRunRole: (id) => this.runs.get(id)?.role,
+        });
+        run.latestStep = display.detail
+          ? `⚙ ${display.label}: ${display.detail.slice(0, 75)}`
+          : `⚙ ${display.label}`;
+        break;
+      }
+      case 'tool_result': {
+        const existing = run.toolCalls.find((t) => t.id === event.toolId);
+        if (existing) {
+          existing.status = event.status;
+          existing.resultPreview = event.resultPreview;
+          existing.finishedAt = new Date().toISOString();
+          const display = formatToolCallDisplay(existing, {
+            resolveRunRole: (id) => this.runs.get(id)?.role,
+          });
+          run.latestStep = `${event.status === 'failed' ? '✕' : '✓'} ${display.label}`;
+        }
+        break;
+      }
+      case 'approval_request':
+        run.status = 'waiting_approval';
+        run.latestStep = `⚠ Waiting approval: ${event.summary.slice(0, 80)}`;
+        this.pendingApprovals.set(event.approvalId, {
+          request: {
+            id: event.approvalId,
+            runId,
+            provider: run.provider,
+            toolName: event.toolName,
+            summary: event.summary,
+            argsPreview: event.argsPreview,
+            createdAt: new Date().toISOString(),
+          },
+          respond: event.respond,
+        });
+        break;
+      case 'error':
+        run.error = event.message;
+        run.latestStep = `✕ ${event.message.slice(0, 90)}`;
+        break;
+      case 'rate_limit_update':
+      case 'turn_completed':
+        break;
+    }
+
+    this.emit();
+  }
+
+  private markPendingUpdatesAcknowledged(run: SubagentRun): void {
+    for (const upd of run.updates) {
+      if (
+        upd.status === 'injected_mid_turn' ||
+        upd.status === 'interrupted_and_resumed' ||
+        upd.status === 'delivered_next_turn'
+      ) {
+        upd.status = 'acknowledged';
+      }
+    }
+  }
+
+  async disposeAll(): Promise<void> {
+    for (const abort of this.quotaWaitAborters.values()) {
+      abort();
+    }
+    this.quotaWaitAborters.clear();
+    for (const q of this.pendingUserQuestions.values()) {
+      q.reject(new Error('Harness disposed'));
+    }
+    this.pendingUserQuestions.clear();
+    for (const sq of this.pendingSubagentQuestions.values()) {
+      sq.reject(new Error('Harness disposed'));
+    }
+    this.pendingSubagentQuestions.clear();
+    for (const pr of this.pendingPeerRequests.values()) {
+      pr.resolve({
+        delivered: false,
+        answered: false,
+        targetRunId: pr.toRunId,
+        targetRole: 'Subagent',
+        reason: 'Harness disposed',
+      });
+    }
+    this.pendingPeerRequests.clear();
+    const ids = Array.from(this.handles.keys());
+    await Promise.all(ids.map((id) => this.cancelSubagent(id)));
+    this.pendingApprovals.clear();
+  }
+
+  private emit(): void {
+    for (const listener of this.listeners) {
+      listener();
+    }
+  }
+}
+
+function formatAttachmentsBlock(attachments?: readonly AttachmentRef[]): string | undefined {
+  if (!attachments || attachments.length === 0) return undefined;
+  const lines = [
+    '<attached_references>',
+    'The user attached the following files/images. Inspect them directly as needed (and pass their paths via `attachments` when delegating to subagents):',
+  ];
+  for (const att of attachments) {
+    const loc = att.lineRange ? `${att.path} (${att.lineRange})` : att.path;
+    const tag =
+      att.kind === 'image'
+        ? `image (${att.mimeType ?? 'image/png'})`
+        : att.kind === 'external_file'
+          ? 'external file'
+          : 'workspace file';
+    lines.push(`- [${tag}] ${att.label}: ${loc}`);
+  }
+  lines.push('</attached_references>');
+  return lines.join('\n');
+}
+
+function mergeAddDirs(
+  baseDirs: readonly string[],
+  attachments: readonly AttachmentRef[] | undefined,
+  cwd: string,
+): string[] {
+  const normalizedCwd = path.resolve(cwd).toLowerCase();
+  const seen = new Set<string>(baseDirs.map((d) => path.resolve(d)));
+
+  for (const att of attachments ?? []) {
+    if (!att.path) continue;
+    const dir = path.dirname(path.resolve(att.path));
+    if (!dir.toLowerCase().startsWith(normalizedCwd)) {
+      seen.add(dir);
+    }
+  }
+  return Array.from(seen);
+}

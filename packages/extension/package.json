@@ -1,0 +1,124 @@
+{
+  "name": "vexil-harness",
+  "displayName": "Vexil",
+  "icon": "media/vexil.png",
+  "description": "Multi-provider AI agent harness orchestrating Codex, Claude Code, and Antigravity with per-model 5h/weekly usage tracking, quota-cap recovery, live subagent steering, and shared memory.",
+  "version": "0.1.5",
+  "publisher": "vexil",
+  "engines": {
+    "vscode": "^1.95.0"
+  },
+  "categories": [
+    "AI",
+    "Other"
+  ],
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "main": "./dist/extension.js",
+  "contributes": {
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "vexil-harness",
+          "title": "Vexil",
+          "icon": "media/icon.svg"
+        }
+      ]
+    },
+    "views": {
+      "vexil-harness": [
+        {
+          "type": "webview",
+          "id": "vexil.chatView",
+          "name": "Vexil"
+        }
+      ]
+    },
+    "commands": [
+      {
+        "command": "vexil.startHelper",
+        "title": "Vexil: Start Helper"
+      },
+      {
+        "command": "vexil.openChat",
+        "title": "Vexil: Open Agent Harness"
+      },
+      {
+        "command": "vexil.refreshUsage",
+        "title": "Vexil: Refresh Provider Usage & Availability"
+      },
+      {
+        "command": "vexil.openMemoryFolder",
+        "title": "Vexil: Open Combined Memory Folder"
+      }
+    ],
+    "configuration": {
+      "title": "Vexil",
+      "properties": {
+        "vexil.memoryDir": {
+          "type": "string",
+          "default": ".vexil/memory",
+          "description": "Workspace-relative or absolute path to the combined shared memory folder."
+        },
+        "vexil.enableGlobalMemory": {
+          "type": "boolean",
+          "default": true,
+          "description": "Also load and allow writes to ~/.vexil/memory for cross-project shared memory."
+        },
+        "vexil.usagePollIntervalSeconds": {
+          "type": "number",
+          "default": 60,
+          "minimum": 15,
+          "description": "Interval in seconds for automatic zero-token usage polling (Codex & Antigravity)."
+        },
+        "vexil.usageDisplayMode": {
+          "type": "string",
+          "enum": ["used", "remaining"],
+          "default": "remaining",
+          "description": "Show quota bars as percentage remaining or percentage used."
+        },
+        "vexil.defaultWriteIsolation": {
+          "type": "string",
+          "enum": ["worktree", "shared"],
+          "default": "worktree",
+          "description": "Default workspace isolation for write-capable subagents in Git repositories."
+        },
+        "vexil.showTrayIcon": {
+          "type": "boolean",
+          "default": true,
+          "description": "Show a Windows notification area icon for the workspace helper on startup."
+        },
+        "vexil.cliPaths.codex": {
+          "type": "string",
+          "default": "",
+          "description": "Optional explicit path to the codex executable."
+        },
+        "vexil.cliPaths.claude": {
+          "type": "string",
+          "default": "",
+          "description": "Optional explicit path to the claude executable."
+        },
+        "vexil.cliPaths.antigravity": {
+          "type": "string",
+          "default": "",
+          "description": "Optional explicit path to the agy executable."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "build": "node esbuild.mjs",
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "clean": "node -e \"require('fs').rmSync('dist', { recursive: true, force: true })\""
+  },
+  "dependencies": {
+    "@drommedhar/shared": "workspace:*",
+    "@drommedhar/core": "workspace:*"
+  },
+  "devDependencies": {
+    "esbuild": "^0.25.0",
+    "@types/vscode": "^1.95.0",
+    "@vscode/vsce": "^3.3.2"
+  }
+}

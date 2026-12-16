@@ -1,1 +1,47 @@
 # Vexil
+
+Vexil runs Codex, Claude Code and Antigravity in a detached local helper. The VS Code extension reconnects to the same workspace session after the IDE closes or crashes. On Windows, use the notification area menu to monitor work, cancel runs or stop an idle helper.
+
+See [workspace helper controls and protocol](packages/extension/HELPER.md) for standalone CLI usage, lifecycle limits and integration with other IDEs.
+
+## Features
+
+With subagents enabled, give the orchestrator the goal directly. For substantial tasks it is prompted to delegate independent work, such as a separate review or test investigation, through Vexil. It uses model descriptions, saved role hints, available quota and permissions to choose a model. When several models fit, it favors other providers and spreads parallel work across them. Simple tasks can stay with the orchestrator. To limit which providers receive tasks or use quota, adjust **Settings → Orchestrator Subagent Restrictions**.
+
+- **Multi-Provider Subagents with Full Model & Thinking Effort Control**:
+  - **Hybrid Orchestration**: Chat with an Orchestrator (on your chosen provider, model, and effort) that, on Codex and Claude Code, automatically receives a session-scoped local `vexil` MCP server (`list_available_models`, `spawn_subagent`, `wait_for_subagents`, `update_subagent`, `broadcast_update`, `cancel_subagent`, `ask_user`, `list_subagent_questions`, `answer_subagent_question`, `memory_*`), OR click **+ Spawn** to launch parallel subagents / presets directly from the UI.
+  - **Git Worktree Isolation**: Write-capable parallel subagents default to isolated Git worktrees (`.vexil/worktrees/<runId>`) with inline **View Diff** and **Apply to Workspace** controls.
+- **Usage-Cap Recovery (Auto-Fallback or Wait for Reset)**:
+  - Configure in **Settings** whether hitting a provider/model usage cap should automatically continue on another available provider/model (with optional custom priority order) or pause and resume once usage resets.
+- **Live Mid-Run Subagent Updates (All Providers & Models)**:
+  - Forward new information into actively running subagents on any provider/model via **Steer** (native Codex `turn/steer` / Claude `stream-json` stdin injection / Antigravity `stream-json`), **Interrupt & Update** (graceful interrupt + session resume with optional model/effort switch), or **Queue Next** — plus one-click **Broadcast Update** to all running subagents.
+- **Live 5h & Weekly Usage + Auto-Detected Split Buckets + Availability HUD**:
+  - Always visible directly inside Vexil and the VS Code bottom status bar with hover popovers for per-bucket breakdown and reset countdowns.
+- **Combined Cross-Provider Shared Memory Folder**:
+  - Single human-readable Markdown folder (`.vexil/memory/` + optional global `~/.vexil/memory/`) shared across Codex, Claude Code, and Antigravity with automatic `<shared_memory>` briefing injection, file-locked atomic MCP writes, auto-maintained `INDEX.md`, and an in-harness **Memory** tab.
+
+## Writing messages
+
+The message and manual dispatch fields expand as you type. They style Markdown while keeping the source editable. Type `- ` to start bullets, `1. ` for a numbered list or `> ` for a quote. Use **Shift+Enter** to continue the block and repeat on an empty list item to end it. **Tab** and **Shift+Tab** indent and outdent the current line or selected lines. Press **Escape** then **Tab** to move focus out of the editor.
+
+In chat, **Enter** sends or queues a message. **Ctrl+Enter** (or **Cmd+Enter** on macOS) steers an active run. When file suggestions are open, **Enter** or **Tab** attaches the highlighted file.
+
+## Development & Installation
+
+The Windows build compiles the tray program with the 64-bit .NET Framework C# compiler. The standalone helper files are built into `packages/extension/dist` alongside the extension bundle.
+
+```bash
+pnpm install
+pnpm build
+pnpm test
+```
+
+- **Run in Extension Development Host**: Open the repository folder in VS Code and press `F5`.
+- **Publish a Local Release to GitHub** (no GitHub Actions workflows): Run `pnpm run release:gh` (or `pwsh -File scripts/release-gh.ps1 -SkipBuild` if artifacts are already built in `dist/`) to build locally and upload `VexilSetup`, VS Code VSIX, and Visual Studio 2026/2022 VSIXes via the `gh` CLI.
+### Install or update on Windows
+
+Run `pnpm run deploy` from the repository root with PowerShell 7.3+, Node.js 20+, pnpm and the VS Code `code` command on PATH. The script installs locked dependencies, builds, typechecks and tests the project, then creates the VSIX and standalone helper ZIP in `dist/`. It uses the manifest version or increments the installed patch version when needed.
+
+Deployment checks for busy workspaces, installs and verifies the VS Code bundle, then restarts previously running workspaces using the installed helper. All IDE windows using the same private storage directory share one service and one tray icon. See [helper controls](packages/extension/HELPER.md).
+
+The color logo lives in `packages/extension/media/vexil.svg`. After changing its paths, run `./scripts/build-vexil-icons.ps1` on Windows to regenerate the PNG and Windows icons before building. The Activity Bar uses the monochrome silhouette in `media/icon.svg`.

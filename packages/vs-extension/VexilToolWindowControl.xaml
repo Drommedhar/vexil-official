@@ -1,0 +1,26 @@
+<UserControl x:Class="Vexil.VisualStudio.VexilToolWindowControl"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:wv2="clr-namespace:Microsoft.Web.WebView2.Wpf;assembly=Microsoft.Web.WebView2.Wpf"
+             Background="Transparent">
+  <Grid>
+    <wv2:WebView2 x:Name="WebView" Visibility="Collapsed" />
+    <Border x:Name="FallbackPanel" Padding="20" Background="#1E1E1E">
+      <StackPanel VerticalAlignment="Center" HorizontalAlignment="Center" MaxWidth="420">
+        <TextBlock x:Name="FallbackTitle"
+                   Text="Starting Vexil…"
+                   Foreground="#E6E6E6"
+                   FontSize="15"
+                   FontWeight="SemiBold"
+                   HorizontalAlignment="Center"
+                   Margin="0,0,0,8" />
+        <TextBlock x:Name="FallbackMessage"
+                   Text="Initializing embedded WebView2 and connecting to the Vexil workspace helper."
+                   Foreground="#A8A8A8"
+                   TextWrapping="Wrap"
+                   TextAlignment="Center"
+                   FontSize="12" />
+      </StackPanel>
+    </Border>
+  </Grid>
+</UserControl>

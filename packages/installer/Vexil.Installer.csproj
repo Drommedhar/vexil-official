@@ -1,0 +1,89 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Project ToolsVersion="15.0" DefaultTargets="Build" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <Import Project="$(MSBuildExtensionsPath)\$(MSBuildToolsVersion)\Microsoft.Common.props" Condition="Exists('$(MSBuildExtensionsPath)\$(MSBuildToolsVersion)\Microsoft.Common.props')" />
+  <PropertyGroup>
+    <Configuration Condition=" '$(Configuration)' == '' ">Release</Configuration>
+    <Platform Condition=" '$(Platform)' == '' ">AnyCPU</Platform>
+    <OutputType>WinExe</OutputType>
+    <RootNamespace>Vexil.Installer</RootNamespace>
+    <AssemblyName>VexilSetup</AssemblyName>
+    <TargetFrameworkVersion>v4.7.2</TargetFrameworkVersion>
+    <LangVersion>latest</LangVersion>
+    <Prefer32Bit>false</Prefer32Bit>
+    <ApplicationIcon>..\extension\media\vexil.ico</ApplicationIcon>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <PayloadVersion Condition=" '$(PayloadVersion)' == '' ">0.1.19</PayloadVersion>
+    <HelperZipPath Condition=" '$(HelperZipPath)' == '' ">..\..\dist\vexil-helper-win-$(PayloadVersion).zip</HelperZipPath>
+    <VsCodeVsixPath Condition=" '$(VsCodeVsixPath)' == '' ">..\..\dist\vexil-harness-$(PayloadVersion).vsix</VsCodeVsixPath>
+    <Vs2026VsixPath Condition=" '$(Vs2026VsixPath)' == '' ">..\..\dist\Vexil.VisualStudio.2026-$(PayloadVersion).vsix</Vs2026VsixPath>
+    <Vs2022VsixPath Condition=" '$(Vs2022VsixPath)' == '' ">..\..\dist\Vexil.VisualStudio.2022-$(PayloadVersion).vsix</Vs2022VsixPath>
+  </PropertyGroup>
+  <PropertyGroup Condition=" '$(Configuration)|$(Platform)' == 'Debug|AnyCPU' ">
+    <DebugSymbols>true</DebugSymbols>
+    <DebugType>full</DebugType>
+    <Optimize>false</Optimize>
+    <OutputPath>bin\Debug\</OutputPath>
+    <DefineConstants>DEBUG;TRACE</DefineConstants>
+    <ErrorReport>prompt</ErrorReport>
+    <WarningLevel>4</WarningLevel>
+  </PropertyGroup>
+  <PropertyGroup Condition=" '$(Configuration)|$(Platform)' == 'Release|AnyCPU' ">
+    <DebugType>none</DebugType>
+    <Optimize>true</Optimize>
+    <OutputPath>bin\Release\</OutputPath>
+    <DefineConstants>TRACE</DefineConstants>
+    <ErrorReport>prompt</ErrorReport>
+    <WarningLevel>4</WarningLevel>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Reference Include="Microsoft.CSharp" />
+    <Reference Include="System" />
+    <Reference Include="System.Core" />
+    <Reference Include="System.Drawing" />
+    <Reference Include="System.IO.Compression" />
+    <Reference Include="System.IO.Compression.FileSystem" />
+    <Reference Include="System.Management" />
+    <Reference Include="System.Web.Extensions" />
+    <Reference Include="System.Windows.Forms" />
+    <Reference Include="System.Xml" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Compile Include="Program.cs" />
+    <Compile Include="SessionInspector.cs" />
+    <Compile Include="InstallerEngine.cs" />
+    <Compile Include="InstallerForm.cs" />
+    <Compile Include="BusySessionsDialog.cs" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <EmbeddedResource Include="$(HelperZipPath)" Condition="Exists('$(HelperZipPath)')">
+      <LogicalName>Vexil.Payload.helper.zip</LogicalName>
+    </EmbeddedResource>
+    <EmbeddedResource Include="$(VsCodeVsixPath)" Condition="Exists('$(VsCodeVsixPath)')">
+      <LogicalName>Vexil.Payload.vscode.vsix</LogicalName>
+    </EmbeddedResource>
+    <EmbeddedResource Include="$(Vs2026VsixPath)" Condition="Exists('$(Vs2026VsixPath)')">
+      <LogicalName>Vexil.Payload.vs2026.vsix</LogicalName>
+    </EmbeddedResource>
+    <EmbeddedResource Include="$(Vs2022VsixPath)" Condition="Exists('$(Vs2022VsixPath)')">
+      <LogicalName>Vexil.Payload.vs2022.vsix</LogicalName>
+    </EmbeddedResource>
+    <EmbeddedResource Include="..\extension\media\vexil.png" Condition="Exists('..\extension\media\vexil.png')">
+      <LogicalName>Vexil.Payload.vexil.png</LogicalName>
+    </EmbeddedResource>
+  </ItemGroup>
+
+  <Target Name="GeneratePayloadMetadata" BeforeTargets="CoreCompile">
+    <WriteLinesToFile
+      File="$(IntermediateOutputPath)PayloadVersion.g.cs"
+      Lines="namespace Vexil.Installer { internal static class PayloadMeta { public const string Version = &quot;$(PayloadVersion)&quot;%3B } }"
+      Overwrite="true" />
+    <ItemGroup>
+      <Compile Include="$(IntermediateOutputPath)PayloadVersion.g.cs" />
+    </ItemGroup>
+  </Target>
+
+  <Import Project="$(MSBuildToolsPath)\Microsoft.CSharp.targets" />
+</Project>

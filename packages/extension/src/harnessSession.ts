@@ -1,0 +1,2335 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import type { HelperOptions, HelperEvent } from './transport.js';
+import {
+  DEFAULT_LMSTUDIO_CONFIG,
+  DEFAULT_ORCHESTRATOR_POLICY,
+  DEFAULT_USAGE_CAP_POLICY,
+  LmStudioConfigSchema,
+  formatToolCallDisplay,
+  resolveValidEffort,
+  type AttachmentRef,
+  type ChatConversation,
+  type ChatConversationMeta,
+  type ChatMessage,
+  type EffortLevel,
+  type HarnessStateSnapshot,
+  type LmStudioConfig,
+  type LmStudioModelInfo,
+  type MemoryEntryMeta,
+  type OrchestratorActivity,
+  type OrchestratorPolicy,
+  type PendingSubagentQuestion,
+  type PermissionMode,
+  type ProviderId,
+  type QueuedChatMessage,
+  type SubagentPreset,
+  type SubagentRun,
+  type UsageCapPolicy,
+  type UsageDisplayMode,
+  type WebviewToHostMessage,
+} from '@drommedhar/shared';
+import {
+  AntigravityAdapter,
+  ClaudeAdapter,
+  CodexAdapter,
+  ControlBridgeServer,
+  ConversationStore,
+  LmStudioAdapter,
+  ProcessRegistry,
+  QuotaAggregator,
+  SharedMemoryManager,
+  SubagentManager,
+  WorktreeManager,
+  atomicWriteFile,
+  buildOrchestratorReserveWarning,
+  buildPriorHistoryContext,
+  isAgyNoEffortModel,
+  refreshConversationMeta,
+  type AggregatedProviderState,
+  type ProviderAdapter,
+} from '@drommedhar/core';
+
+const PRESETS_STORAGE_KEY = 'vexil.presets.v1';
+const ORCH_CONFIG_STORAGE_KEY = 'vexil.orchestratorConfig.v1';
+const ORCH_POLICY_STORAGE_KEY = 'vexil.orchestratorPolicy.v1';
+const USAGE_CAP_POLICY_STORAGE_KEY = 'vexil.usageCapPolicy.v1';
+const SHOW_HIDDEN_MODELS_KEY = 'vexil.showHiddenModels.v1';
+const LMSTUDIO_CONFIG_STORAGE_KEY = 'vexil.lmStudioConfig.v1';
+
+const DEFAULT_PRESETS: SubagentPreset[] = [
+  {
+    id: 'preset-architect-claude',
+    name: 'Architect (Claude Opus)',
+    role: 'System Architect',
+    provider: 'claude',
+    model: 'opus',
+    effort: 'high',
+    permissionMode: 'read-only',
+    workspaceMode: 'shared',
+  },
+  {
+    id: 'preset-coder-codex',
+    name: 'Implementer (Codex)',
+    role: 'Code Implementer',
+    provider: 'codex',
+    model: 'gpt-6-luna',
+    effort: 'high',
+    permissionMode: 'accept-edits',
+    workspaceMode: 'worktree',
+  },
+  {
+    id: 'preset-researcher-agy',
+    name: 'Deep Researcher (Antigravity)',
+    role: 'Codebase Researcher',
+    provider: 'antigravity',
+    model: 'gemini-4-neon',
+    effort: 'high',
+    permissionMode: 'read-only',
+    workspaceMode: 'shared',
+  },
+];
+
+export class HarnessSession {
+  private readonly registry = new ProcessRegistry();
+  private readonly lmStudioAdapter: LmStudioAdapter;
+  private readonly lmStudioConfigFile: string;
+  private readonly adapters: Record<ProviderId, ProviderAdapter>;
+  private lmStudioCatalog: LmStudioModelInfo[] = [];
+  private readonly quotaAggregator: QuotaAggregator;
+  private readonly memoryManager: SharedMemoryManager;
+  private readonly worktreeManager = new WorktreeManager();
+  private readonly subagentManager: SubagentManager;
+  private readonly controlBridge: ControlBridgeServer;
+  private readonly conversationStore: ConversationStore;
+
+  private activeConversation: ChatConversation;
+  private conversationList: ChatConversationMeta[] = [];
+  private presets: SubagentPreset[];
+  private memoryEntries: MemoryEntryMeta[] = [];
+  private usageDisplayMode: UsageDisplayMode;
+  private orchestratorConfig: HarnessStateSnapshot['orchestratorConfig'];
+  private orchestratorPolicy: OrchestratorPolicy;
+  private usageCapPolicy: UsageCapPolicy;
+  private showHiddenModels: boolean;
+  private activeOrchestratorRunId: string | undefined;
+  private activeOrchestratorMsgId: string | undefined;
+  private activeOrchestratorSegment:
+    | {
+        runId: string;
+        messageId: string;
+        outputStart: number;
+        thoughtsStart: number;
+        toolStart: number;
+        closed: boolean;
+      }
+    | undefined;
+  private closedOrchestratorSegments: Array<{
+    runId: string;
+    messageId: string;
+    toolStart: number;
+    toolEnd: number;
+  }> = [];
+  private lastOrchestratorStreamKind: 'text' | 'thought' | undefined;
+  private queuedMessages: QueuedChatMessage[] = [];
+  private readonly subagentQuestionAttempts = new Map<string, number>();
+  private readonly reserveWarnedRunIds = new Set<string>();
+  private persistChain: Promise<void> = Promise.resolve();
+  private startingTurn = false;
+  private manualStopRequested = false;
+  private pendingForcedSwitch:
+    | {
+        provider: ProviderId;
+        model: string;
+        effort: EffortLevel;
+        permissionMode: PermissionMode;
+        note?: string;
+        prevLabel?: string;
+        prevProvider?: ProviderId;
+        prevPartialOutput?: string;
+      }
+    | undefined;
+  private initialQuotaSyncDone = false;
+  private pollTimer: NodeJS.Timeout | undefined;
+  private subagentWakeTimer: NodeJS.Timeout | undefined;
+  private pendingWakeSubagentIds = new Set<string>();
+  private cleanStopState: HarnessStateSnapshot['cleanStopState'];
+  private cleanStopAborted = false;
+  private bridgeConnection: { url: string; token: string } | undefined;
+  private readonly workspaceRoot: string;
+
+  constructor(
+    private readonly options: HelperOptions,
+    private readonly publish: (event: HelperEvent) => void,
+  ) {
+    const { workspaceRoot, storageDir, memoryDir, usageDisplayMode, cliPaths, preferences } = options;
+    this.workspaceRoot = workspaceRoot;
+    const resolvedMemoryDir = path.resolve(workspaceRoot, memoryDir);
+    this.usageDisplayMode = usageDisplayMode;
+    this.conversationStore = new ConversationStore(storageDir, this.workspaceRoot);
+    this.activeConversation = this.conversationStore.createEmpty();
+    const claudeQuotaCacheFile = path.join(storageDir, 'claude-quota-cache.json');
+    const statusLineScriptPath = path.join(__dirname, 'claude-statusline.js');
+    const mcpScriptPath = path.join(__dirname, 'mcp-server.js');
+
+    this.memoryManager = new SharedMemoryManager({
+      workspaceMemoryDir: resolvedMemoryDir,
+      enableGlobalMemory: options.enableGlobalMemory,
+    });
+
+    const codexAdapter = new CodexAdapter({
+      explicitCliPath: cliPaths.codex || undefined,
+      registry: this.registry,
+      onQuotaUpdated: (snap) => this.quotaAggregator.applyLiveSnapshot('codex', snap),
+    });
+    const claudeAdapter = new ClaudeAdapter({
+      explicitCliPath: cliPaths.claude || undefined,
+      quotaCacheFile: claudeQuotaCacheFile,
+      statusLineScriptPath,
+      registry: this.registry,
+      onQuotaUpdated: (snap) => this.quotaAggregator.applyLiveSnapshot('claude', snap),
+    });
+    const agyAdapter = new AntigravityAdapter({
+      explicitCliPath: cliPaths.antigravity || undefined,
+      registry: this.registry,
+      onQuotaUpdated: (snap) => this.quotaAggregator.applyLiveSnapshot('antigravity', snap),
+    });
+    this.lmStudioConfigFile = path.join(storageDir, 'lmstudio-config.json');
+    const initialLmConfig: LmStudioConfig = {
+      ...DEFAULT_LMSTUDIO_CONFIG,
+      ...preferences.lmStudioConfig,
+    };
+    this.lmStudioAdapter = new LmStudioAdapter({
+      initialConfig: initialLmConfig,
+      onCatalogUpdated: (catalog) => {
+        this.lmStudioCatalog = catalog;
+      },
+    });
+
+    this.adapters = {
+      codex: codexAdapter,
+      claude: claudeAdapter,
+      antigravity: agyAdapter,
+      lmstudio: this.lmStudioAdapter,
+    };
+
+    this.quotaAggregator = new QuotaAggregator(this.adapters, {
+      burnHistoryFilePath: path.join(storageDir, 'quota-burn-history.json'),
+      getActiveAgents: () =>
+        this.subagentManager
+          ? this.subagentManager
+              .getRuns()
+              .filter(
+                (r) =>
+                  r.status === 'running' ||
+                  r.status === 'queued' ||
+                  r.status === 'waiting_approval',
+              )
+              .map((r) => ({
+                provider: r.provider,
+                model: r.model,
+                effort: r.effort,
+              }))
+          : [],
+    });
+    this.orchestratorPolicy = preferences.orchestratorPolicy ?? DEFAULT_ORCHESTRATOR_POLICY;
+    this.usageCapPolicy = preferences.usageCapPolicy ?? DEFAULT_USAGE_CAP_POLICY;
+    this.showHiddenModels = preferences.showHiddenModels ?? false;
+    this.presets = preferences.presets ?? [...DEFAULT_PRESETS];
+
+    this.subagentManager = new SubagentManager({
+      adapters: this.adapters,
+      quotaAggregator: this.quotaAggregator,
+      memoryManager: this.memoryManager,
+      worktreeManager: this.worktreeManager,
+      defaultCwd: this.workspaceRoot,
+      getPolicy: () => this.orchestratorPolicy,
+      getPresets: () => this.presets,
+      getUsageCapPolicy: () => this.usageCapPolicy,
+      getOrchestratorTarget: () => ({
+        provider: this.orchestratorConfig.provider,
+        model: this.orchestratorConfig.model,
+      }),
+      onStreamDelta: (delta) => {
+        this.handleStreamDelta(delta);
+      },
+      onSubagentQuestion: () => {
+        void this.scheduleSubagentQuestionTriage();
+      },
+      onSubagentTerminal: (finishedRun) => {
+        this.handleSubagentTerminalEvent(finishedRun);
+      },
+      onBeforeChildSpawn: (parentRunId) => {
+        if (
+          parentRunId === this.activeOrchestratorRunId &&
+          this.activeOrchestratorSegment?.closed
+        ) {
+          const parent = this.subagentManager.getRun(parentRunId);
+          if (parent) {
+            this.openNextOrchestratorMessage(parent);
+            this.pushState();
+          }
+        }
+      },
+      onNotice: (message) => {
+        this.toast('info', message);
+      },
+      getMcpBridgeInfo: () =>
+        this.bridgeConnection
+          ? {
+              scriptPath: mcpScriptPath,
+              controlUrl: this.bridgeConnection.url,
+              controlToken: this.bridgeConnection.token,
+            }
+          : undefined,
+    });
+
+    this.controlBridge = new ControlBridgeServer({
+      quotaAggregator: this.quotaAggregator,
+      subagentManager: this.subagentManager,
+      memoryManager: this.memoryManager,
+      getPolicy: () => this.orchestratorPolicy,
+      getPresets: () => this.presets,
+      onMemoryChanged: () => {
+        void this.reloadMemoryEntries();
+      },
+    });
+
+    this.orchestratorConfig = preferences.orchestratorConfig ?? {
+      provider: 'antigravity',
+      model: 'gemini-4-neon',
+      effort: 'high',
+      permissionMode: 'accept-edits',
+    };
+
+    this.quotaAggregator.onUpdate((state) => {
+      this.syncOrchestratorModelFallback();
+      this.checkActiveOrchestratorReserve(state);
+      this.pushState();
+    });
+    this.subagentManager.onChange(() => {
+      this.syncActiveOrchestratorMessage();
+      this.pushState();
+    });
+  }
+
+  async initialize(): Promise<void> {
+    await this.loadPersistedLmStudioConfig();
+    await Promise.all([this.memoryManager.ensureInitialized(), this.quotaAggregator.initialize()]);
+    this.bridgeConnection = await this.controlBridge.start();
+
+    this.conversationList = await this.conversationStore.list();
+    const latestMeta = this.conversationList[0];
+    if (latestMeta) {
+      const loaded = await this.conversationStore.load(latestMeta.id);
+      if (loaded) {
+        this.activeConversation = loaded;
+      }
+    }
+
+    await Promise.all([this.quotaAggregator.refreshAll(), this.reloadMemoryEntries()]);
+    this.initialQuotaSyncDone = true;
+    this.pushState();
+
+    this.pollTimer = setInterval(() => {
+      void this.quotaAggregator.refreshAll({ allowProbe: false });
+    }, Math.max(15, this.options.usagePollIntervalSeconds) * 1000);
+  }
+
+  health() {
+    const agents = this.subagentManager.getRuns()
+      .filter(run => ['queued', 'running', 'waiting_approval', 'waiting_for_quota'].includes(run.status))
+      .map(({ id, role, status }) => ({ id, role, status }));
+    const pending = this.subagentManager.getPendingApprovals().length +
+      this.subagentManager.getPendingUserQuestions().length +
+      this.subagentManager.getPendingSubagentQuestions().length;
+    return {
+      type: 'health' as const,
+      workspace: this.workspaceRoot,
+      pid: process.pid,
+      agents,
+      pending,
+      queued: this.queuedMessages.length,
+      busy: Boolean(this.startingTurn || this.activeOrchestratorRunId || agents.length || pending || this.queuedMessages.length),
+    };
+  }
+
+  async handleWebviewMessage(msg: WebviewToHostMessage, reply = this.publish): Promise<void> {
+    try {
+      if (this.startingTurn && ['new_conversation', 'clear_chat', 'select_conversation',
+        'delete_conversation', 'stop_orchestrator'].includes(msg.type)) {
+        this.toast('warning', 'The turn is starting. Retry in a moment.');
+        return;
+      }
+      switch (msg.type) {
+        case 'ready':
+          this.sendSnapshot(reply);
+          return;
+
+        case 'refresh_usage':
+          if (msg.provider) {
+            await this.quotaAggregator.refreshProvider(msg.provider, {
+              allowProbe: msg.allowProbe,
+            });
+          } else {
+            await this.quotaAggregator.refreshAll({ allowProbe: msg.allowProbe });
+          }
+          return;
+
+        case 'set_usage_display_mode':
+          this.usageDisplayMode = msg.mode;
+          this.pushState();
+          return;
+
+        case 'update_orchestrator_config': {
+          const normalizedEffort = this.normalizeOrchestratorEffort(
+            msg.provider,
+            msg.model,
+            msg.effort,
+          );
+          this.orchestratorConfig = {
+            provider: msg.provider,
+            model: msg.model,
+            effort: normalizedEffort,
+            permissionMode: msg.permissionMode,
+          };
+          this.publish({ type: 'preference', key: ORCH_CONFIG_STORAGE_KEY, value: this.orchestratorConfig });
+          this.pushState();
+          return;
+        }
+
+        case 'update_orchestrator_policy':
+          this.orchestratorPolicy = msg.policy;
+          this.publish({ type: 'preference', key: ORCH_POLICY_STORAGE_KEY, value: this.orchestratorPolicy });
+          this.pushState();
+          this.toast('info', 'Updated orchestrator subagent restrictions.');
+          return;
+
+        case 'update_usage_cap_policy':
+          this.usageCapPolicy = msg.policy;
+          this.publish({ type: 'preference', key: USAGE_CAP_POLICY_STORAGE_KEY, value: this.usageCapPolicy });
+          this.pushState();
+          this.toast('info', 'Updated usage cap handling preference.');
+          return;
+
+        case 'update_lmstudio_config': {
+          const prevEnabled = this.lmStudioAdapter.getConfig().enabled;
+          this.lmStudioAdapter.setConfig(msg.config);
+          const nextCfg = this.lmStudioAdapter.getConfig();
+          if (nextCfg.enabled && !prevEnabled && !this.orchestratorPolicy.allowedProviders.includes('lmstudio')) {
+            this.orchestratorPolicy = {
+              ...this.orchestratorPolicy,
+              allowedProviders: [...this.orchestratorPolicy.allowedProviders, 'lmstudio'],
+            };
+            this.publish({ type: 'preference', key: ORCH_POLICY_STORAGE_KEY, value: this.orchestratorPolicy });
+          }
+          await this.persistLmStudioConfig(nextCfg);
+          await this.quotaAggregator.refreshProvider('lmstudio', { allowProbe: false });
+          this.pushState();
+          this.toast(
+            'info',
+            nextCfg.enabled
+              ? `LM Studio configured (${nextCfg.baseUrl}).`
+              : 'LM Studio integration disabled.',
+          );
+          return;
+        }
+
+        case 'lmstudio_load_model': {
+          this.toast('info', `Loading LM Studio model "${msg.modelId}" (unloading other models first)…`);
+          const { catalog } = await this.lmStudioAdapter.loadAndSelectModel(msg.modelId);
+          this.lmStudioCatalog = catalog;
+          const nextCfg = this.lmStudioAdapter.getConfig();
+          if (!this.orchestratorPolicy.allowedProviders.includes('lmstudio')) {
+            this.orchestratorPolicy = {
+              ...this.orchestratorPolicy,
+              allowedProviders: [...this.orchestratorPolicy.allowedProviders, 'lmstudio'],
+            };
+            this.publish({ type: 'preference', key: ORCH_POLICY_STORAGE_KEY, value: this.orchestratorPolicy });
+          }
+          await this.persistLmStudioConfig(nextCfg);
+          await this.quotaAggregator.refreshProvider('lmstudio', { allowProbe: false });
+          this.pushState();
+          this.toast('info', `LM Studio model "${msg.modelId}" is active and ready.`);
+          return;
+        }
+
+        case 'set_show_hidden_models':
+          this.showHiddenModels = msg.showHidden;
+          this.publish({ type: 'preference', key: SHOW_HIDDEN_MODELS_KEY, value: this.showHiddenModels });
+          this.pushState();
+          return;
+
+        case 'send_chat':
+          await this.handleSendChat(msg);
+          return;
+
+        case 'steer_orchestrator':
+          await this.handleSteerOrchestrator(msg);
+          return;
+
+        case 'remove_queued_message':
+          this.queuedMessages = this.queuedMessages.filter((q) => q.id !== msg.id);
+          this.pushState();
+          return;
+
+        case 'clear_queued_messages':
+          this.queuedMessages = [];
+          this.pushState();
+          return;
+
+        case 'run_queued_now': {
+          const idx = this.queuedMessages.findIndex((q) => q.id === msg.id);
+          if (idx < 0) return;
+          const [picked] = this.queuedMessages.splice(idx, 1);
+          this.pushState();
+          if (!picked) return;
+          if (this.activeOrchestratorRunId) {
+            await this.handleSteerOrchestrator({
+              type: 'steer_orchestrator',
+              text: picked.text,
+              attachments: picked.attachments,
+            });
+          } else {
+            await this.handleSendChat({
+              type: 'send_chat',
+              text: picked.text,
+              provider: picked.provider,
+              model: picked.model,
+              effort: picked.effort,
+              permissionMode: picked.permissionMode,
+              attachments: picked.attachments,
+            });
+          }
+          return;
+        }
+
+        case 'stop_orchestrator':
+          this.manualStopRequested = true;
+          this.pendingForcedSwitch = undefined;
+          this.clearPendingSubagentWake();
+          if (this.cleanStopState?.active) {
+            this.cleanStopAborted = true;
+            this.cleanStopState = undefined;
+            const liveChildren = this.getLiveSubagents();
+            await Promise.all(liveChildren.map((c) => this.subagentManager.cancelSubagent(c.id)));
+          }
+          if (this.activeOrchestratorRunId) {
+            await this.subagentManager.cancelSubagent(this.activeOrchestratorRunId);
+            this.activeOrchestratorRunId = undefined;
+          }
+          this.pushState();
+          return;
+
+        case 'clean_stop_session':
+          void this.handleCleanStopSession(msg);
+          return;
+
+        case 'force_switch_orchestrator':
+          await this.handleForceSwitchOrchestrator(msg);
+          return;
+
+        case 'clear_chat':
+        case 'new_conversation':
+          await this.startNewConversation();
+          return;
+
+        case 'select_conversation':
+          await this.selectConversation(msg.conversationId);
+          return;
+
+        case 'rename_conversation': {
+          const updated = await this.conversationStore.rename(msg.conversationId, msg.title);
+          if (updated && updated.meta.id === this.activeConversation.meta.id) {
+            this.activeConversation.meta.title = updated.meta.title;
+          }
+          this.conversationList = await this.conversationStore.list();
+          this.pushState();
+          return;
+        }
+
+        case 'delete_conversation':
+          await this.deleteConversation(msg.conversationId);
+          return;
+
+        case 'spawn_subagent': {
+          const latestMsgId =
+            this.activeConversation.messages[this.activeConversation.messages.length - 1]?.id;
+          await this.subagentManager.spawnSubagent({
+            ...msg.request,
+            conversationId: msg.request.conversationId ?? this.activeConversation.meta.id,
+            turnMessageId: msg.request.turnMessageId ?? latestMsgId,
+          });
+          this.toast('info', `Spawned ${msg.request.role} (${msg.request.provider}/${msg.request.model})`);
+          return;
+        }
+
+        case 'fanout_subagents': {
+          const latestMsgId =
+            this.activeConversation.messages[this.activeConversation.messages.length - 1]?.id;
+          const results = await Promise.allSettled(
+            msg.requests.map((req) =>
+              this.subagentManager.spawnSubagent({
+                ...req,
+                conversationId: req.conversationId ?? this.activeConversation.meta.id,
+                turnMessageId: req.turnMessageId ?? latestMsgId,
+              }),
+            ),
+          );
+          const okCount = results.filter((r) => r.status === 'fulfilled').length;
+          const failMsgs = results
+            .filter((r): r is PromiseRejectedResult => r.status === 'rejected')
+            .map((r) => (r.reason instanceof Error ? r.reason.message : String(r.reason)));
+          if (okCount > 0) {
+            this.toast('info', `Dispatched ${okCount} parallel subagent(s).`);
+          }
+          if (failMsgs.length > 0) {
+            this.toast('warning', `Some subagents failed to start: ${failMsgs.join(' | ')}`);
+          }
+          return;
+        }
+
+        case 'update_subagent': {
+          const rec = await this.subagentManager.updateSubagent({
+            runId: msg.runId,
+            message: msg.message,
+            mode: msg.mode,
+            source: 'user',
+            newProvider: msg.newProvider,
+            newModel: msg.newModel,
+            newEffort: msg.newEffort,
+            attachments: msg.attachments,
+          });
+          if (rec.status === 'failed') {
+            this.toast('error', `Update failed: ${rec.error ?? 'unknown error'}`);
+          } else {
+            this.toast('info', `Update forwarded (${rec.status.replace(/_/g, ' ')})`);
+          }
+          return;
+        }
+
+        case 'broadcast_update': {
+          const recs = await this.subagentManager.broadcastUpdate({
+            runIds: msg.runIds,
+            message: msg.message,
+            mode: msg.mode,
+            source: 'broadcast',
+          });
+          this.toast('info', `Broadcast update sent to ${recs.length} running subagent(s).`);
+          return;
+        }
+
+        case 'cancel_subagent':
+          if (msg.runId === this.activeOrchestratorRunId) this.manualStopRequested = true;
+          await this.subagentManager.cancelSubagent(msg.runId);
+          return;
+
+        case 'respond_approval':
+          await this.subagentManager.respondApproval(msg.approvalId, msg.approved);
+          return;
+
+        case 'answer_user_question':
+          this.subagentManager.answerUserQuestion(msg.questionId, msg.answers);
+          return;
+
+        case 'open_worktree_diff':
+          await this.handleOpenWorktreeDiff(msg.runId, reply);
+          return;
+
+        case 'apply_worktree': {
+          const { appliedFiles } = await this.worktreeManager.applyToMainWorkspace(msg.runId);
+          this.toast(
+            'info',
+            appliedFiles.length > 0
+              ? `Applied ${appliedFiles.length} file(s) from worktree to workspace.`
+              : 'No file changes in worktree to apply.',
+          );
+          return;
+        }
+
+        case 'save_preset': {
+          const idx = this.presets.findIndex((p) => p.id === msg.preset.id);
+          if (idx >= 0) {
+            this.presets[idx] = msg.preset;
+          } else {
+            this.presets.push(msg.preset);
+          }
+          this.publish({ type: 'preference', key: PRESETS_STORAGE_KEY, value: this.presets });
+          this.pushState();
+          return;
+        }
+
+        case 'delete_preset':
+          this.presets = this.presets.filter((p) => p.id !== msg.presetId);
+          this.publish({ type: 'preference', key: PRESETS_STORAGE_KEY, value: this.presets });
+          this.pushState();
+          return;
+
+        case 'memory_refresh':
+          this.memoryEntries = await this.memoryManager.listEntries({
+            query: msg.query,
+            scope: msg.scope,
+          });
+          this.pushState();
+          return;
+
+        case 'memory_write':
+          await this.memoryManager.writeEntry(msg.input);
+          await this.reloadMemoryEntries();
+          this.toast('info', `Saved memory note "${msg.input.title}".`);
+          return;
+
+        case 'memory_import_existing': {
+          const imported = await this.memoryManager.importExistingContextFiles(this.workspaceRoot);
+          await this.reloadMemoryEntries();
+          this.toast(
+            'info',
+            imported.length > 0
+              ? `Imported ${imported.length} file(s) into combined memory.`
+              : 'No CLAUDE.md, AGENTS.md, or GEMINI.md files found to import.',
+          );
+          return;
+        }
+
+      }
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : String(err);
+      this.toast('error', message);
+    }
+  }
+
+  private async handleSteerOrchestrator(
+    msg: Extract<WebviewToHostMessage, { type: 'steer_orchestrator' }>,
+  ): Promise<void> {
+    let text = msg.text.trimEnd();
+    let attachments = msg.attachments;
+
+    if (msg.queuedMessageId) {
+      const idx = this.queuedMessages.findIndex((q) => q.id === msg.queuedMessageId);
+      if (idx >= 0) {
+        const [removed] = this.queuedMessages.splice(idx, 1);
+        if (removed) {
+          if (!text) text = removed.text;
+          if (!attachments || attachments.length === 0) attachments = removed.attachments;
+        }
+      }
+    }
+
+    const promptText =
+      text ||
+      (attachments && attachments.length > 0
+        ? 'Please inspect the newly attached file(s) / image(s).'
+        : '');
+    if (!promptText) {
+      this.pushState();
+      return;
+    }
+
+    // If the orchestrator finished right before the user clicked Steer, send as a normal message
+    if (!this.activeOrchestratorRunId) {
+      if (this.startingTurn) {
+        const rejectedMsg: ChatMessage = {
+          id: `msg-${crypto.randomBytes(4).toString('hex')}`,
+          role: 'user',
+          content: promptText,
+          attachments: attachments && attachments.length > 0 ? attachments : undefined,
+          isSteer: true,
+          steerStatus: 'rejected',
+          steerError: 'Orchestrator turn is still starting; retry steering once it is running.',
+          createdAt: new Date().toISOString(),
+        };
+        this.activeConversation.messages.push(rejectedMsg);
+        await this.persistActiveConversation();
+        this.pushState();
+        this.toast('error', `Steer rejected: ${rejectedMsg.steerError}`);
+        return;
+      }
+      await this.handleSendChat({
+        type: 'send_chat',
+        text: promptText,
+        provider: this.orchestratorConfig.provider,
+        model: this.orchestratorConfig.model,
+        effort: this.orchestratorConfig.effort,
+        permissionMode: this.orchestratorConfig.permissionMode,
+        attachments,
+      });
+      return;
+    }
+
+    const closedPrev = this.closeActiveOrchestratorMessage();
+    const steerUserMsg: ChatMessage = {
+      id: `msg-${crypto.randomBytes(4).toString('hex')}`,
+      role: 'user',
+      content: promptText,
+      attachments: attachments && attachments.length > 0 ? attachments : undefined,
+      isSteer: true,
+      steerStatus: 'pending',
+      createdAt: new Date().toISOString(),
+    };
+
+    if (closedPrev) {
+      this.activeConversation.messages.push(steerUserMsg);
+    } else {
+      const activeIdx = this.activeOrchestratorMsgId
+        ? this.activeConversation.messages.findIndex((m) => m.id === this.activeOrchestratorMsgId)
+        : -1;
+      if (activeIdx >= 0) {
+        this.activeConversation.messages.splice(activeIdx, 0, steerUserMsg);
+      } else {
+        this.activeConversation.messages.push(steerUserMsg);
+      }
+    }
+    await this.persistActiveConversation();
+    this.pushState();
+
+    try {
+      const rec = await this.subagentManager.updateSubagent({
+        runId: this.activeOrchestratorRunId,
+        message: promptText,
+        mode: 'steer',
+        source: 'user',
+        attachments,
+      });
+      if (rec.status === 'failed') {
+        steerUserMsg.steerStatus = 'rejected';
+        steerUserMsg.steerError = rec.error || 'The orchestrator could not accept the live steer.';
+        await this.persistActiveConversation();
+        this.pushState();
+        this.toast('error', `Steer rejected: ${steerUserMsg.steerError}`);
+      } else {
+        steerUserMsg.steerStatus = 'accepted';
+        steerUserMsg.steerDelivery = rec.status;
+        await this.persistActiveConversation();
+        this.pushState();
+        this.toast('info', `Steer accepted (${rec.status.replace(/_/g, ' ')})`);
+      }
+    } catch (err: unknown) {
+      steerUserMsg.steerStatus = 'rejected';
+      steerUserMsg.steerError = err instanceof Error ? err.message : String(err);
+      await this.persistActiveConversation();
+      this.pushState();
+      this.toast('error', `Steer rejected: ${steerUserMsg.steerError}`);
+    }
+  }
+
+  private normalizeOrchestratorEffort(
+    provider: ProviderId,
+    model: string,
+    requested: EffortLevel,
+  ): EffortLevel {
+    if (provider === 'antigravity' && isAgyNoEffortModel(model)) {
+      return 'default';
+    }
+    const modelDesc = this.quotaAggregator
+      .getState()
+      .models.find((m) => m.provider === provider && m.id === model);
+    return modelDesc ? resolveValidEffort(modelDesc, requested) : requested;
+  }
+
+  private async handleForceSwitchOrchestrator(
+    msg: Extract<WebviewToHostMessage, { type: 'force_switch_orchestrator' }>,
+  ): Promise<void> {
+    const targetPermission = msg.permissionMode ?? this.orchestratorConfig.permissionMode;
+    const normalizedEffort = this.normalizeOrchestratorEffort(msg.provider, msg.model, msg.effort);
+    const prevConfig = this.orchestratorConfig;
+
+    this.orchestratorConfig = {
+      provider: msg.provider,
+      model: msg.model,
+      effort: normalizedEffort,
+      permissionMode: targetPermission,
+    };
+    this.publish({
+      type: 'preference',
+      key: ORCH_CONFIG_STORAGE_KEY,
+      value: this.orchestratorConfig,
+    });
+
+    const targetLabel =
+      normalizedEffort === 'default'
+        ? `${msg.provider}/${msg.model}`
+        : `${msg.provider}/${msg.model} (${normalizedEffort})`;
+
+    // Case 1: Orchestrator is actively running or starting a turn — interrupt ONLY the orchestrator
+    // (leaving all subagents and pending subagent questions untouched) and immediately hand off.
+    if (this.activeOrchestratorRunId || this.startingTurn) {
+      const oldRunId = this.activeOrchestratorRunId;
+      const oldRun = oldRunId ? this.subagentManager.getRun(oldRunId) : undefined;
+      if (oldRun?.sessionId) {
+        this.activeConversation.orchestratorSessionByProvider[oldRun.provider] = oldRun.sessionId;
+      }
+      const prevProvider = oldRun?.provider ?? prevConfig.provider;
+      const prevLabel = oldRun
+        ? `${oldRun.provider}/${oldRun.model}`
+        : `${prevConfig.provider}/${prevConfig.model}`;
+
+      this.pendingForcedSwitch = {
+        provider: msg.provider,
+        model: msg.model,
+        effort: normalizedEffort,
+        permissionMode: targetPermission,
+        note: msg.note?.trim() || undefined,
+        prevLabel,
+        prevProvider,
+        prevPartialOutput: oldRun?.outputText.slice(-2500) || undefined,
+      };
+      this.manualStopRequested = false;
+      this.pushState();
+      this.toast('info', `Switching orchestrator to ${targetLabel}…`);
+
+      if (oldRunId) {
+        this.closeActiveOrchestratorMessage(oldRun);
+        await this.subagentManager.cancelSubagent(oldRunId);
+      }
+      return;
+    }
+
+    // Case 2: Orchestrator is idle. If there are active subagents, pending questions, an existing
+    // conversation, or an explicit note, immediately launch a takeover turn on the new model.
+    const liveSubagents = this.getLiveSubagents();
+    const pendingQuestions = this.subagentManager
+      .getPendingSubagentQuestions()
+      .filter((q) => q.status === 'waiting_coordinator');
+    const note = msg.note?.trim() || undefined;
+    const hasContextToTakeOver =
+      liveSubagents.length > 0 ||
+      pendingQuestions.length > 0 ||
+      this.activeConversation.messages.length > 0 ||
+      Boolean(note);
+
+    this.pushState();
+
+    if (!hasContextToTakeOver) {
+      this.toast('info', `Orchestrator set to ${targetLabel}.`);
+      return;
+    }
+
+    const lastAssistant = [...this.activeConversation.messages]
+      .reverse()
+      .find((m) => m.role === 'assistant');
+    const prevProvider = lastAssistant?.provider ?? prevConfig.provider;
+    const prevLabel = lastAssistant
+      ? `${lastAssistant.provider ?? prevConfig.provider}/${lastAssistant.model ?? prevConfig.model}`
+      : `${prevConfig.provider}/${prevConfig.model}`;
+    const switchingProvider = prevProvider !== msg.provider;
+
+    this.toast('info', `Handing over orchestrator to ${targetLabel}…`);
+
+    const promptText = this.buildForcedSwitchPrompt({
+      prevLabel,
+      nextLabel: targetLabel,
+      sameProvider: !switchingProvider,
+      note,
+    });
+
+    const outcome = await this.executeOrchestratorTurn({
+      promptText,
+      provider: msg.provider,
+      model: msg.model,
+      effort: normalizedEffort,
+      permissionMode: targetPermission,
+      recordUserMessage: false,
+      freshSession: switchingProvider,
+    });
+    this.drainAfterOrchestratorTurn(outcome.convIdAtStart);
+  }
+
+  private getLiveSubagents() {
+    return this.subagentManager
+      .getRuns()
+      .filter(
+        (r) =>
+          r.role !== 'Orchestrator' &&
+          (r.status === 'running' ||
+            r.status === 'queued' ||
+            r.status === 'waiting_approval' ||
+            r.status === 'waiting_for_quota'),
+      );
+  }
+
+  private buildForcedSwitchPrompt(params: {
+    prevLabel?: string;
+    nextLabel: string;
+    sameProvider: boolean;
+    prevPartialOutput?: string;
+    note?: string;
+  }): string {
+    const liveSubagents = this.getLiveSubagents();
+    const pendingQuestions = this.subagentManager
+      .getPendingSubagentQuestions()
+      .filter((q) => q.status === 'waiting_coordinator');
+
+    const sections: string[] = [
+      `[MANUAL ORCHESTRATOR SWITCH] The user manually switched the Main Orchestrator${
+        params.prevLabel ? ` from ${params.prevLabel}` : ''
+      } to ${params.nextLabel}. Take over immediately as Main Orchestrator without restarting running subagents.`,
+    ];
+
+    if (params.note) {
+      sections.push(`User instruction for this switch:\n${params.note}`);
+    }
+
+    if (params.prevPartialOutput && params.prevPartialOutput.trim().length > 0) {
+      sections.push(
+        `Partial output produced by the previous orchestrator right before the switch:\n${params.prevPartialOutput.trim()}`,
+      );
+    }
+
+    if (liveSubagents.length > 0) {
+      const lines = liveSubagents.map((s) => {
+        const parts = [
+          `runId=${s.id}`,
+          `role="${s.role}"`,
+          `model=${s.provider}/${s.model}`,
+          `status=${s.status}`,
+        ];
+        if (s.latestStep) parts.push(`step="${s.latestStep}"`);
+        if (s.worktreePath) parts.push(`worktree="${s.worktreePath}"`);
+        return `- ${parts.join(' · ')}`;
+      });
+      sections.push(
+        `Currently active Vexil subagents (still running — do NOT recreate them; coordinate via wait_for_subagents / update_subagent):\n${lines.join('\n')}`,
+      );
+    }
+
+    if (pendingQuestions.length > 0) {
+      const qLines = pendingQuestions.map(
+        (q) =>
+          `- questionId=${q.id} · subagent=${q.role} (${q.runId}): ${q.question}${
+            q.context ? ` [context: ${q.context}]` : ''
+          }`,
+      );
+      sections.push(
+        `Pending subagent questions waiting for your decision (handle via answer_subagent_question or ask_user with relayToSubagentQuestionId):\n${qLines.join('\n')}`,
+      );
+    }
+
+    sections.push(
+      params.sameProvider
+        ? 'Continue smoothly from where the previous turn left off.'
+        : 'Review the conversation history, shared memory, and active subagent state above, then continue coordinating seamlessly.',
+    );
+
+    return sections.join('\n\n');
+  }
+
+  private async handleSendChat(
+    msg: Extract<WebviewToHostMessage, { type: 'send_chat' }>,
+  ): Promise<void> {
+    const normalizedEffort = this.normalizeOrchestratorEffort(msg.provider, msg.model, msg.effort);
+    this.orchestratorConfig = {
+      provider: msg.provider,
+      model: msg.model,
+      effort: normalizedEffort,
+      permissionMode: msg.permissionMode,
+    };
+
+    const promptText =
+      msg.text.trimEnd() ||
+      (msg.attachments && msg.attachments.length > 0
+        ? 'Please inspect the attached file(s) / image(s).'
+        : '');
+    if (!promptText) return;
+
+    // Handle new messages while Orchestrator is actively working: Queue (default) or Steer live
+    if (this.startingTurn || this.activeOrchestratorRunId) {
+      if (!this.startingTurn && msg.busyMode === 'steer') {
+        await this.handleSteerOrchestrator({
+          type: 'steer_orchestrator',
+          text: promptText,
+          attachments: msg.attachments,
+        });
+        return;
+      }
+
+      const queued: QueuedChatMessage = {
+        id: `qmsg-${crypto.randomBytes(4).toString('hex')}`,
+        text: promptText,
+        provider: msg.provider,
+        model: msg.model,
+        effort: normalizedEffort,
+        permissionMode: msg.permissionMode,
+        attachments: msg.attachments && msg.attachments.length > 0 ? msg.attachments : undefined,
+        queuedAt: new Date().toISOString(),
+      };
+      this.queuedMessages.push(queued);
+      this.pushState();
+      this.toast(
+        'info',
+        `Message queued (#${this.queuedMessages.length}) — will send when current turn finishes.`,
+      );
+      return;
+    }
+
+    const outcome = await this.executeOrchestratorTurn({
+      promptText,
+      provider: msg.provider,
+      model: msg.model,
+      effort: normalizedEffort,
+      permissionMode: msg.permissionMode,
+      attachments: msg.attachments,
+      recordUserMessage: true,
+    });
+    this.drainAfterOrchestratorTurn(outcome.convIdAtStart);
+  }
+
+  private clearPendingSubagentWake(): void {
+    if (this.subagentWakeTimer) {
+      clearTimeout(this.subagentWakeTimer);
+      this.subagentWakeTimer = undefined;
+    }
+    this.pendingWakeSubagentIds.clear();
+  }
+
+  private async handleCleanStopSession(
+    msg: Extract<WebviewToHostMessage, { type: 'clean_stop_session' }>,
+  ): Promise<void> {
+    if (this.cleanStopState?.active) {
+      this.toast('info', 'Clean stop is already in progress…');
+      return;
+    }
+
+    const liveSubagents = this.getLiveSubagents();
+    const orchRunning = Boolean(this.activeOrchestratorRunId || this.startingTurn);
+    if (liveSubagents.length === 0 && !orchRunning && this.activeConversation.messages.length === 0) {
+      this.toast('info', 'Nothing active to cleanly stop.');
+      return;
+    }
+
+    this.cleanStopAborted = false;
+    this.pendingForcedSwitch = undefined;
+    this.queuedMessages = [];
+    this.clearPendingSubagentWake();
+
+    const userNote = msg.note?.trim();
+    const trackedSubagentIds = liveSubagents.map((s) => s.id);
+    this.cleanStopState = {
+      active: true,
+      phase: trackedSubagentIds.length > 0 ? 'stopping_subagents' : 'stopping_orchestrator',
+      remainingSubagentIds: [...trackedSubagentIds],
+      startedAt: new Date().toISOString(),
+    };
+    this.pushState();
+
+    try {
+      if (trackedSubagentIds.length > 0) {
+        this.toast(
+          'info',
+          `Clean stop started — asking ${trackedSubagentIds.length} subagent${trackedSubagentIds.length > 1 ? 's' : ''} to save handoffs and finish cleanly…`,
+        );
+
+        const subagentStopPrompt = [
+          '[CLEAN STOP REQUESTED BY USER]',
+          'The user is cleanly stopping this entire session. Wrap up immediately and exit cleanly:',
+          '1. Do NOT start any new work, edits, or long builds/tests.',
+          '2. Release any shared lock/slot/process you hold and leave the working tree in a clean, coherent state.',
+          '3. Update your checklist via `update_todo_list` so completed and remaining items are accurate.',
+          '4. Save a concise handoff note via `memory_write` (`category: "handoffs"`, tags `["clean-stop", "handoff"]`) with your branch/worktree, exact progress, changed files, blockers, and the exact next step to resume.',
+          '5. Reply with a brief summary including the handoff path and finish your turn immediately.',
+          ...(userNote ? [`\nUser note: ${userNote}`] : []),
+        ].join('\n');
+
+        await this.subagentManager.broadcastUpdate({
+          runIds: trackedSubagentIds,
+          message: subagentStopPrompt,
+          mode: 'steer',
+          source: 'user',
+        });
+
+        if (this.activeOrchestratorRunId) {
+          void this.subagentManager.updateSubagent({
+            runId: this.activeOrchestratorRunId,
+            message:
+              '[CLEAN STOP IN PROGRESS] The user triggered a clean stop of the session. All active subagents have been instructed to write handoffs and exit. Do NOT spawn any new subagents — wait for them to finish cleanly, then you will write the final session handoff and stop.',
+            mode: 'steer',
+            source: 'user',
+          });
+        }
+
+        await Promise.allSettled(
+          trackedSubagentIds.map(async (id) => {
+            await this.subagentManager.waitForCompletion(id);
+            this.subagentManager.markRunReported(id);
+            if (this.cleanStopState) {
+              this.cleanStopState = {
+                ...this.cleanStopState,
+                remainingSubagentIds: this.cleanStopState.remainingSubagentIds.filter(
+                  (rem) => rem !== id,
+                ),
+              };
+              this.pushState();
+            }
+          }),
+        );
+      }
+
+      if (this.cleanStopAborted) return;
+
+      this.cleanStopState = {
+        active: true,
+        phase: 'stopping_orchestrator',
+        remainingSubagentIds: [],
+        startedAt: this.cleanStopState?.startedAt ?? new Date().toISOString(),
+      };
+      this.pushState();
+      this.toast('info', 'Subagents stopped cleanly — Orchestrator writing final handoff…');
+
+      const stoppedSubagents = trackedSubagentIds
+        .map((id) => this.subagentManager.getRun(id))
+        .filter((r): r is SubagentRun => Boolean(r));
+      const finalHandoffPrompt = buildCleanStopOrchestratorPrompt(stoppedSubagents, userNote);
+
+      if (this.activeOrchestratorRunId) {
+        const activeOrchId = this.activeOrchestratorRunId;
+        await this.subagentManager.updateSubagent({
+          runId: activeOrchId,
+          message: finalHandoffPrompt,
+          mode: 'steer',
+          source: 'user',
+        });
+        await this.subagentManager.waitForCompletion(activeOrchId);
+      } else if (!this.startingTurn) {
+        const cfg = this.orchestratorConfig;
+        await this.executeOrchestratorTurn({
+          promptText: finalHandoffPrompt,
+          provider: cfg.provider,
+          model: cfg.model,
+          effort: cfg.effort,
+          permissionMode: cfg.permissionMode,
+          recordUserMessage: false,
+        });
+      }
+
+      if (!this.cleanStopAborted) {
+        this.manualStopRequested = true;
+        this.toast('info', 'Clean stop complete — all handoffs saved and session stopped cleanly.');
+      }
+    } finally {
+      this.cleanStopState = undefined;
+      this.clearPendingSubagentWake();
+      this.pushState();
+    }
+  }
+
+  private handleSubagentTerminalEvent(finishedRun: SubagentRun): void {
+    if (this.manualStopRequested || this.cleanStopState?.active) return;
+    if (finishedRun.status !== 'completed' && finishedRun.status !== 'failed') return;
+    if (finishedRun.conversationId !== this.activeConversation.meta.id) return;
+    if (!finishedRun.parentRunId) return;
+    const parent = this.subagentManager.getRun(finishedRun.parentRunId);
+    if (!parent || parent.role !== 'Orchestrator') return;
+    if (this.subagentManager.isRunReported(finishedRun.id)) return;
+
+    this.pendingWakeSubagentIds.add(finishedRun.id);
+
+    // If the orchestrator is currently busy (e.g. inside wait_for_subagents), wait until it finishes
+    // or receives the result directly; drainAfterOrchestratorTurn will check any remaining unreported runs.
+    if (this.activeOrchestratorRunId || this.startingTurn) return;
+
+    const stillActiveOrchestratorChildren = this.getLiveSubagents().filter(
+      (r) => r.conversationId === this.activeConversation.meta.id && Boolean(r.parentRunId),
+    );
+    const shouldWakeNow =
+      finishedRun.status === 'failed' || stillActiveOrchestratorChildren.length === 0;
+    if (!shouldWakeNow) return;
+
+    if (this.subagentWakeTimer) {
+      clearTimeout(this.subagentWakeTimer);
+    }
+    // Short 2s batch window so closely timed subagent completions trigger a single Orchestrator turn.
+    const delayMs = this.options.usagePollIntervalSeconds > 3000 ? 150 : 2000;
+    this.subagentWakeTimer = setTimeout(() => {
+      this.subagentWakeTimer = undefined;
+      void this.flushSubagentEventWake();
+    }, delayMs);
+  }
+
+  private async flushSubagentEventWake(): Promise<void> {
+    if (this.manualStopRequested || this.activeOrchestratorRunId || this.startingTurn) return;
+
+    const runsToReport: SubagentRun[] = [];
+    for (const id of Array.from(this.pendingWakeSubagentIds)) {
+      this.pendingWakeSubagentIds.delete(id);
+      if (this.subagentManager.isRunReported(id)) continue;
+      const run = this.subagentManager.getRun(id);
+      if (!run || run.conversationId !== this.activeConversation.meta.id) continue;
+      if (run.status === 'completed' || run.status === 'failed') {
+        this.subagentManager.markRunReported(run.id);
+        runsToReport.push(run);
+      }
+    }
+    if (runsToReport.length === 0) return;
+
+    const stillActive = this.getLiveSubagents().filter(
+      (r) => r.conversationId === this.activeConversation.meta.id,
+    );
+    const cfg = this.orchestratorConfig;
+    const outcome = await this.executeOrchestratorTurn({
+      promptText: formatSubagentCompletionEventPrompt(runsToReport, stillActive),
+      provider: cfg.provider,
+      model: cfg.model,
+      effort: cfg.effort,
+      permissionMode: cfg.permissionMode,
+      recordUserMessage: false,
+    });
+    this.drainAfterOrchestratorTurn(outcome.convIdAtStart);
+  }
+
+  private async scheduleSubagentQuestionTriage(): Promise<void> {
+    if (this.startingTurn || this.activeOrchestratorRunId) return;
+    const pending = this.subagentManager
+      .getPendingSubagentQuestions()
+      .filter((q) => q.status === 'waiting_coordinator');
+    if (pending.length === 0) return;
+
+    await this.handleSubagentQuestionsTurn(pending);
+  }
+
+  private async handleSubagentQuestionsTurn(
+    questions: readonly PendingSubagentQuestion[],
+  ): Promise<void> {
+    if (questions.length === 0 || this.startingTurn || this.activeOrchestratorRunId) return;
+
+    let isRetry = false;
+    for (const q of questions) {
+      const nextAttempt = (this.subagentQuestionAttempts.get(q.id) ?? 0) + 1;
+      this.subagentQuestionAttempts.set(q.id, nextAttempt);
+      if (nextAttempt > 1) isRetry = true;
+    }
+
+    const cfg = this.orchestratorConfig;
+    const outcome = await this.executeOrchestratorTurn({
+      promptText: formatSubagentQuestionTriagePrompt(questions, isRetry),
+      provider: cfg.provider,
+      model: cfg.model,
+      effort: cfg.effort,
+      permissionMode: cfg.permissionMode,
+      recordUserMessage: false,
+    });
+
+    const stillWaiting = new Set(
+      this.subagentManager
+        .getPendingSubagentQuestions()
+        .filter((q) => q.status === 'waiting_coordinator')
+        .map((q) => q.id),
+    );
+
+    if (outcome.switched) {
+      // A forced orchestrator switch took over — keep pending questions alive for the new orchestrator.
+      for (const q of questions) {
+        if (stillWaiting.has(q.id)) {
+          this.subagentQuestionAttempts.set(
+            q.id,
+            Math.max(0, (this.subagentQuestionAttempts.get(q.id) ?? 1) - 1),
+          );
+        }
+      }
+      this.drainAfterOrchestratorTurn(outcome.convIdAtStart);
+      return;
+    }
+
+    for (const q of questions) {
+      if (!stillWaiting.has(q.id)) {
+        this.subagentQuestionAttempts.delete(q.id);
+        continue;
+      }
+      const attempts = this.subagentQuestionAttempts.get(q.id) ?? 0;
+      if (!outcome.completed || this.manualStopRequested || attempts >= 2) {
+        const reason = outcome.error
+          ? `Orchestrator failed while triaging question: ${outcome.error}`
+          : this.manualStopRequested
+            ? 'Orchestrator was stopped before answering.'
+            : 'Orchestrator finished without answering or forwarding the question.';
+        this.subagentManager.failSubagentQuestion(q.id, reason);
+        this.subagentQuestionAttempts.delete(q.id);
+        this.toast('warning', `Could not resolve question from ${q.role}: ${reason}`);
+      }
+    }
+
+    this.drainAfterOrchestratorTurn(outcome.convIdAtStart);
+  }
+
+  private async executeOrchestratorTurn(params: {
+    promptText: string;
+    provider: ProviderId;
+    model: string;
+    effort: EffortLevel;
+    permissionMode: PermissionMode;
+    attachments?: AttachmentRef[];
+    recordUserMessage: boolean;
+    freshSession?: boolean;
+  }): Promise<{ completed: boolean; switched?: boolean; error?: string; convIdAtStart: string }> {
+    const normalizedEffort = this.normalizeOrchestratorEffort(
+      params.provider,
+      params.model,
+      params.effort,
+    );
+    this.startingTurn = true;
+    this.manualStopRequested = false;
+    const convIdAtStart = this.activeConversation.meta.id;
+
+    const priorMessages = [...this.activeConversation.messages];
+    const assistantMsg: ChatMessage = {
+      id: `msg-${crypto.randomBytes(4).toString('hex')}`,
+      role: 'assistant',
+      content: '',
+      thoughts: '',
+      provider: params.provider,
+      model: params.model,
+      effort: normalizedEffort,
+      createdAt: new Date().toISOString(),
+      isStreaming: true,
+    };
+
+    if (params.recordUserMessage) {
+      const userMsg: ChatMessage = {
+        id: `msg-${crypto.randomBytes(4).toString('hex')}`,
+        role: 'user',
+        content: params.promptText,
+        attachments:
+          params.attachments && params.attachments.length > 0 ? params.attachments : undefined,
+        createdAt: new Date().toISOString(),
+      };
+      this.activeConversation.messages.push(userMsg, assistantMsg);
+    } else {
+      this.activeConversation.messages.push(assistantMsg);
+    }
+
+    if (params.freshSession) {
+      delete this.activeConversation.orchestratorSessionByProvider[params.provider];
+    }
+    const existingSessionId = params.freshSession
+      ? undefined
+      : this.activeConversation.orchestratorSessionByProvider[params.provider];
+    const priorHistoryBlock = !existingSessionId
+      ? buildPriorHistoryContext(priorMessages)
+      : undefined;
+
+    const launchOrchestrator = async (resumeId?: string, extraSystem?: string) =>
+      this.subagentManager.spawnSubagent(
+        {
+          role: 'Orchestrator',
+          provider: params.provider,
+          model: params.model,
+          effort: normalizedEffort,
+          prompt: params.promptText,
+          systemPrompt: extraSystem,
+          permissionMode: params.permissionMode,
+          workspaceMode: 'shared',
+          cwd: this.workspaceRoot,
+          conversationId: this.activeConversation.meta.id,
+          turnMessageId: assistantMsg.id,
+          attachments: params.attachments,
+        },
+        {
+          isOrchestrator: true,
+          resumeSessionId: resumeId,
+        },
+      );
+
+    try {
+      await this.persistActiveConversation();
+      this.pushState();
+      let run;
+      try {
+        run = await launchOrchestrator(existingSessionId, priorHistoryBlock);
+      } catch (resumeErr: unknown) {
+        if (!existingSessionId) throw resumeErr;
+        // Saved CLI thread expired or was pruned externally — seamlessly re-hydrate from saved chat history!
+        delete this.activeConversation.orchestratorSessionByProvider[params.provider];
+        run = await launchOrchestrator(undefined, buildPriorHistoryContext(priorMessages));
+      }
+
+      this.startingTurn = false;
+      this.activeOrchestratorRunId = run.id;
+      this.activeOrchestratorMsgId = assistantMsg.id;
+      this.activeOrchestratorSegment = {
+        runId: run.id,
+        messageId: assistantMsg.id,
+        outputStart: 0,
+        thoughtsStart: 0,
+        toolStart: 0,
+        closed: false,
+      };
+      this.closedOrchestratorSegments = [];
+      this.lastOrchestratorStreamKind = undefined;
+      const startReserve = buildOrchestratorReserveWarning(
+        this.orchestratorPolicy,
+        this.quotaAggregator.getState(),
+        run.provider,
+        run.model,
+      );
+      if (startReserve.triggered) {
+        this.reserveWarnedRunIds.add(run.id);
+        this.toast(
+          'warning',
+          `${startReserve.bucketLabel ?? run.provider} is at ${startReserve.remainingPercent}% remaining (within ${this.orchestratorPolicy.orchestratorReserveQuotaPercent}% reserve) — Orchestrator instructed to persist state before exhaustion.`,
+        );
+      }
+      assistantMsg.provider = run.provider;
+      assistantMsg.model = run.model;
+      assistantMsg.effort = run.effort;
+      assistantMsg.subagentIds = [run.id];
+      this.pushState();
+
+      // If a forced switch arrived while the turn was still starting, cancel immediately.
+      if (this.pendingForcedSwitch) {
+        await this.subagentManager.cancelSubagent(run.id);
+      }
+
+      await this.subagentManager.waitForCompletion(run.id);
+      const finalRun = this.subagentManager.getRun(run.id);
+      if (finalRun?.sessionId) {
+        this.activeConversation.orchestratorSessionByProvider[finalRun.provider] = finalRun.sessionId;
+      }
+
+      if (finalRun) {
+        this.syncClosedSegmentTools(finalRun);
+        const seg = this.activeOrchestratorSegment;
+        if (seg && !seg.closed) {
+          const activeMsg =
+            this.activeConversation.messages.find((m) => m.id === seg.messageId) ?? assistantMsg;
+          this.applySegmentSlice(activeMsg, finalRun, seg);
+          activeMsg.error = finalRun.error;
+          activeMsg.isStreaming = false;
+        } else if (seg && seg.closed) {
+          const hasTrailing =
+            finalRun.outputText.length > seg.outputStart ||
+            finalRun.thoughtsText.length > seg.thoughtsStart ||
+            finalRun.toolCalls.length > seg.toolStart ||
+            Boolean(finalRun.error);
+          if (hasTrailing) {
+            const finalMsg = this.openNextOrchestratorMessage(finalRun);
+            finalMsg.error = finalRun.error;
+            finalMsg.isStreaming = false;
+          }
+        }
+      } else {
+        assistantMsg.isStreaming = false;
+      }
+
+      const wasForcedSwitch = Boolean(this.pendingForcedSwitch);
+      this.activeOrchestratorRunId = undefined;
+      this.activeOrchestratorMsgId = undefined;
+      this.activeOrchestratorSegment = undefined;
+      this.closedOrchestratorSegments = [];
+      this.lastOrchestratorStreamKind = undefined;
+      this.reserveWarnedRunIds.delete(run.id);
+      await this.persistActiveConversation();
+      this.pushState();
+      return {
+        completed: finalRun?.status === 'completed' && !finalRun.error,
+        switched: wasForcedSwitch,
+        error: finalRun?.error,
+        convIdAtStart,
+      };
+    } catch (err: unknown) {
+      const error = err instanceof Error ? err.message : String(err);
+      const failedRunId = this.activeOrchestratorRunId;
+      const seg = this.activeOrchestratorSegment;
+      const targetMsg =
+        (seg && !seg.closed
+          ? this.activeConversation.messages.find((m) => m.id === seg.messageId)
+          : undefined) ?? assistantMsg;
+      const wasForcedSwitch = Boolean(this.pendingForcedSwitch);
+      this.startingTurn = false;
+      targetMsg.error = error;
+      targetMsg.isStreaming = false;
+      this.activeOrchestratorRunId = undefined;
+      this.activeOrchestratorMsgId = undefined;
+      this.activeOrchestratorSegment = undefined;
+      this.closedOrchestratorSegments = [];
+      this.lastOrchestratorStreamKind = undefined;
+      if (failedRunId) this.reserveWarnedRunIds.delete(failedRunId);
+      await this.persistActiveConversation();
+      this.pushState();
+      return { completed: false, switched: wasForcedSwitch, error, convIdAtStart };
+    }
+  }
+
+  private drainAfterOrchestratorTurn(convIdAtStart: string): void {
+    const forced = this.pendingForcedSwitch;
+    if (forced) {
+      this.pendingForcedSwitch = undefined;
+      const sameProvider = forced.prevProvider === forced.provider;
+      const nextLabel =
+        forced.effort === 'default'
+          ? `${forced.provider}/${forced.model}`
+          : `${forced.provider}/${forced.model} (${forced.effort})`;
+      const promptText = this.buildForcedSwitchPrompt({
+        prevLabel: forced.prevLabel,
+        nextLabel,
+        sameProvider,
+        prevPartialOutput: forced.prevPartialOutput,
+        note: forced.note,
+      });
+      void this.executeOrchestratorTurn({
+        promptText,
+        provider: forced.provider,
+        model: forced.model,
+        effort: forced.effort,
+        permissionMode: forced.permissionMode,
+        recordUserMessage: false,
+        freshSession: !sameProvider,
+      }).then((outcome) => {
+        this.drainAfterOrchestratorTurn(outcome.convIdAtStart);
+      });
+      return;
+    }
+
+    if (this.manualStopRequested) return;
+
+    const unansweredQuestions = this.subagentManager
+      .getPendingSubagentQuestions()
+      .filter((q) => q.status === 'waiting_coordinator');
+    if (unansweredQuestions.length > 0) {
+      void this.scheduleSubagentQuestionTriage();
+      return;
+    }
+
+    if (
+      this.activeConversation.meta.id === convIdAtStart &&
+      this.pendingWakeSubagentIds.size > 0
+    ) {
+      const stillActiveOrchestratorChildren = this.getLiveSubagents().filter(
+        (r) => r.conversationId === this.activeConversation.meta.id && Boolean(r.parentRunId),
+      );
+      const hasPendingFailure = Array.from(this.pendingWakeSubagentIds).some((id) => {
+        const r = this.subagentManager.getRun(id);
+        return r?.status === 'failed' && !this.subagentManager.isRunReported(id);
+      });
+      if (hasPendingFailure || stillActiveOrchestratorChildren.length === 0) {
+        void this.flushSubagentEventWake();
+        return;
+      }
+    }
+
+    if (
+      this.activeConversation.meta.id === convIdAtStart &&
+      this.queuedMessages.length > 0
+    ) {
+      const next = this.queuedMessages.shift();
+      if (next) {
+        this.pushState();
+        void this.handleSendChat({
+          type: 'send_chat',
+          text: next.text,
+          provider: next.provider,
+          model: next.model,
+          effort: next.effort,
+          permissionMode: next.permissionMode,
+          attachments: next.attachments,
+        });
+      }
+    }
+  }
+
+  private async resetConversationBeforeSwitch(): Promise<void> {
+    this.manualStopRequested = true;
+    this.pendingForcedSwitch = undefined;
+    this.clearPendingSubagentWake();
+    this.queuedMessages = [];
+    if (this.activeOrchestratorRunId) {
+      await this.subagentManager.cancelSubagent(this.activeOrchestratorRunId);
+      this.activeOrchestratorRunId = undefined;
+    }
+    if (this.activeConversation.messages.length > 0) {
+      await this.persistActiveConversation();
+    }
+  }
+
+  private async startNewConversation(): Promise<void> {
+    await this.resetConversationBeforeSwitch();
+    this.activeConversation = this.conversationStore.createEmpty();
+    this.conversationList = await this.conversationStore.list();
+    this.pushState();
+  }
+
+  private async selectConversation(conversationId: string): Promise<void> {
+    if (conversationId === this.activeConversation.meta.id) return;
+    await this.resetConversationBeforeSwitch();
+    const loaded = await this.conversationStore.load(conversationId);
+    if (!loaded) {
+      this.toast('warning', 'Conversation not found on disk.');
+      return;
+    }
+    this.activeConversation = loaded;
+    this.conversationList = await this.conversationStore.list();
+    this.pushState();
+  }
+
+  private async deleteConversation(conversationId: string): Promise<void> {
+    await this.conversationStore.delete(conversationId);
+    this.conversationList = await this.conversationStore.list();
+
+    if (conversationId === this.activeConversation.meta.id) {
+      const nextMeta = this.conversationList[0];
+      const loaded = nextMeta ? await this.conversationStore.load(nextMeta.id) : undefined;
+      this.activeConversation = loaded ?? this.conversationStore.createEmpty();
+    }
+    this.pushState();
+  }
+
+  private persistActiveConversation(): Promise<void> {
+    this.activeConversation = refreshConversationMeta(this.activeConversation);
+    const snapshot = this.activeConversation;
+    const run = this.persistChain
+      .catch(() => {
+        // Keep persistence queue healthy after any transient failure.
+      })
+      .then(async () => {
+        if (snapshot.messages.length > 0) {
+          await this.conversationStore.save(snapshot);
+        }
+        this.conversationList = await this.conversationStore.list();
+      });
+    this.persistChain = run;
+    return run;
+  }
+
+  private persistActiveConversationInBackground(): void {
+    void this.persistActiveConversation().catch((err: unknown) => {
+      console.error('Failed to persist active conversation:', err);
+    });
+  }
+
+  private handleStreamDelta(delta: {
+    runId: string;
+    isOrchestrator: boolean;
+    kind: 'text' | 'thought';
+    delta: string;
+    latestStep?: string;
+  }): void {
+    if (delta.isOrchestrator && delta.runId === this.activeOrchestratorRunId) {
+      this.lastOrchestratorStreamKind = delta.kind;
+      const seg = this.activeOrchestratorSegment;
+      if (seg?.closed) {
+        const run = this.subagentManager.getRun(delta.runId);
+        if (run) {
+          this.openNextOrchestratorMessage(run);
+          this.pushState();
+          return;
+        }
+      }
+      const msg = this.activeConversation.messages.find((m) => m.id === this.activeOrchestratorMsgId);
+      let chunk = delta.delta;
+      if (msg) {
+        if (delta.kind === 'text') {
+          if (msg.content.length === 0) {
+            chunk = chunk.replace(/^\r?\n+/, '');
+          }
+          msg.content += chunk;
+        } else {
+          if (!msg.thoughts) {
+            chunk = chunk.replace(/^\r?\n+/, '');
+          }
+          msg.thoughts = (msg.thoughts ?? '') + chunk;
+        }
+      }
+      if (!chunk) return;
+      this.publish({
+        type: 'stream_delta',
+        target: 'orchestrator',
+        runId: delta.runId,
+        messageId: this.activeOrchestratorMsgId,
+        kind: delta.kind,
+        delta: chunk,
+        latestStep: delta.latestStep,
+        activity: this.computeOrchestratorActivity(),
+      });
+      return;
+    }
+
+    this.publish({
+      type: 'stream_delta',
+      target: 'subagent',
+      runId: delta.runId,
+      kind: delta.kind,
+      delta: delta.delta,
+      latestStep: delta.latestStep,
+      activity: this.activeOrchestratorRunId ? this.computeOrchestratorActivity() : undefined,
+    });
+  }
+
+  private computeOrchestratorActivity(): OrchestratorActivity {
+    if (!this.activeOrchestratorRunId) {
+      return { phase: 'idle', label: 'Idle' };
+    }
+    const orchRun = this.subagentManager.getRun(this.activeOrchestratorRunId);
+
+    if (orchRun?.status === 'waiting_for_quota') {
+      return {
+        phase: 'waiting_for_quota',
+        label: 'Waiting for quota reset…',
+        detail: orchRun.latestStep,
+        latestStep: orchRun.latestStep,
+        startedAt: orchRun.startedAt,
+      };
+    }
+
+    const pendingQs = this.subagentManager.getPendingUserQuestions();
+    if (pendingQs.length > 0) {
+      return {
+        phase: 'waiting_for_user',
+        label: 'Waiting for your answer',
+        detail: pendingQs[0]?.title ?? pendingQs[0]?.questions[0]?.question,
+        latestStep: orchRun?.latestStep ?? '❓ Waiting for your answer…',
+        startedAt: orchRun?.startedAt,
+      };
+    }
+
+    const runningTools = (orchRun?.toolCalls ?? []).filter((t) => t.status === 'running');
+    const latestTool = runningTools[runningTools.length - 1];
+    const activeChildren = this.subagentManager
+      .getRuns()
+      .filter(
+        (r) =>
+          r.role !== 'Orchestrator' &&
+          (r.status === 'running' ||
+            r.status === 'waiting_approval' ||
+            r.status === 'waiting_for_quota'),
+      );
+    const activeChildLatestStep = activeChildren.find((c) => c.latestStep);
+    const childStepSummary = activeChildLatestStep
+      ? `${activeChildLatestStep.role}: ${activeChildLatestStep.latestStep}`
+      : undefined;
+
+    if (latestTool) {
+      if (latestTool.name.includes('wait_for_subagents')) {
+        const names = activeChildren.map((c) => `${c.role} (${c.provider}/${c.model})`);
+        return {
+          phase: 'waiting_for_agents',
+          label:
+            activeChildren.length > 0
+              ? `Waiting for ${activeChildren.length} subagent${activeChildren.length > 1 ? 's' : ''}`
+              : 'Waiting for subagents',
+          detail: names.join(' · ') || undefined,
+          latestStep: childStepSummary ?? orchRun?.latestStep,
+          startedAt: latestTool.startedAt,
+          waitingRunIds: activeChildren.map((c) => c.id),
+        };
+      }
+      if (latestTool.name.includes('spawn_subagent')) {
+        return {
+          phase: 'calling_tool',
+          label: 'Spawning subagent...',
+          detail: latestTool.argsPreview,
+          latestStep: orchRun?.latestStep,
+          startedAt: latestTool.startedAt,
+        };
+      }
+      if (latestTool.name.includes('list_available_models')) {
+        return {
+          phase: 'calling_tool',
+          label: 'Checking available models & quotas...',
+          latestStep: orchRun?.latestStep,
+          startedAt: latestTool.startedAt,
+        };
+      }
+      if (latestTool.name.includes('ask_user')) {
+        return {
+          phase: 'waiting_for_user',
+          label: 'Waiting for your answer',
+          latestStep: orchRun?.latestStep,
+          startedAt: latestTool.startedAt,
+        };
+      }
+      const display = formatToolCallDisplay(latestTool, {
+        resolveRunRole: (id) => this.subagentManager.getRun(id)?.role,
+      });
+      return {
+        phase: 'calling_tool',
+        label: display.isInternal ? display.label : `Running ${display.label}`,
+        detail: display.detail,
+        latestStep: orchRun?.latestStep,
+        startedAt: latestTool.startedAt,
+      };
+    }
+
+    if (this.lastOrchestratorStreamKind === 'thought') {
+      return {
+        phase: 'thinking',
+        label: 'Thinking...',
+        latestStep: orchRun?.latestStep,
+        startedAt: orchRun?.startedAt,
+      };
+    }
+
+    if (this.lastOrchestratorStreamKind === 'text') {
+      return {
+        phase: 'streaming',
+        label: 'Writing response...',
+        latestStep: orchRun?.latestStep,
+        startedAt: orchRun?.startedAt,
+      };
+    }
+
+    if (activeChildren.length > 0) {
+      return {
+        phase: 'waiting_for_agents',
+        label: `Coordinating ${activeChildren.length} active subagent${activeChildren.length > 1 ? 's' : ''}`,
+        detail: activeChildren.map((c) => c.role).join(' · '),
+        latestStep: childStepSummary ?? orchRun?.latestStep,
+        startedAt: orchRun?.startedAt,
+        waitingRunIds: activeChildren.map((c) => c.id),
+      };
+    }
+
+    return {
+      phase: 'thinking',
+      label: 'Thinking...',
+      latestStep: orchRun?.latestStep,
+      startedAt: orchRun?.startedAt,
+    };
+  }
+
+  private isOrchestratorCurrentlyWaiting(run: {
+    id: string;
+    toolCalls: Array<{ name: string; status: string }>;
+  }): boolean {
+    if (this.subagentManager.isRunWaiting(run.id)) return true;
+    return run.toolCalls.some(
+      (t) =>
+        t.status === 'running' &&
+        (t.name.includes('wait_for_subagents') || t.name.includes('ask_user')),
+    );
+  }
+
+  private applySegmentSlice(
+    msg: ChatMessage,
+    run: {
+      provider: ProviderId;
+      model: string;
+      effort: EffortLevel;
+      outputText: string;
+      thoughtsText: string;
+      toolCalls: ChatMessage['toolCalls'];
+      error?: string;
+    },
+    seg: { outputStart: number; thoughtsStart: number; toolStart: number },
+  ): void {
+    msg.provider = run.provider;
+    msg.model = run.model;
+    msg.effort = run.effort;
+    msg.content = run.outputText.slice(seg.outputStart).replace(/^\r?\n+/, '');
+    const slicedThoughts = run.thoughtsText.slice(seg.thoughtsStart).replace(/^\r?\n+/, '');
+    msg.thoughts = slicedThoughts || undefined;
+    const slicedTools = (run.toolCalls ?? []).slice(seg.toolStart).map((t) => ({ ...t }));
+    msg.toolCalls = slicedTools.length > 0 ? slicedTools : undefined;
+    msg.error = run.error;
+  }
+
+  private syncClosedSegmentTools(run: {
+    id: string;
+    toolCalls: NonNullable<ChatMessage['toolCalls']>;
+  }): void {
+    for (const closed of this.closedOrchestratorSegments) {
+      if (closed.runId !== run.id) continue;
+      const closedMsg = this.activeConversation.messages.find((m) => m.id === closed.messageId);
+      if (!closedMsg) continue;
+      const sliced = run.toolCalls.slice(closed.toolStart, closed.toolEnd).map((t) => ({ ...t }));
+      closedMsg.toolCalls = sliced.length > 0 ? sliced : undefined;
+    }
+  }
+
+  private closeActiveOrchestratorMessage(runOverride?: ReturnType<SubagentManager['getRun']>): boolean {
+    const seg = this.activeOrchestratorSegment;
+    if (!seg) return false;
+    if (seg.closed) return true;
+    const run = runOverride ?? this.subagentManager.getRun(seg.runId);
+    const msg = this.activeConversation.messages.find((m) => m.id === seg.messageId);
+    if (!run || !msg) return false;
+
+    this.applySegmentSlice(msg, run, seg);
+    const hasContent =
+      msg.content.trim().length > 0 ||
+      Boolean(msg.thoughts?.trim().length) ||
+      Boolean(msg.toolCalls && msg.toolCalls.length > 0);
+    if (!hasContent) return false;
+
+    msg.isStreaming = false;
+    this.closedOrchestratorSegments.push({
+      runId: seg.runId,
+      messageId: seg.messageId,
+      toolStart: seg.toolStart,
+      toolEnd: run.toolCalls.length,
+    });
+    seg.outputStart = run.outputText.length;
+    seg.thoughtsStart = run.thoughtsText.length;
+    seg.toolStart = run.toolCalls.length;
+    seg.closed = true;
+    this.lastOrchestratorStreamKind = undefined;
+    this.persistActiveConversationInBackground();
+    return true;
+  }
+
+  private openNextOrchestratorMessage(
+    run: NonNullable<ReturnType<SubagentManager['getRun']>>,
+  ): ChatMessage {
+    const prev = this.activeOrchestratorSegment;
+    const nextMsg: ChatMessage = {
+      id: `msg-${crypto.randomBytes(4).toString('hex')}`,
+      role: 'assistant',
+      content: '',
+      thoughts: '',
+      provider: run.provider,
+      model: run.model,
+      effort: run.effort,
+      subagentIds: [run.id],
+      createdAt: new Date().toISOString(),
+      isStreaming: true,
+    };
+    this.activeConversation.messages.push(nextMsg);
+    this.activeOrchestratorMsgId = nextMsg.id;
+    this.subagentManager.setRunTurnMessageId(run.id, nextMsg.id);
+    this.activeOrchestratorSegment = {
+      runId: run.id,
+      messageId: nextMsg.id,
+      outputStart: prev ? prev.outputStart : run.outputText.length,
+      thoughtsStart: prev ? prev.thoughtsStart : run.thoughtsText.length,
+      toolStart: prev ? prev.toolStart : run.toolCalls.length,
+      closed: false,
+    };
+    this.applySegmentSlice(nextMsg, run, this.activeOrchestratorSegment);
+    this.persistActiveConversationInBackground();
+    return nextMsg;
+  }
+
+  private syncActiveOrchestratorMessage(): void {
+    if (!this.activeOrchestratorRunId) return;
+    const run = this.subagentManager.getRun(this.activeOrchestratorRunId);
+    if (!run) return;
+
+    this.syncClosedSegmentTools(run);
+
+    const seg = this.activeOrchestratorSegment;
+    if (!seg || seg.runId !== run.id) return;
+
+    const waiting = this.isOrchestratorCurrentlyWaiting(run);
+
+    if (seg.closed) {
+      const hasNewActivity =
+        run.outputText.length > seg.outputStart ||
+        run.thoughtsText.length > seg.thoughtsStart ||
+        run.toolCalls.length > seg.toolStart;
+      if (!hasNewActivity) return;
+
+      this.openNextOrchestratorMessage(run);
+      if (waiting) {
+        this.closeActiveOrchestratorMessage(run);
+      }
+      return;
+    }
+
+    const msg = this.activeConversation.messages.find((m) => m.id === seg.messageId);
+    if (!msg) return;
+
+    this.applySegmentSlice(msg, run, seg);
+    if (waiting) {
+      this.closeActiveOrchestratorMessage(run);
+      return;
+    }
+
+    msg.isStreaming =
+      run.status === 'running' ||
+      run.status === 'waiting_approval' ||
+      run.status === 'waiting_for_quota';
+  }
+
+  private checkActiveOrchestratorReserve(state: AggregatedProviderState): void {
+    const runId = this.activeOrchestratorRunId;
+    if (!runId || this.reserveWarnedRunIds.has(runId)) return;
+    const orchRun = this.subagentManager.getRun(runId);
+    if (!orchRun || orchRun.status !== 'running') return;
+
+    const warn = buildOrchestratorReserveWarning(
+      this.orchestratorPolicy,
+      state,
+      orchRun.provider,
+      orchRun.model,
+    );
+    if (!warn.triggered || !warn.text) return;
+
+    this.reserveWarnedRunIds.add(runId);
+    this.toast(
+      'warning',
+      `${warn.bucketLabel ?? orchRun.provider} dropped to ${warn.remainingPercent}% remaining (within ${this.orchestratorPolicy.orchestratorReserveQuotaPercent}% reserve) — steering Orchestrator to save full state before exhaustion.`,
+    );
+    void this.subagentManager.updateSubagent({
+      runId,
+      message: warn.text,
+      mode: 'steer',
+      source: 'orchestrator',
+    });
+  }
+
+  private syncOrchestratorModelFallback(): void {
+    const state = this.quotaAggregator.getState();
+    const currentSnap = state.quotas[this.orchestratorConfig.provider];
+    const currentModel = state.models.find(
+      (m) =>
+        m.provider === this.orchestratorConfig.provider &&
+        m.id === this.orchestratorConfig.model &&
+        m.isAvailable,
+    );
+    if (currentModel) {
+      const normalized = resolveValidEffort(currentModel, this.orchestratorConfig.effort);
+      if (normalized !== this.orchestratorConfig.effort) {
+        this.orchestratorConfig = { ...this.orchestratorConfig, effort: normalized };
+      }
+      return;
+    }
+
+    // If the user explicitly wants to wait for quota reset, keep their selected model
+    // when it is merely rate-limited (only auto-switch if CLI is missing/unauthenticated).
+    if (
+      this.usageCapPolicy.behavior === 'wait_for_reset' &&
+      currentSnap &&
+      currentSnap.availability !== 'cli_missing' &&
+      currentSnap.availability !== 'unauthenticated'
+    ) {
+      return;
+    }
+
+    const firstAvailable = state.models.find((m) => m.isAvailable);
+    if (firstAvailable) {
+      this.orchestratorConfig = {
+        ...this.orchestratorConfig,
+        provider: firstAvailable.provider,
+        model: firstAvailable.id,
+        effort: firstAvailable.defaultEffort,
+      };
+    }
+  }
+
+  private async handleOpenWorktreeDiff(runId: string, reply: (event: HelperEvent) => void): Promise<void> {
+    const wt = this.worktreeManager.getWorktree(runId);
+    if (!wt) {
+      this.toast('warning', 'No isolated worktree exists for this subagent.');
+      return;
+    }
+    const diff = await this.worktreeManager.getDiff(wt.worktreePath);
+    reply({ type: 'diff', content: diff || '# No changes detected in worktree.\n' });
+  }
+
+  private async loadPersistedLmStudioConfig(): Promise<void> {
+    try {
+      const raw = await fs.readFile(this.lmStudioConfigFile, 'utf8');
+      const parsed = LmStudioConfigSchema.safeParse(JSON.parse(raw));
+      if (parsed.success) {
+        this.lmStudioAdapter.setConfig(parsed.data);
+      }
+    } catch {
+      // No saved LM Studio config yet — keep preferences/default.
+    }
+  }
+
+  private async persistLmStudioConfig(cfg: LmStudioConfig): Promise<void> {
+    this.publish({ type: 'preference', key: LMSTUDIO_CONFIG_STORAGE_KEY, value: cfg });
+    try {
+      await atomicWriteFile(this.lmStudioConfigFile, JSON.stringify(cfg, null, 2));
+    } catch {
+      // Best-effort local persistence.
+    }
+  }
+
+  private async reloadMemoryEntries(): Promise<void> {
+    this.memoryEntries = await this.memoryManager.listEntries();
+    this.pushState();
+  }
+
+  private buildStateSnapshot(): HarnessStateSnapshot {
+    const agg = this.quotaAggregator.getState();
+    const allRuns = this.subagentManager.getRuns();
+    // Hide the internal orchestrator run from the Subagent Dock list unless it's not the main chat turn
+    const subagents = allRuns.filter((r) => r.role !== 'Orchestrator');
+
+    const activeOrch = this.activeOrchestratorRunId
+      ? this.subagentManager.getRun(this.activeOrchestratorRunId)
+      : undefined;
+
+    return {
+      quotas: agg.quotas,
+      models: agg.models,
+      lmStudioConfig: this.lmStudioAdapter.getConfig(),
+      lmStudioCatalog: this.lmStudioCatalog.map((m) => ({ ...m })),
+      activeConversationId: this.activeConversation.meta.id,
+      conversations: [...this.conversationList],
+      messages: [...this.activeConversation.messages],
+      queuedMessages: [...this.queuedMessages],
+      subagents,
+      presets: [...this.presets],
+      pendingApprovals: this.subagentManager.getPendingApprovals(),
+      pendingQuestions: this.subagentManager.getPendingUserQuestions(),
+      pendingSubagentQuestions: this.subagentManager.getPendingSubagentQuestions(),
+      orchestratorActivity: this.computeOrchestratorActivity(),
+      initialQuotaSyncDone: this.initialQuotaSyncDone,
+      memoryEntries: [...this.memoryEntries],
+      memoryWorkspaceDir: this.memoryManager.getWorkspaceDir(),
+      memoryGlobalDir: this.memoryManager.getGlobalDir(),
+      usageDisplayMode: this.usageDisplayMode,
+      orchestratorConfig: { ...this.orchestratorConfig },
+      orchestratorPolicy: { ...this.orchestratorPolicy },
+      usageCapPolicy: { ...this.usageCapPolicy },
+      showHiddenModels: this.showHiddenModels,
+      isOrchestratorBusy: this.startingTurn || Boolean(this.activeOrchestratorRunId),
+      activeOrchestratorRun: activeOrch
+        ? {
+            runId: activeOrch.id,
+            provider: activeOrch.provider,
+            model: activeOrch.model,
+            effort: activeOrch.effort,
+          }
+        : undefined,
+      cleanStopState: this.cleanStopState
+        ? {
+            ...this.cleanStopState,
+            remainingSubagentIds: [...this.cleanStopState.remainingSubagentIds],
+          }
+        : undefined,
+    };
+  }
+
+  private pushState(): void {
+    this.sendSnapshot(this.publish);
+  }
+
+  sendSnapshot(send: (event: HelperEvent) => void): void {
+    const snapshot = this.buildStateSnapshot();
+    const runningSubagents = snapshot.subagents.filter(
+      (s) =>
+        s.status === 'running' ||
+        s.status === 'waiting_approval' ||
+        s.status === 'waiting_for_quota',
+    ).length;
+    send({ type: 'status', quotas: snapshot.quotas, mode: snapshot.usageDisplayMode, running: runningSubagents });
+    send({ type: 'state_snapshot', state: snapshot });
+  }
+
+  private toast(level: 'info' | 'warning' | 'error', message: string): void {
+    this.publish({ type: 'toast', level, message });
+  }
+
+  dispose(): void {
+    this.clearPendingSubagentWake();
+    if (this.pollTimer) {
+      clearInterval(this.pollTimer);
+      this.pollTimer = undefined;
+    }
+    this.subagentQuestionAttempts.clear();
+    void this.subagentManager.disposeAll();
+    this.quotaAggregator.dispose();
+    void this.controlBridge.stop();
+    void Promise.all(Object.values(this.adapters).map((a) => a.dispose()));
+    void this.registry.disposeAll();
+  }
+}
+
+function formatSubagentQuestionTriagePrompt(
+  questions: readonly PendingSubagentQuestion[],
+  isRetry: boolean,
+): string {
+  const header = isRetry
+    ? '[SUBAGENT QUESTION REMINDER] One or more pending subagent questions are still unresolved. You MUST resolve every question below before finishing this turn.'
+    : '[SUBAGENT QUESTION ROUTED TO ORCHESTRATOR] A running subagent asked a question that has been routed to you first instead of being shown to the user.';
+
+  const instructions = [
+    'Decide how to handle each question:',
+    '1. If you already know the answer from the codebase, conversation, or shared memory, call `answer_subagent_question` with `questionId` and `answer`.',
+    '2. If you need to investigate or take action first (read files, run tools, inspect memory, coordinate agents), do that work first and then call `answer_subagent_question`.',
+    '3. If a user decision or preference is genuinely required, forward the question to the user via `ask_user` with `relayToSubagentQuestionId` set to `questionId` so the user answer is automatically delivered back to the subagent.',
+  ].join('\n');
+
+  const items = questions.map((q) => {
+    const lines = [
+      `- questionId: ${q.id}`,
+      `  subagent: ${q.role} (${q.provider}/${q.model}, runId: ${q.runId})`,
+      `  question: ${q.question}`,
+    ];
+    if (q.context) {
+      lines.push(`  context: ${q.context}`);
+    }
+    if (q.options.length > 0) {
+      const optText = q.options
+        .map((o) => (o.description ? `${o.label} (${o.description})` : o.label))
+        .join(', ');
+      lines.push(`  suggestedOptions: ${optText}`);
+    }
+    return lines.join('\n');
+  });
+
+  return `${header}\n\n${instructions}\n\nPending subagent question(s):\n${items.join('\n\n')}`;
+}
+
+function formatSubagentCompletionEventPrompt(
+  finishedRuns: readonly SubagentRun[],
+  stillRunning: readonly SubagentRun[],
+): string {
+  const sections: string[] = [
+    `[SUBAGENT COMPLETION EVENT] ${finishedRuns.length} subagent${finishedRuns.length > 1 ? 's' : ''} finished and triggered an event-driven wakeup:`,
+  ];
+
+  for (const run of finishedRuns) {
+    const lines = [
+      `- ${run.role} (runId=${run.id}, ${run.provider}/${run.model}, status=${run.status})`,
+    ];
+    if (run.todos.length > 0) {
+      const done = run.todos.filter((t) => t.status === 'completed').length;
+      lines.push(`  checklist: ${done}/${run.todos.length} completed`);
+    }
+    if (run.changedFiles && run.changedFiles.length > 0) {
+      lines.push(`  changedFiles: ${run.changedFiles.slice(0, 12).join(', ')}`);
+    }
+    if (run.error) {
+      lines.push(`  error: ${run.error}`);
+    }
+    if (run.outputText.trim()) {
+      lines.push(`  outputTail:\n${run.outputText.trim().slice(-1200)}`);
+    }
+    sections.push(lines.join('\n'));
+  }
+
+  if (stillRunning.length > 0) {
+    const runningLines = stillRunning.map(
+      (r) => `- ${r.role} (runId=${r.id}, ${r.provider}/${r.model}, status=${r.status}${r.latestStep ? `, step="${r.latestStep}"` : ''})`,
+    );
+    sections.push(`Still running:\n${runningLines.join('\n')}`);
+  }
+
+  sections.push(
+    'Review the results above, take the next coordination step (merge, follow-up, or report to the user), and yield cleanly or use event-driven wait_for_subagents(timeoutSec: 0) if further work is running.',
+  );
+  return sections.join('\n\n');
+}
+
+function buildCleanStopOrchestratorPrompt(
+  stoppedSubagents: readonly SubagentRun[],
+  userNote?: string,
+): string {
+  const sections: string[] = [
+    '[CLEAN STOP — FINAL ORCHESTRATOR HANDOFF]',
+    'The user requested a clean stop of the entire session. All subagents have now stopped.',
+    'Do NOT spawn any new subagents or start new tasks.',
+    '1. Consolidate the current state and write a master takeover/handoff note via `memory_write` (`category: "handoffs"`, tags `["clean-stop", "handoff"]`) covering: overall status, every subagent handoff/branch/worktree, any remaining work, and the exact prompt to resume cleanly.',
+    '2. Reply to the user with a concise summary including the saved handoff file path, then stop cleanly.',
+  ];
+
+  if (userNote) {
+    sections.push(`User note: ${userNote}`);
+  }
+
+  if (stoppedSubagents.length > 0) {
+    const lines = stoppedSubagents.map((r) => {
+      const done = r.todos.filter((t) => t.status === 'completed').length;
+      const todoTag = r.todos.length > 0 ? `, checklist=${done}/${r.todos.length}` : '';
+      const wtTag = r.worktreePath ? `, worktree="${r.worktreePath}"` : '';
+      const tail = r.outputText.trim() ? `\n    outputTail: ${r.outputText.trim().slice(-400)}` : '';
+      return `- ${r.role} (${r.provider}/${r.model}, status=${r.status}${todoTag}${wtTag})${tail}`;
+    });
+    sections.push(`Subagents that just stopped:\n${lines.join('\n')}`);
+  }
+
+  return sections.join('\n\n');
+}
+
