@@ -47,15 +47,34 @@ function mapAgyModeFlags(mode: PermissionMode): string[] {
   }
 }
 
+const AGY_MODELS_CACHE_TTL_MS = 10 * 60_000;
+
+export function buildAgyChildEnv(base: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  return {
+    ...base,
+    // Disable agy's internal 15-minute detached background auto-updater worker, which spawns an
+    // unhidden child agy.exe console in Windows Terminal and steals focus from fullscreen apps.
+    // Vexil handles CLI updates cleanly when idle via CliUpdateManager instead.
+    AGY_CLI_DISABLE_AUTO_UPDATE: '1',
+  };
+}
+
 export class AntigravityAdapter implements ProviderAdapter {
   readonly provider = 'antigravity' as const;
   private resolvedCliPath: string | undefined;
   private cliVersion: string | undefined;
   private catalog: AgyModelCatalogEntry[] = [];
+  private modelsFetchedAt = 0;
 
   constructor(private readonly options: AntigravityAdapterOptions = {}) {}
 
-  async discover(): Promise<ProviderDiscoveryResult> {
+  onCliUpdated(): void {
+    this.resolvedCliPath = undefined;
+    this.cliVersion = undefined;
+    this.modelsFetchedAt = 0;
+  }
+
+  async discover(opts?: { allowProbe?: boolean }): Promise<ProviderDiscoveryResult> {
     this.resolvedCliPath = await resolveBinary('agy', this.options.explicitCliPath);
     if (!this.resolvedCliPath) {
       return {
@@ -73,12 +92,20 @@ export class AntigravityAdapter implements ProviderAdapter {
       };
     }
 
+    const env = buildAgyChildEnv();
+    const shouldFetchModels =
+      this.catalog.length === 0 ||
+      Boolean(opts?.allowProbe) ||
+      Date.now() - this.modelsFetchedAt >= AGY_MODELS_CACHE_TTL_MS;
+
     const [verRes, modelsRes, usageRes] = await Promise.all([
       this.cliVersion
         ? Promise.resolve({ stdout: this.cliVersion })
-        : execCapture(this.resolvedCliPath, ['--version'], { timeoutMs: 5000 }),
-      execCapture(this.resolvedCliPath, ['models'], { timeoutMs: 12_000 }),
-      execCapture(this.resolvedCliPath, ['usage', '--json'], { timeoutMs: 12_000 }),
+        : execCapture(this.resolvedCliPath, ['--version'], { timeoutMs: 5000, env }),
+      shouldFetchModels
+        ? execCapture(this.resolvedCliPath, ['models'], { timeoutMs: 12_000, env })
+        : Promise.resolve({ exitCode: 0, stdout: '', stderr: '', timedOut: false }),
+      execCapture(this.resolvedCliPath, ['usage', '--json'], { timeoutMs: 12_000, env }),
     ]);
 
     this.cliVersion = verRes.stdout.trim() || this.cliVersion;
@@ -105,8 +132,9 @@ export class AntigravityAdapter implements ProviderAdapter {
       };
     }
 
-    if (modelsRes.exitCode === 0 && modelsRes.stdout.trim()) {
+    if (shouldFetchModels && modelsRes.exitCode === 0 && modelsRes.stdout.trim()) {
       this.catalog = parseAgyModelsOutput(modelsRes.stdout);
+      this.modelsFetchedAt = Date.now();
     }
     const models = this.catalog.map((c) => c.descriptor);
 
@@ -213,7 +241,7 @@ export class AntigravityAdapter implements ProviderAdapter {
       const spawned = spawnSafe(
         cliPath,
         args,
-        { cwd: options.cwd, stdio: ['pipe', 'pipe', 'pipe'] },
+        { cwd: options.cwd, env: buildAgyChildEnv(), stdio: ['pipe', 'pipe', 'pipe'] },
         this.options.registry,
       );
       output.startBlock();

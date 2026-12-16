@@ -225,9 +225,9 @@ export class ControlBridgeServer {
           : typeof args.runId === 'string'
             ? [args.runId]
             : [];
-        const timeoutSec = typeof args.timeoutSec === 'number' ? args.timeoutSec : 0;
         const waitMode = args.waitMode === 'any' || args.waitMode === 'all' ? args.waitMode : 'all';
-        return this.deps.subagentManager.waitForSubagents(runIds, timeoutSec, {
+        // Always wait purely on events (timeoutSec = 0) so LLMs cannot regress into timer-polling loops.
+        return this.deps.subagentManager.waitForSubagents(runIds, 0, {
           wakeOnSubagentQuestion: true,
           wakeOnFailure: true,
           waitMode,

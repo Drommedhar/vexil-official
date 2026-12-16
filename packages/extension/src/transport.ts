@@ -14,7 +14,7 @@ export interface HelperOptions {
   usagePollIntervalSeconds: number;
   cliPaths: Partial<Record<ProviderId, string>>;
   preferences: Partial<Pick<HarnessStateSnapshot, 'presets' | 'orchestratorConfig' |
-    'orchestratorPolicy' | 'usageCapPolicy' | 'showHiddenModels' | 'lmStudioConfig'>>;
+    'orchestratorPolicy' | 'usageCapPolicy' | 'showHiddenModels' | 'lmStudioConfig' | 'cliUpdateConfig'>>;
 }
 
 export type HelperEvent = HostToWebviewMessage

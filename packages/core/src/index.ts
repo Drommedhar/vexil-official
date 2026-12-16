@@ -1,5 +1,6 @@
 export * from './process/atomicFile.js';
 export * from './process/processRegistry.js';
+export * from './process/cliUpdater.js';
 export * from './providers/base.js';
 export * from './providers/antigravity/quotaParser.js';
 export * from './providers/antigravity/antigravityAdapter.js';

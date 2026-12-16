@@ -17,6 +17,45 @@ export const PROVIDER_DISPLAY_NAMES: Record<ProviderId, string> = {
   lmstudio: 'LM Studio',
 };
 
+export const CliProviderIdSchema = z.enum(['codex', 'claude', 'antigravity']);
+export type CliProviderId = z.infer<typeof CliProviderIdSchema>;
+
+export const CLI_PROVIDERS: readonly CliProviderId[] = ['codex', 'claude', 'antigravity'] as const;
+
+export const CliUpdateStateSchema = z.enum([
+  'idle',
+  'checking',
+  'updating',
+  'up_to_date',
+  'updated',
+  'deferred_busy',
+  'missing',
+  'error',
+]);
+export type CliUpdateState = z.infer<typeof CliUpdateStateSchema>;
+
+export const CliProviderUpdateStatusSchema = z.object({
+  provider: CliProviderIdSchema,
+  state: CliUpdateStateSchema,
+  currentVersion: z.string().optional(),
+  previousVersion: z.string().optional(),
+  lastCheckedAt: z.string().optional(),
+  lastUpdatedAt: z.string().optional(),
+  message: z.string().optional(),
+});
+export type CliProviderUpdateStatus = z.infer<typeof CliProviderUpdateStatusSchema>;
+
+export const CliUpdateConfigSchema = z.object({
+  autoUpdateEnabled: z.boolean().default(true),
+  checkIntervalMinutes: z.number().int().min(15).max(1440).default(180),
+});
+export type CliUpdateConfig = z.infer<typeof CliUpdateConfigSchema>;
+
+export const DEFAULT_CLI_UPDATE_CONFIG: CliUpdateConfig = {
+  autoUpdateEnabled: true,
+  checkIntervalMinutes: 180,
+};
+
 export const LmStudioConfigSchema = z.object({
   enabled: z.boolean().default(false),
   baseUrl: z.string().default('http://127.0.0.1:1234'),

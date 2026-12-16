@@ -80,6 +80,15 @@ function mapClaudePermissionMode(mode: PermissionMode): {
   }
 }
 
+function buildClaudeChildEnv(extra?: Record<string, string>): NodeJS.ProcessEnv {
+  return {
+    ...process.env,
+    DISABLE_AUTOUPDATER: '1',
+    MCP_TOOL_TIMEOUT: '3600000',
+    ...extra,
+  };
+}
+
 export class ClaudeAdapter implements ProviderAdapter {
   readonly provider = 'claude' as const;
   private readonly cache: ClaudeQuotaCache;
@@ -91,6 +100,11 @@ export class ClaudeAdapter implements ProviderAdapter {
 
   constructor(private readonly options: ClaudeAdapterOptions) {
     this.cache = new ClaudeQuotaCache(options.quotaCacheFile);
+  }
+
+  onCliUpdated(): void {
+    this.resolvedCliPath = undefined;
+    this.cliVersion = undefined;
   }
 
   async discover(opts?: { allowProbe?: boolean }): Promise<ProviderDiscoveryResult> {
@@ -111,11 +125,12 @@ export class ClaudeAdapter implements ProviderAdapter {
       };
     }
 
+    const claudeEnv = buildClaudeChildEnv();
     const [verRes, authRes] = await Promise.all([
       this.cliVersion
         ? Promise.resolve({ stdout: this.cliVersion })
-        : execCapture(this.resolvedCliPath, ['--version'], { timeoutMs: 5000 }),
-      execCapture(this.resolvedCliPath, ['auth', 'status'], { timeoutMs: 8000 }),
+        : execCapture(this.resolvedCliPath, ['--version'], { timeoutMs: 5000, env: claudeEnv }),
+      execCapture(this.resolvedCliPath, ['auth', 'status'], { timeoutMs: 8000, env: claudeEnv }),
     ]);
 
     this.cliVersion = verRes.stdout.trim() || this.cliVersion;
@@ -225,7 +240,7 @@ export class ClaudeAdapter implements ProviderAdapter {
           '--no-session-persistence',
           '--disable-slash-commands',
         ],
-        { stdio: ['pipe', 'pipe', 'pipe'] },
+        { env: buildClaudeChildEnv(), stdio: ['pipe', 'pipe', 'pipe'] },
         this.options.registry,
       );
 
@@ -553,10 +568,9 @@ export class ClaudeAdapter implements ProviderAdapter {
         }
       }
 
-      const env: NodeJS.ProcessEnv = {
-        ...process.env,
+      const env = buildClaudeChildEnv({
         DROMMEDHAR_CLAUDE_QUOTA_FILE: options.claudeQuotaCacheFile ?? this.options.quotaCacheFile,
-      };
+      });
 
       const spawned = spawnSafe(
         cliPath,

@@ -5,6 +5,9 @@ import {
   PROVIDER_DISPLAY_NAMES,
   modelSupportsEffort,
   toModelKey,
+  type CliProviderId,
+  type CliProviderUpdateStatus,
+  type CliUpdateConfig,
   type EffortLevel,
   type LmStudioConfig,
   type LmStudioModelInfo,
@@ -22,6 +25,7 @@ import {
 import { postToHost } from '../vscodeApi.js';
 import { UnifiedModelPicker } from './UnifiedModelPicker.js';
 import { LmStudioSettingsCard } from './LmStudioSettingsCard.js';
+import { CliUpdatesCard } from './CliUpdatesCard.js';
 import { GaugeIcon, ProviderIcon, RefreshIcon, ShieldIcon, SettingsIcon } from './Icons.js';
 
 interface SettingsViewProps {
@@ -29,6 +33,8 @@ interface SettingsViewProps {
   usageCapPolicy: UsageCapPolicy;
   lmStudioConfig: LmStudioConfig;
   lmStudioCatalog: LmStudioModelInfo[];
+  cliUpdateConfig: CliUpdateConfig;
+  cliUpdates: Record<CliProviderId, CliProviderUpdateStatus>;
   models: ModelDescriptor[];
   quotas: Record<ProviderId, ProviderQuotaSnapshot>;
   presets: SubagentPreset[];
@@ -44,6 +50,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   usageCapPolicy,
   lmStudioConfig,
   lmStudioCatalog,
+  cliUpdateConfig,
+  cliUpdates,
   models,
   quotas,
   presets,
@@ -264,6 +272,12 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               );
             })}
           </div>
+
+          <CliUpdatesCard
+            config={cliUpdateConfig}
+            statuses={cliUpdates}
+            quotas={quotas}
+          />
         </section>
 
         <LmStudioSettingsCard
@@ -619,6 +633,12 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               );
             })}
           </div>
+
+          <CliUpdatesCard
+            config={cliUpdateConfig}
+            statuses={cliUpdates}
+            quotas={quotas}
+          />
         </section>
 
         <LmStudioSettingsCard

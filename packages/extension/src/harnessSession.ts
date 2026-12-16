@@ -3,16 +3,19 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import type { HelperOptions, HelperEvent } from './transport.js';
 import {
+  DEFAULT_CLI_UPDATE_CONFIG,
   DEFAULT_LMSTUDIO_CONFIG,
   DEFAULT_ORCHESTRATOR_POLICY,
   DEFAULT_USAGE_CAP_POLICY,
   LmStudioConfigSchema,
+  PROVIDER_DISPLAY_NAMES,
   formatToolCallDisplay,
   resolveValidEffort,
   type AttachmentRef,
   type ChatConversation,
   type ChatConversationMeta,
   type ChatMessage,
+  type CliProviderId,
   type EffortLevel,
   type HarnessStateSnapshot,
   type LmStudioConfig,
@@ -33,6 +36,7 @@ import {
 import {
   AntigravityAdapter,
   ClaudeAdapter,
+  CliUpdateManager,
   CodexAdapter,
   ControlBridgeServer,
   ConversationStore,
@@ -57,6 +61,7 @@ const ORCH_POLICY_STORAGE_KEY = 'vexil.orchestratorPolicy.v1';
 const USAGE_CAP_POLICY_STORAGE_KEY = 'vexil.usageCapPolicy.v1';
 const SHOW_HIDDEN_MODELS_KEY = 'vexil.showHiddenModels.v1';
 const LMSTUDIO_CONFIG_STORAGE_KEY = 'vexil.lmStudioConfig.v1';
+const CLI_UPDATE_CONFIG_STORAGE_KEY = 'vexil.cliUpdateConfig.v1';
 
 const DEFAULT_PRESETS: SubagentPreset[] = [
   {
@@ -95,6 +100,7 @@ export class HarnessSession {
   private readonly registry = new ProcessRegistry();
   private readonly lmStudioAdapter: LmStudioAdapter;
   private readonly lmStudioConfigFile: string;
+  private readonly cliUpdateManager: CliUpdateManager;
   private readonly adapters: Record<ProviderId, ProviderAdapter>;
   private lmStudioCatalog: LmStudioModelInfo[] = [];
   private readonly quotaAggregator: QuotaAggregator;
@@ -214,6 +220,31 @@ export class HarnessSession {
       lmstudio: this.lmStudioAdapter,
     };
 
+    this.cliUpdateManager = new CliUpdateManager({
+      stateFilePath: path.join(storageDir, 'cli-updates.json'),
+      explicitCliPaths: {
+        codex: cliPaths.codex || undefined,
+        claude: cliPaths.claude || undefined,
+        antigravity: cliPaths.antigravity || undefined,
+      },
+      initialConfig: preferences.cliUpdateConfig ?? DEFAULT_CLI_UPDATE_CONFIG,
+      isProviderBusy: (provider) => this.isCliProviderBusy(provider),
+      prepareForUpdate: async (provider) => {
+        await this.adapters[provider].prepareForCliUpdate?.();
+      },
+      onProviderUpdated: async (provider, previousVersion, currentVersion) => {
+        this.adapters[provider].onCliUpdated?.();
+        await this.quotaAggregator.refreshProvider(provider, { allowProbe: false });
+        this.toast(
+          'info',
+          `Updated ${PROVIDER_DISPLAY_NAMES[provider]} CLI: ${previousVersion} → ${currentVersion}`,
+        );
+      },
+      onChange: () => {
+        this.pushState();
+      },
+    });
+
     this.quotaAggregator = new QuotaAggregator(this.adapters, {
       burnHistoryFilePath: path.join(storageDir, 'quota-burn-history.json'),
       getActiveAgents: () =>
@@ -259,6 +290,9 @@ export class HarnessSession {
       },
       onSubagentTerminal: (finishedRun) => {
         this.handleSubagentTerminalEvent(finishedRun);
+        if (finishedRun.provider !== 'lmstudio') {
+          this.cliUpdateManager.onProviderIdle(finishedRun.provider);
+        }
       },
       onBeforeChildSpawn: (parentRunId) => {
         if (
@@ -316,7 +350,11 @@ export class HarnessSession {
 
   async initialize(): Promise<void> {
     await this.loadPersistedLmStudioConfig();
-    await Promise.all([this.memoryManager.ensureInitialized(), this.quotaAggregator.initialize()]);
+    await Promise.all([
+      this.memoryManager.ensureInitialized(),
+      this.quotaAggregator.initialize(),
+      this.cliUpdateManager.initialize(),
+    ]);
     this.bridgeConnection = await this.controlBridge.start();
 
     this.conversationList = await this.conversationStore.list();
@@ -331,6 +369,7 @@ export class HarnessSession {
     await Promise.all([this.quotaAggregator.refreshAll(), this.reloadMemoryEntries()]);
     this.initialQuotaSyncDone = true;
     this.pushState();
+    this.cliUpdateManager.startScheduler();
 
     this.pollTimer = setInterval(() => {
       void this.quotaAggregator.refreshAll({ allowProbe: false });
@@ -452,6 +491,52 @@ export class HarnessSession {
           await this.quotaAggregator.refreshProvider('lmstudio', { allowProbe: false });
           this.pushState();
           this.toast('info', `LM Studio model "${msg.modelId}" is active and ready.`);
+          return;
+        }
+
+        case 'update_cli_update_config':
+          await this.cliUpdateManager.setConfig(msg.config);
+          this.publish({
+            type: 'preference',
+            key: CLI_UPDATE_CONFIG_STORAGE_KEY,
+            value: this.cliUpdateManager.getConfig(),
+          });
+          this.pushState();
+          this.toast(
+            'info',
+            msg.config.autoUpdateEnabled
+              ? `CLI auto-updates enabled (checking every ${msg.config.checkIntervalMinutes} min when idle).`
+              : 'CLI auto-updates paused (manual checks still available).',
+          );
+          return;
+
+        case 'check_cli_updates': {
+          if (msg.provider) {
+            const res = await this.cliUpdateManager.checkAndUpdateProvider(msg.provider, {
+              force: true,
+            });
+            const name = PROVIDER_DISPLAY_NAMES[msg.provider];
+            if (res.state === 'up_to_date') {
+              this.toast('info', `${name} CLI is up to date${res.currentVersion ? ` (${res.currentVersion})` : ''}.`);
+            } else if (res.state === 'deferred_busy') {
+              this.toast('info', `${name} CLI update deferred until active runs finish.`);
+            } else if (res.state === 'error') {
+              this.toast('warning', `${name} CLI update failed: ${res.message ?? 'unknown error'}`);
+            }
+          } else {
+            this.toast('info', 'Checking Codex, Claude Code, and Antigravity CLIs for updates…');
+            const results = await this.cliUpdateManager.checkAllNow();
+            const updated = Object.values(results).filter((r) => r.state === 'updated');
+            const deferred = Object.values(results).filter((r) => r.state === 'deferred_busy');
+            if (updated.length === 0 && deferred.length === 0) {
+              this.toast('info', 'All installed CLIs are up to date.');
+            } else if (deferred.length > 0) {
+              this.toast(
+                'info',
+                `Deferred CLI updates for busy providers: ${deferred.map((d) => PROVIDER_DISPLAY_NAMES[d.provider]).join(', ')}.`,
+              );
+            }
+          }
           return;
         }
 
@@ -1518,6 +1603,9 @@ export class HarnessSession {
       this.reserveWarnedRunIds.delete(run.id);
       await this.persistActiveConversation();
       this.pushState();
+      if (params.provider !== 'lmstudio') {
+        this.cliUpdateManager.onProviderIdle(params.provider);
+      }
       return {
         completed: finalRun?.status === 'completed' && !finalRun.error,
         switched: wasForcedSwitch,
@@ -1544,6 +1632,9 @@ export class HarnessSession {
       if (failedRunId) this.reserveWarnedRunIds.delete(failedRunId);
       await this.persistActiveConversation();
       this.pushState();
+      if (params.provider !== 'lmstudio') {
+        this.cliUpdateManager.onProviderIdle(params.provider);
+      }
       return { completed: false, switched: wasForcedSwitch, error, convIdAtStart };
     }
   }
@@ -2154,6 +2245,8 @@ export class HarnessSession {
       models: agg.models,
       lmStudioConfig: this.lmStudioAdapter.getConfig(),
       lmStudioCatalog: this.lmStudioCatalog.map((m) => ({ ...m })),
+      cliUpdateConfig: this.cliUpdateManager.getConfig(),
+      cliUpdates: this.cliUpdateManager.getStatuses(),
       activeConversationId: this.activeConversation.meta.id,
       conversations: [...this.conversationList],
       messages: [...this.activeConversation.messages],
@@ -2211,7 +2304,25 @@ export class HarnessSession {
     this.publish({ type: 'toast', level, message });
   }
 
+  private isCliProviderBusy(provider: CliProviderId): boolean {
+    if (this.startingTurn && this.orchestratorConfig.provider === provider) {
+      return true;
+    }
+    if (!this.subagentManager) return false;
+    return this.subagentManager
+      .getRuns()
+      .some(
+        (r) =>
+          r.provider === provider &&
+          (r.status === 'running' ||
+            r.status === 'queued' ||
+            r.status === 'waiting_approval' ||
+            r.status === 'waiting_for_quota'),
+      );
+  }
+
   dispose(): void {
+    this.cliUpdateManager.stopScheduler();
     this.clearPendingSubagentWake();
     if (this.pollTimer) {
       clearInterval(this.pollTimer);
@@ -2298,7 +2409,7 @@ function formatSubagentCompletionEventPrompt(
   }
 
   sections.push(
-    'Review the results above, take the next coordination step (merge, follow-up, or report to the user), and yield cleanly or use event-driven wait_for_subagents(timeoutSec: 0) if further work is running.',
+    'Review the results above, take the next coordination step (merge, follow-up, or report to the user), and simply end/yield your turn cleanly if further subagents are still running — Vexil will automatically wake you when they finish or fail (do NOT poll with sleeps, shell loops, or repeated status checks).',
   );
   return sections.join('\n\n');
 }

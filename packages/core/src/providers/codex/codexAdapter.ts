@@ -262,6 +262,10 @@ export class CodexAdapter implements ProviderAdapter {
         `mcp_servers.vexil.command=${JSON.stringify(nodeRuntime.command)}`,
         '-c',
         `mcp_servers.vexil.args=${JSON.stringify([mcp.scriptPath])}`,
+        '-c',
+        'mcp_servers.vexil.tool_timeout_sec=3600',
+        '-c',
+        'mcp_servers.vexil.startup_timeout_sec=30',
       );
       for (const [k, v] of Object.entries(mergedEnv)) {
         args.push('-c', `mcp_servers.vexil.env.${k}=${JSON.stringify(v)}`);
@@ -773,6 +777,18 @@ export class CodexAdapter implements ProviderAdapter {
       this.rpc = undefined;
       this.rpcMcpKey = '';
     }
+  }
+
+  async prepareForCliUpdate(): Promise<void> {
+    const hasActive = Array.from(this.threads.values()).some((t) => !t.completed);
+    if (!hasActive) {
+      await this.disposeRpc();
+    }
+  }
+
+  onCliUpdated(): void {
+    this.resolvedCliPath = undefined;
+    this.cliVersion = undefined;
   }
 
   async dispose(): Promise<void> {

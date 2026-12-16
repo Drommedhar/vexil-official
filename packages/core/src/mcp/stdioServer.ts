@@ -97,7 +97,7 @@ const ORCHESTRATION_TOOLS = [
   {
     name: 'wait_for_subagents',
     description:
-      'Event-driven wait for spawned subagents (wakes immediately on completion, failure, or ask_coordinator without timer polling). Default timeoutSec=0 waits purely for events with no spurious timeouts. Set waitMode="any" to wake as soon as the first subagent finishes, or "all" to wait for all listed subagents. You can also yield your turn after spawning subagents and Vexil will automatically wake you when they finish or fail.',
+      'Purely event-driven wait for spawned subagents (no timer polling, never times out prematurely — wakes immediately on completion, failure, or ask_coordinator). Set waitMode="any" to wake when the first subagent finishes, or "all" (default) to wait for all listed subagents. Preferred zero-cost alternative: simply end/yield your turn after spawning subagents and Vexil will automatically wake you when they finish, fail, or ask a question.',
     inputSchema: {
       type: 'object',
       required: ['runIds'],
@@ -109,11 +109,6 @@ const ORCHESTRATION_TOOLS = [
           default: 'all',
           description:
             '"any" wakes when the first listed subagent finishes; "all" waits for all listed subagents (both wake immediately on failure or subagent questions).',
-        },
-        timeoutSec: {
-          type: 'number',
-          default: 0,
-          description: '0 (default) = pure event-driven wait with no timeout polling. Set >0 only if you explicitly need a deadline.',
         },
       },
     },

@@ -1,5 +1,8 @@
 import { z } from 'zod';
 import {
+  CliProviderIdSchema,
+  CliProviderUpdateStatusSchema,
+  CliUpdateConfigSchema,
   EffortLevelSchema,
   LmStudioConfigSchema,
   LmStudioModelInfoSchema,
@@ -38,6 +41,12 @@ export const HarnessStateSnapshotSchema = z.object({
   models: z.array(ModelDescriptorSchema),
   lmStudioConfig: LmStudioConfigSchema,
   lmStudioCatalog: z.array(LmStudioModelInfoSchema),
+  cliUpdateConfig: CliUpdateConfigSchema,
+  cliUpdates: z.object({
+    codex: CliProviderUpdateStatusSchema,
+    claude: CliProviderUpdateStatusSchema,
+    antigravity: CliProviderUpdateStatusSchema,
+  }),
   activeConversationId: z.string(),
   conversations: z.array(ChatConversationMetaSchema),
   messages: z.array(ChatMessageSchema),
@@ -257,6 +266,14 @@ export const WebviewToHostMessageSchema = z.discriminatedUnion('type', [
   z.object({
     type: z.literal('lmstudio_load_model'),
     modelId: z.string().min(1),
+  }),
+  z.object({
+    type: z.literal('update_cli_update_config'),
+    config: CliUpdateConfigSchema,
+  }),
+  z.object({
+    type: z.literal('check_cli_updates'),
+    provider: CliProviderIdSchema.optional(),
   }),
   z.object({
     type: z.literal('set_show_hidden_models'),

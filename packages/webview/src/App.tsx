@@ -465,6 +465,8 @@ export const App: React.FC = () => {
           usageCapPolicy={state.usageCapPolicy}
           lmStudioConfig={state.lmStudioConfig}
           lmStudioCatalog={state.lmStudioCatalog}
+          cliUpdateConfig={state.cliUpdateConfig}
+          cliUpdates={state.cliUpdates}
           models={state.models}
           quotas={state.quotas}
           presets={state.presets}

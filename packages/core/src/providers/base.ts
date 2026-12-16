@@ -76,5 +76,7 @@ export interface ProviderAdapter {
   readonly provider: ProviderId;
   discover(options?: { allowProbe?: boolean }): Promise<ProviderDiscoveryResult>;
   startRun(options: StartRunOptions): Promise<LiveRunHandle>;
+  prepareForCliUpdate?(): Promise<void>;
+  onCliUpdated?(): void;
   dispose(): Promise<void>;
 }

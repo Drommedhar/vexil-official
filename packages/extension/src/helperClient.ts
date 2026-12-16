@@ -44,6 +44,7 @@ export class HelperClient {
         usageCapPolicy: state.get('vexil.usageCapPolicy.v1'),
         showHiddenModels: state.get('vexil.showHiddenModels.v1'),
         lmStudioConfig: state.get('vexil.lmStudioConfig.v1'),
+        cliUpdateConfig: state.get('vexil.cliUpdateConfig.v1'),
       },
     };
   }
