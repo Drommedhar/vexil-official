@@ -1793,7 +1793,9 @@ export class HarnessSession {
     latestStep?: string;
   }): void {
     if (delta.isOrchestrator && delta.runId === this.activeOrchestratorRunId) {
-      this.lastOrchestratorStreamKind = delta.kind;
+      if (delta.delta.trim().length > 0) {
+        this.lastOrchestratorStreamKind = delta.kind;
+      }
       const seg = this.activeOrchestratorSegment;
       if (seg?.closed) {
         const run = this.subagentManager.getRun(delta.runId);
@@ -1881,10 +1883,23 @@ export class HarnessSession {
             r.status === 'waiting_approval' ||
             r.status === 'waiting_for_quota'),
       );
-    const activeChildLatestStep = activeChildren.find((c) => c.latestStep);
+    const THOUGHT_FRESHNESS_MS = 20_000;
+    const isFreshThought = (run: SubagentRun | undefined): boolean => {
+      if (!run || run.lastActivityKind !== 'thought' || !run.thoughtsUpdatedAt) return false;
+      const updatedMs = Date.parse(run.thoughtsUpdatedAt);
+      return !Number.isNaN(updatedMs) && Date.now() - updatedMs <= THOUGHT_FRESHNESS_MS;
+    };
+    const validStep = (run: SubagentRun | undefined): string | undefined => {
+      if (!run?.latestStep) return undefined;
+      if (run.latestStep.startsWith('💭') && !isFreshThought(run)) return undefined;
+      return run.latestStep;
+    };
+
+    const activeChildLatestStep = activeChildren.find((c) => validStep(c));
     const childStepSummary = activeChildLatestStep
-      ? `${activeChildLatestStep.role}: ${activeChildLatestStep.latestStep}`
+      ? `${activeChildLatestStep.role}: ${validStep(activeChildLatestStep)}`
       : undefined;
+    const orchStep = validStep(orchRun);
 
     if (latestTool) {
       if (latestTool.name.includes('wait_for_subagents')) {
@@ -1896,7 +1911,7 @@ export class HarnessSession {
               ? `Waiting for ${activeChildren.length} subagent${activeChildren.length > 1 ? 's' : ''}`
               : 'Waiting for subagents',
           detail: names.join(' · ') || undefined,
-          latestStep: childStepSummary ?? orchRun?.latestStep,
+          latestStep: childStepSummary,
           startedAt: latestTool.startedAt,
           waitingRunIds: activeChildren.map((c) => c.id),
         };
@@ -1906,7 +1921,7 @@ export class HarnessSession {
           phase: 'calling_tool',
           label: 'Spawning subagent...',
           detail: latestTool.argsPreview,
-          latestStep: orchRun?.latestStep,
+          latestStep: orchStep?.startsWith('💭') ? undefined : orchStep,
           startedAt: latestTool.startedAt,
         };
       }
@@ -1914,7 +1929,7 @@ export class HarnessSession {
         return {
           phase: 'calling_tool',
           label: 'Checking available models & quotas...',
-          latestStep: orchRun?.latestStep,
+          latestStep: orchStep?.startsWith('💭') ? undefined : orchStep,
           startedAt: latestTool.startedAt,
         };
       }
@@ -1922,7 +1937,7 @@ export class HarnessSession {
         return {
           phase: 'waiting_for_user',
           label: 'Waiting for your answer',
-          latestStep: orchRun?.latestStep,
+          latestStep: undefined,
           startedAt: latestTool.startedAt,
         };
       }
@@ -1933,25 +1948,25 @@ export class HarnessSession {
         phase: 'calling_tool',
         label: display.isInternal ? display.label : `Running ${display.label}`,
         detail: display.detail,
-        latestStep: orchRun?.latestStep,
+        latestStep: orchStep?.startsWith('💭') ? undefined : orchStep,
         startedAt: latestTool.startedAt,
       };
     }
 
-    if (this.lastOrchestratorStreamKind === 'thought') {
+    if (orchRun?.lastActivityKind === 'thought' && isFreshThought(orchRun)) {
       return {
         phase: 'thinking',
         label: 'Thinking...',
-        latestStep: orchRun?.latestStep,
-        startedAt: orchRun?.startedAt,
+        latestStep: orchStep,
+        startedAt: orchRun.startedAt,
       };
     }
 
-    if (this.lastOrchestratorStreamKind === 'text') {
+    if (orchRun?.lastActivityKind === 'text' || this.lastOrchestratorStreamKind === 'text') {
       return {
         phase: 'streaming',
         label: 'Writing response...',
-        latestStep: orchRun?.latestStep,
+        latestStep: orchStep?.startsWith('💭') ? undefined : orchStep,
         startedAt: orchRun?.startedAt,
       };
     }

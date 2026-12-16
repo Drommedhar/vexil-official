@@ -108,10 +108,22 @@ export const App: React.FC = () => {
           const subagents = prev.subagents.map((s) => {
             if (s.id !== msg.runId) return s;
             const latestStep = msg.latestStep ?? s.latestStep;
+            const hasChars = msg.delta.trim().length > 0;
             if (msg.kind === 'text') {
-              return { ...s, outputText: s.outputText + msg.delta, latestStep };
+              return {
+                ...s,
+                outputText: s.outputText + msg.delta,
+                latestStep,
+                lastActivityKind: hasChars ? ('text' as const) : s.lastActivityKind,
+              };
             }
-            return { ...s, thoughtsText: s.thoughtsText + msg.delta, latestStep };
+            return {
+              ...s,
+              thoughtsText: s.thoughtsText + msg.delta,
+              latestStep,
+              lastActivityKind: hasChars ? ('thought' as const) : s.lastActivityKind,
+              thoughtsUpdatedAt: hasChars ? new Date().toISOString() : s.thoughtsUpdatedAt,
+            };
           });
           return {
             ...prev,
@@ -542,7 +554,9 @@ export const App: React.FC = () => {
                 </div>
               ) : (
                 state.messages.map((msg) => {
-                  const isThinkingLive = Boolean(msg.isStreaming && msg.thoughts && !msg.content);
+                  const isThinkingLive = Boolean(
+                    msg.isStreaming && msg.thoughts && activity.phase === 'thinking',
+                  );
                   if (msg.isSteer && msg.steerStatus === 'accepted') {
                     const preview = msg.content.replace(/\s+/g, ' ').trim();
                     const deliveryLabel = msg.steerDelivery
@@ -647,7 +661,9 @@ export const App: React.FC = () => {
                       </div>
 
                       {msg.thoughts && (() => {
-                        const latestThought = previewLatestLine(msg.thoughts, 110);
+                        const latestThought = isThinkingLive
+                          ? previewLatestLine(msg.thoughts, 110)
+                          : '';
                         return (
                           <details
                             className="dh-thinking-box"

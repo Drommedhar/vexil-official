@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   ALL_PROVIDERS,
   EFFORT_LABELS,
@@ -74,10 +74,19 @@ function SubagentStatusControls({
   );
 }
 
+const THOUGHT_FRESHNESS_MS = 20_000;
+
+function isThoughtFresh(thoughtsUpdatedAt: string | undefined, nowMs: number): boolean {
+  if (!thoughtsUpdatedAt) return false;
+  const parsed = Date.parse(thoughtsUpdatedAt);
+  return !Number.isNaN(parsed) && nowMs - parsed <= THOUGHT_FRESHNESS_MS;
+}
+
 function SubagentCard({
   run,
   models,
   toolDisplayOpts,
+  nowMs,
   compact = false,
   expandedInCompact = false,
   onToggleExpand,
@@ -85,6 +94,7 @@ function SubagentCard({
   run: SubagentRun;
   models: ModelDescriptor[];
   toolDisplayOpts: ToolDisplayOptions;
+  nowMs: number;
   compact?: boolean;
   expandedInCompact?: boolean;
   onToggleExpand?: () => void;
@@ -125,13 +135,26 @@ function SubagentCard({
   const completedTodos = todos.filter((t) => t.status === 'completed').length;
   const activeTodo = todos.find((t) => t.status === 'in_progress');
   const blockedTodos = todos.filter((t) => t.status === 'blocked').length;
+  const hasRunningTool = run.toolCalls.some((t) => t.status === 'running');
+  const isThinkingLive = Boolean(
+    isActive &&
+      run.thoughtsText &&
+      run.lastActivityKind === 'thought' &&
+      !hasRunningTool &&
+      isThoughtFresh(run.thoughtsUpdatedAt, nowMs),
+  );
+  const validLatestStep =
+    run.latestStep && (!run.latestStep.startsWith('💭') || isThinkingLive)
+      ? run.latestStep
+      : undefined;
 
   const compactPreview =
     activeTodo?.text ||
-    (isActive && run.latestStep) ||
+    (hasRunningTool && previewLatestToolCall(run.toolCalls, 90, toolDisplayOpts)) ||
+    (isActive && validLatestStep) ||
     previewLatestToolCall(run.toolCalls, 90, toolDisplayOpts) ||
     previewLatestLine(run.outputText, 90) ||
-    previewLatestLine(run.thoughtsText, 90) ||
+    (isThinkingLive ? previewLatestLine(run.thoughtsText, 90) : '') ||
     run.error ||
     '';
 
@@ -272,13 +295,13 @@ function SubagentCard({
       )}
 
       {run.thoughtsText && (() => {
-        const latestThought = previewLatestLine(run.thoughtsText, 110);
+        const latestThought = isThinkingLive ? previewLatestLine(run.thoughtsText, 110) : '';
         return (
           <details className="dh-thinking-box">
             <summary className="dh-thinking-summary">
-              <SparklesIcon size={12} className={isActive && !run.outputText ? 'vx-pulse-ico' : ''} />
+              <SparklesIcon size={12} className={isThinkingLive ? 'vx-pulse-ico' : ''} />
               <span className="vx-collapsible-label">
-                {isActive && !run.outputText ? 'Thinking…' : 'Thought process'} (
+                {isThinkingLive ? 'Thinking…' : 'Thought process'} (
                 {run.thoughtsText.length} chars)
               </span>
               {latestThought && <span className="vx-collapsible-preview">{latestThought}</span>}
@@ -342,10 +365,10 @@ function SubagentCard({
       })()}
       {run.error && <div style={{ color: 'var(--dh-err)', fontSize: 12 }}>{run.error}</div>}
 
-      {isActive && run.latestStep && (
+      {isActive && validLatestStep && (
         <div className="dh-latest-step-line">
           <SpinnerIcon size={12} className="vx-ico-accent" />
-          <span className="dh-latest-step-text">{run.latestStep}</span>
+          <span className="dh-latest-step-text">{validLatestStep}</span>
         </div>
       )}
 
@@ -524,6 +547,19 @@ export const SubagentDock: React.FC<SubagentDockProps> = ({
   const [broadcastText, setBroadcastText] = useState('');
   const [broadcastMode, setBroadcastMode] = useState<LiveUpdateMode>('steer');
   const [expandedInCompact, setExpandedInCompact] = useState<Record<string, boolean>>({});
+  const [nowMs, setNowMs] = useState(() => Date.now());
+
+  const hasActiveThinking = subagents.some(
+    (s) =>
+      (s.status === 'running' || s.status === 'waiting_approval' || s.status === 'waiting_for_quota') &&
+      s.lastActivityKind === 'thought',
+  );
+
+  useEffect(() => {
+    if (!hasActiveThinking) return;
+    const id = window.setInterval(() => setNowMs(Date.now()), 5_000);
+    return () => window.clearInterval(id);
+  }, [hasActiveThinking]);
 
   const toggleCompactCard = (id: string) => {
     setExpandedInCompact((prev) => ({ ...prev, [id]: !prev[id] }));
@@ -634,6 +670,7 @@ export const SubagentDock: React.FC<SubagentDockProps> = ({
           run={run}
           models={models}
           toolDisplayOpts={toolDisplayOpts}
+          nowMs={nowMs}
           compact={compact}
           expandedInCompact={Boolean(expandedInCompact[run.id])}
           onToggleExpand={() => toggleCompactCard(run.id)}

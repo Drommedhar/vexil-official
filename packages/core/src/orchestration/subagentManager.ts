@@ -996,6 +996,7 @@ export class SubagentManager {
           run.status = 'completed';
           run.latestStep = 'Completed';
         }
+        run.lastActivityKind = undefined;
         run.finishedAt = new Date().toISOString();
         if (run.worktreePath) {
           run.changedFiles = await this.options.worktreeManager.getChangedFiles(run.worktreePath);
@@ -1691,8 +1692,15 @@ export class SubagentManager {
         const isText = event.type === 'text_delta';
         const field = isText ? 'outputText' : 'thoughtsText';
         run[field] += event.text;
-        const step = extractLatestStepLine(run[field]);
-        if (step) run.latestStep = `${isText ? '✍' : '💭'} ${step}`;
+        const hasVisibleChars = event.text.trim().length > 0;
+        if (hasVisibleChars) {
+          run.lastActivityKind = isText ? 'text' : 'thought';
+          if (!isText) {
+            run.thoughtsUpdatedAt = new Date().toISOString();
+          }
+          const step = extractLatestStepLine(run[field]);
+          if (step) run.latestStep = `${isText ? '✍' : '💭'} ${step}`;
+        }
         if (isText) this.markPendingUpdatesAcknowledged(run);
         if (this.options.onStreamDelta) {
           this.options.onStreamDelta({
@@ -1700,7 +1708,7 @@ export class SubagentManager {
             isOrchestrator,
             kind: isText ? 'text' : 'thought',
             delta: event.text,
-            latestStep: run.latestStep,
+            latestStep: hasVisibleChars ? run.latestStep : undefined,
           });
           return;
         }
@@ -1708,6 +1716,7 @@ export class SubagentManager {
       }
       case 'tool_start': {
         run.toolCalls.push(event.toolCall);
+        run.lastActivityKind = 'tool';
         const display = formatToolCallDisplay(event.toolCall, {
           resolveRunRole: (id) => this.runs.get(id)?.role,
         });
@@ -1717,6 +1726,7 @@ export class SubagentManager {
         break;
       }
       case 'tool_result': {
+        run.lastActivityKind = 'tool';
         const existing = run.toolCalls.find((t) => t.id === event.toolId);
         if (existing) {
           existing.status = event.status;

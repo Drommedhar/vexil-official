@@ -123,6 +123,8 @@ export const SubagentRunSchema = z.object({
   finishedAt: z.string().optional(),
   outputText: z.string(),
   thoughtsText: z.string(),
+  lastActivityKind: z.enum(['thought', 'tool', 'text']).optional(),
+  thoughtsUpdatedAt: z.string().optional(),
   latestStep: z.string().optional(),
   fallbackNotice: z.string().optional(),
   toolCalls: z.array(ToolCallRecordSchema),
