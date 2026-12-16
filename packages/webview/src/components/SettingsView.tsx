@@ -633,19 +633,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               );
             })}
           </div>
-
-          <CliUpdatesCard
-            config={cliUpdateConfig}
-            statuses={cliUpdates}
-            quotas={quotas}
-          />
         </section>
-
-        <LmStudioSettingsCard
-          config={lmStudioConfig}
-          catalog={lmStudioCatalog}
-          snapshot={quotas.lmstudio}
-        />
 
         {/* Subagent Presets Manager */}
         <section className="dh-settings-section">
@@ -747,12 +735,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             </div>
           </div>
         </section>
-
-        <LmStudioSettingsCard
-          config={lmStudioConfig}
-          catalog={lmStudioCatalog}
-          snapshot={quotas.lmstudio}
-        />
       </div>
     </div>
   );
