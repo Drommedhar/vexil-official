@@ -3,7 +3,7 @@
   <PropertyGroup>
     <!-- Multi-target Visual Studio 2026 (18.x, new SDK) and Visual Studio 2022 (17.14+) -->
     <TargetFrameworks>vs18_11;vs17_14</TargetFrameworks>
-    <ExtensionType>VSSDK+VisualStudio.Extensibility</ExtensionType>
+    <ExtensionType>VSSDK</ExtensionType>
     <LangVersion>latest</LangVersion>
     <UseWPF>true</UseWPF>
     <UseWindowsForms>true</UseWindowsForms>
@@ -11,9 +11,9 @@
 
     <RootNamespace>Vexil.VisualStudio</RootNamespace>
     <AssemblyName>Vexil.VisualStudio</AssemblyName>
-    <Version>0.1.19</Version>
-    <AssemblyVersion>0.1.19.0</AssemblyVersion>
-    <FileVersion>0.1.19.0</FileVersion>
+    <Version>0.1.20</Version>
+    <AssemblyVersion>0.1.20.0</AssemblyVersion>
+    <FileVersion>0.1.20.0</FileVersion>
     <Company>Vexil</Company>
     <Product>Vexil.VisualStudio</Product>
     <Description>Vexil — Multi-Provider AI Agent Harness for Visual Studio 2026 &amp; 2022</Description>
@@ -27,7 +27,6 @@
     <CopyBuildOutputToOutputDirectory>true</CopyBuildOutputToOutputDirectory>
     <CopyOutputSymbolsToOutputDirectory>true</CopyOutputSymbolsToOutputDirectory>
     <DeployExtension>false</DeployExtension>
-    <EnableDefaultVSCTCompileItems>false</EnableDefaultVSCTCompileItems>
     <ResolveAssemblyWarnOrErrorOnTargetArchitectureMismatch>None</ResolveAssemblyWarnOrErrorOnTargetArchitectureMismatch>
     <MSBuildWarningsAsMessages>MSB3277</MSBuildWarningsAsMessages>
     <NoWarn>$(NoWarn);NU1604;VSSDK007;VSEXTPREVIEW_OUTPUTWINDOW</NoWarn>
@@ -57,7 +56,6 @@
   </ItemGroup>
 
   <ItemGroup>
-    <None Remove="VexilPackage.vsct" />
     <None Include="source.extension.vsixmanifest">
       <SubType>Designer</SubType>
     </None>

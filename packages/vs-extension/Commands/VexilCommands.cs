@@ -1,174 +1,94 @@
 using System;
-using System.Threading;
+using System.ComponentModel.Design;
+using System.IO;
 using System.Threading.Tasks;
-using Microsoft.VisualStudio;
-using Microsoft.VisualStudio.Extensibility;
-using Microsoft.VisualStudio.Extensibility.Commands;
-using Microsoft.VisualStudio.Extensibility.VSSdkCompatibility;
 using Microsoft.VisualStudio.Shell;
 using Microsoft.VisualStudio.Shell.Interop;
 
 namespace Vexil.VisualStudio.Commands
 {
-    internal static class VexilMenuContributions
+    internal static class VexilCommands
     {
-        [VisualStudioContribution]
-        public static MenuConfiguration VexilExtensionsMenu => new("%Vexil.Menu.DisplayName%")
-        {
-            Placements = new[]
-            {
-                CommandPlacement.KnownPlacements.ExtensionsMenu,
-            },
-            Children = new[]
-            {
-                MenuChild.Command<OpenVexilCommand>(),
-                MenuChild.Separator,
-                MenuChild.Command<StartHelperCommand>(),
-                MenuChild.Command<RefreshUsageCommand>(),
-                MenuChild.Command<OpenMemoryIndexCommand>(),
-            },
-        };
-    }
+        public static readonly Guid CommandSet = new Guid("5a7d1e40-9b2c-4f1a-8e3d-6c0b2f7a9d14");
 
-    internal static class VexilPackageLoader
-    {
-        public static async Task<VexilPackage> LoadAsync(
-            AsyncServiceProviderInjection<SVsShell, IVsShell> vsShellInjection,
-            CancellationToken cancellationToken)
-        {
-            var shell = await vsShellInjection.GetServiceAsync();
-            await ThreadHelper.JoinableTaskFactory.SwitchToMainThreadAsync(cancellationToken);
+        public const int OpenVexilCommandId = 0x0100;
+        public const int StartHelperCommandId = 0x0101;
+        public const int RefreshUsageCommandId = 0x0102;
+        public const int OpenMemoryIndexCommandId = 0x0103;
 
-            var packageGuid = new Guid(VexilPackage.PackageGuidString);
-            if (ErrorHandler.Succeeded(shell.IsPackageLoaded(ref packageGuid, out var existing)) &&
-                existing is VexilPackage loaded)
+        public static async Task InitializeAsync(VexilPackage package)
+        {
+            await ThreadHelper.JoinableTaskFactory.SwitchToMainThreadAsync(package.DisposalToken);
+
+            var commandService = await package.GetServiceAsync(typeof(IMenuCommandService)) as OleMenuCommandService;
+            if (commandService == null)
             {
-                return loaded;
+                LogError("OleMenuCommandService was null during VexilCommands.InitializeAsync.");
+                return;
             }
 
-            if (shell is IVsShell7 shell7)
-            {
-                await shell7.LoadPackageAsync(ref packageGuid);
-                await ThreadHelper.JoinableTaskFactory.SwitchToMainThreadAsync(cancellationToken);
-                if (ErrorHandler.Succeeded(shell.IsPackageLoaded(ref packageGuid, out var asyncLoaded)) &&
-                    asyncLoaded is VexilPackage asyncPkg)
+            Register(commandService, OpenVexilCommandId, () =>
+                RunCommand(package, "Open Vexil", () => package.OpenVexilToolWindowAsync(package.DisposalToken)));
+
+            Register(commandService, StartHelperCommandId, () =>
+                RunCommand(package, "Start Vexil Helper", () => package.StartHelperAsync(package.DisposalToken)));
+
+            Register(commandService, RefreshUsageCommandId, () =>
+                RunCommand(package, "Refresh Provider Quotas", () =>
                 {
-                    return asyncPkg;
+                    package.RefreshUsage();
+                    return Task.CompletedTask;
+                }));
+
+            Register(commandService, OpenMemoryIndexCommandId, () =>
+                RunCommand(package, "Open Memory Index", () => package.OpenMemoryIndexAsync(package.DisposalToken)));
+        }
+
+        private static void Register(OleMenuCommandService commandService, int commandId, Action invoke)
+        {
+            var menuCommandId = new CommandID(CommandSet, commandId);
+            var menuItem = new OleMenuCommand((_, __) => invoke(), menuCommandId);
+            commandService.AddCommand(menuItem);
+        }
+
+        private static void RunCommand(VexilPackage package, string label, Func<Task> action)
+        {
+            package.JoinableTaskFactory.RunAsync(async () =>
+            {
+                try
+                {
+                    await action();
                 }
+                catch (Exception ex)
+                {
+                    LogError($"{label} failed: {ex}");
+                    await package.JoinableTaskFactory.SwitchToMainThreadAsync();
+                    VsShellUtilities.ShowMessageBox(
+                        package,
+                        $"Vexil could not complete \"{label}\":\n\n{ex.Message}\n\nDetails were logged to %LOCALAPPDATA%\\Vexil\\VisualStudio\\extension.log",
+                        "Vexil",
+                        OLEMSGICON.OLEMSGICON_WARNING,
+                        OLEMSGBUTTON.OLEMSGBUTTON_OK,
+                        OLEMSGDEFBUTTON.OLEMSGDEFBUTTON_FIRST);
+                }
+            }).FileAndForget($"vexil/cmd/{label}");
+        }
+
+        internal static void LogError(string message)
+        {
+            try
+            {
+                var logDir = Path.Combine(
+                    Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                    "Vexil",
+                    "VisualStudio");
+                Directory.CreateDirectory(logDir);
+                var line = $"[{DateTime.UtcNow:O}] {message}{Environment.NewLine}";
+                File.AppendAllText(Path.Combine(logDir, "extension.log"), line);
             }
-
-            if (ErrorHandler.Succeeded(shell.LoadPackage(ref packageGuid, out var raw)) &&
-                raw is VexilPackage pkg)
+            catch
             {
-                return pkg;
-            }
-
-            return null;
-        }
-    }
-
-    [VisualStudioContribution]
-    internal sealed class OpenVexilCommand : Command
-    {
-        private readonly AsyncServiceProviderInjection<SVsShell, IVsShell> _vsShell;
-
-        public OpenVexilCommand(AsyncServiceProviderInjection<SVsShell, IVsShell> vsShell)
-        {
-            _vsShell = vsShell;
-        }
-
-        public override CommandConfiguration CommandConfiguration => new("%Vexil.OpenVexil.DisplayName%")
-        {
-            Icon = new(ImageMoniker.KnownValues.Extension, IconSettings.IconAndText),
-            Placements = new[]
-            {
-                CommandPlacement.KnownPlacements.ViewOtherWindowsMenu,
-                CommandPlacement.KnownPlacements.ToolsMenu,
-            },
-            TooltipText = "%Vexil.OpenVexil.Tooltip%",
-        };
-
-        public override async Task ExecuteCommandAsync(IClientContext context, CancellationToken cancellationToken)
-        {
-            var pkg = await VexilPackageLoader.LoadAsync(_vsShell, cancellationToken);
-            if (pkg != null)
-            {
-                await pkg.OpenVexilToolWindowAsync(cancellationToken);
-            }
-        }
-    }
-
-    [VisualStudioContribution]
-    internal sealed class StartHelperCommand : Command
-    {
-        private readonly AsyncServiceProviderInjection<SVsShell, IVsShell> _vsShell;
-
-        public StartHelperCommand(AsyncServiceProviderInjection<SVsShell, IVsShell> vsShell)
-        {
-            _vsShell = vsShell;
-        }
-
-        public override CommandConfiguration CommandConfiguration => new("%Vexil.StartHelper.DisplayName%")
-        {
-            Icon = new(ImageMoniker.KnownValues.Run, IconSettings.IconAndText),
-            TooltipText = "%Vexil.StartHelper.Tooltip%",
-        };
-
-        public override async Task ExecuteCommandAsync(IClientContext context, CancellationToken cancellationToken)
-        {
-            var pkg = await VexilPackageLoader.LoadAsync(_vsShell, cancellationToken);
-            if (pkg != null)
-            {
-                await pkg.StartHelperAsync(cancellationToken);
-            }
-        }
-    }
-
-    [VisualStudioContribution]
-    internal sealed class RefreshUsageCommand : Command
-    {
-        private readonly AsyncServiceProviderInjection<SVsShell, IVsShell> _vsShell;
-
-        public RefreshUsageCommand(AsyncServiceProviderInjection<SVsShell, IVsShell> vsShell)
-        {
-            _vsShell = vsShell;
-        }
-
-        public override CommandConfiguration CommandConfiguration => new("%Vexil.RefreshUsage.DisplayName%")
-        {
-            Icon = new(ImageMoniker.KnownValues.Refresh, IconSettings.IconAndText),
-            TooltipText = "%Vexil.RefreshUsage.Tooltip%",
-        };
-
-        public override async Task ExecuteCommandAsync(IClientContext context, CancellationToken cancellationToken)
-        {
-            var pkg = await VexilPackageLoader.LoadAsync(_vsShell, cancellationToken);
-            pkg?.RefreshUsage();
-        }
-    }
-
-    [VisualStudioContribution]
-    internal sealed class OpenMemoryIndexCommand : Command
-    {
-        private readonly AsyncServiceProviderInjection<SVsShell, IVsShell> _vsShell;
-
-        public OpenMemoryIndexCommand(AsyncServiceProviderInjection<SVsShell, IVsShell> vsShell)
-        {
-            _vsShell = vsShell;
-        }
-
-        public override CommandConfiguration CommandConfiguration => new("%Vexil.OpenMemoryIndex.DisplayName%")
-        {
-            Icon = new(ImageMoniker.KnownValues.OpenFile, IconSettings.IconAndText),
-            TooltipText = "%Vexil.OpenMemoryIndex.Tooltip%",
-        };
-
-        public override async Task ExecuteCommandAsync(IClientContext context, CancellationToken cancellationToken)
-        {
-            var pkg = await VexilPackageLoader.LoadAsync(_vsShell, cancellationToken);
-            if (pkg != null)
-            {
-                await pkg.OpenMemoryIndexAsync(cancellationToken);
+                // Ignore logging errors.
             }
         }
     }

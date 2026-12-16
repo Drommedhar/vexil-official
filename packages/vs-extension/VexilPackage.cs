@@ -11,6 +11,7 @@ using Microsoft.VisualStudio;
 using Microsoft.VisualStudio.Shell;
 using Microsoft.VisualStudio.Shell.Events;
 using Microsoft.VisualStudio.Shell.Interop;
+using Vexil.VisualStudio.Commands;
 using Vexil.VisualStudio.Services;
 using VsSolutionEvents = Microsoft.VisualStudio.Shell.Events.SolutionEvents;
 
@@ -18,6 +19,7 @@ namespace Vexil.VisualStudio
 {
     [PackageRegistration(UseManagedResourcesOnly = true, AllowsBackgroundLoading = true)]
     [Guid(PackageGuidString)]
+    [ProvideMenuResource("Menus.ctmenu", 1)]
     [ProvideBindingPath]
     [ProvideToolWindow(typeof(VexilToolWindow), Style = VsDockStyle.Tabbed, MultiInstances = false)]
     [ProvideAutoLoad(VSConstants.UICONTEXT.SolutionExists_string, PackageAutoLoadFlags.BackgroundLoad)]
@@ -45,6 +47,8 @@ namespace Vexil.VisualStudio
 
             await JoinableTaskFactory.SwitchToMainThreadAsync(cancellationToken);
 
+            await VexilCommands.InitializeAsync(this);
+
             VsSolutionEvents.OnAfterOpenSolution += OnSolutionChanged;
             VsSolutionEvents.OnAfterCloseSolution += OnSolutionChanged;
             VsSolutionEvents.OnAfterOpenFolder += OnFolderChanged;
@@ -52,7 +56,14 @@ namespace Vexil.VisualStudio
             VsSolutionEvents.OnAfterLoadProject += OnProjectChanged;
             VsSolutionEvents.OnBeforeUnloadProject += OnProjectChanged;
 
-            await RefreshWorkspaceRootAsync();
+            try
+            {
+                await RefreshWorkspaceRootAsync();
+            }
+            catch (Exception ex)
+            {
+                VexilCommands.LogError($"Initial workspace refresh failed: {ex}");
+            }
         }
 
         public void RegisterToolWindowControl(VexilToolWindowControl control)
@@ -75,18 +86,25 @@ namespace Vexil.VisualStudio
         public async Task OpenVexilToolWindowAsync(CancellationToken cancellationToken)
         {
             await JoinableTaskFactory.SwitchToMainThreadAsync(cancellationToken);
-            await RefreshWorkspaceRootAsync();
-            _hostBridge?.StartHelper();
 
-            var window = await ShowToolWindowAsync(
-                typeof(VexilToolWindow),
-                0,
-                create: true,
-                cancellationToken: cancellationToken);
-            if (window?.Frame is IVsWindowFrame frame)
+            var window = FindToolWindow(typeof(VexilToolWindow), 0, create: true);
+            if (window?.Frame == null)
             {
-                ErrorHandler.ThrowOnFailure(frame.Show());
+                throw new InvalidOperationException("Visual Studio could not create the Vexil tool window.");
             }
+
+            ErrorHandler.ThrowOnFailure(((IVsWindowFrame)window.Frame).Show());
+
+            try
+            {
+                await RefreshWorkspaceRootAsync();
+            }
+            catch (Exception ex)
+            {
+                VexilCommands.LogError($"Workspace refresh on Open Vexil failed: {ex}");
+            }
+
+            _hostBridge?.StartHelper();
         }
 
         public async Task StartHelperAsync(CancellationToken cancellationToken)

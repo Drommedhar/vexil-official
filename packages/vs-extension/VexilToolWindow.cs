@@ -1,7 +1,11 @@
 using System;
 using System.IO;
 using System.Runtime.InteropServices;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Media;
 using Microsoft.VisualStudio.Shell;
+using Vexil.VisualStudio.Commands;
 
 namespace Vexil.VisualStudio
 {
@@ -19,12 +23,30 @@ namespace Vexil.VisualStudio
         protected override void Initialize()
         {
             base.Initialize();
-            if (Package is VexilPackage vexilPackage)
+            try
             {
-                var webviewDir = Path.Combine(vexilPackage.ExtensionDirectory, "webview");
-                _control = new VexilToolWindowControl(webviewDir, vexilPackage.HostBridge, vexilPackage.JoinableTaskFactory);
-                Content = _control;
-                vexilPackage.RegisterToolWindowControl(_control);
+                if (Package is VexilPackage vexilPackage)
+                {
+                    var webviewDir = Path.Combine(vexilPackage.ExtensionDirectory, "webview");
+                    _control = new VexilToolWindowControl(webviewDir, vexilPackage.HostBridge, vexilPackage.JoinableTaskFactory);
+                    Content = _control;
+                    vexilPackage.RegisterToolWindowControl(_control);
+                }
+            }
+            catch (Exception ex)
+            {
+                VexilCommands.LogError($"VexilToolWindow.Initialize failed: {ex}");
+                Content = new Border
+                {
+                    Padding = new Thickness(20),
+                    Background = new SolidColorBrush(Color.FromRgb(0x1E, 0x1E, 0x1E)),
+                    Child = new TextBlock
+                    {
+                        Text = $"Vexil failed to initialize its UI:\n\n{ex.Message}\n\nSee %LOCALAPPDATA%\\Vexil\\VisualStudio\\extension.log",
+                        Foreground = Brushes.White,
+                        TextWrapping = TextWrapping.Wrap,
+                    },
+                };
             }
         }
 

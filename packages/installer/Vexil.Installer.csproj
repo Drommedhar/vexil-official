@@ -12,7 +12,7 @@
     <Prefer32Bit>false</Prefer32Bit>
     <ApplicationIcon>..\extension\media\vexil.ico</ApplicationIcon>
     <ApplicationManifest>app.manifest</ApplicationManifest>
-    <PayloadVersion Condition=" '$(PayloadVersion)' == '' ">0.1.19</PayloadVersion>
+    <PayloadVersion Condition=" '$(PayloadVersion)' == '' ">0.1.20</PayloadVersion>
     <HelperZipPath Condition=" '$(HelperZipPath)' == '' ">..\..\dist\vexil-helper-win-$(PayloadVersion).zip</HelperZipPath>
     <VsCodeVsixPath Condition=" '$(VsCodeVsixPath)' == '' ">..\..\dist\vexil-harness-$(PayloadVersion).vsix</VsCodeVsixPath>
     <Vs2026VsixPath Condition=" '$(Vs2026VsixPath)' == '' ">..\..\dist\Vexil.VisualStudio.2026-$(PayloadVersion).vsix</Vs2026VsixPath>

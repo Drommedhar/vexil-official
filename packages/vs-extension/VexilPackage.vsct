@@ -1,0 +1,95 @@
+<?xml version="1.0" encoding="utf-8"?>
+<CommandTable xmlns="http://schemas.microsoft.com/VisualStudio/2005-10-18/CommandTable" xmlns:xs="http://www.w3.org/2001/XMLSchema">
+  <Extern href="stdidcmd.h" />
+  <Extern href="vsshlids.h" />
+  <Include href="KnownImageIds.vsct" />
+
+  <Commands package="guidVexilPackage">
+    <Menus>
+      <Menu guid="guidVexilCmdSet" id="VexilSubMenu" priority="0x0100" type="Menu">
+        <Parent guid="guidSHLMainMenu" id="IDG_VS_MM_TOOLSADDINS" />
+        <Strings>
+          <ButtonText>Vexil</ButtonText>
+          <CommandName>Vexil</CommandName>
+        </Strings>
+      </Menu>
+    </Menus>
+
+    <Groups>
+      <Group guid="guidVexilCmdSet" id="VexilMainGroup" priority="0x0100">
+        <Parent guid="guidVexilCmdSet" id="VexilSubMenu" />
+      </Group>
+      <Group guid="guidVexilCmdSet" id="VexilActionsGroup" priority="0x0200">
+        <Parent guid="guidVexilCmdSet" id="VexilSubMenu" />
+      </Group>
+      <Group guid="guidVexilCmdSet" id="VexilToolsGroup" priority="0x0600">
+        <Parent guid="guidSHLMainMenu" id="IDM_VS_MENU_TOOLS" />
+      </Group>
+    </Groups>
+
+    <Buttons>
+      <Button guid="guidVexilCmdSet" id="OpenVexilCommandId" priority="0x0100" type="Button">
+        <Parent guid="guidVexilCmdSet" id="VexilMainGroup" />
+        <Icon guid="ImageCatalogGuid" id="Extension" />
+        <CommandFlag>IconIsMoniker</CommandFlag>
+        <Strings>
+          <ButtonText>Open Vexil</ButtonText>
+          <ToolTipText>Open the Vexil Multi-Provider AI Agent Harness tool window.</ToolTipText>
+        </Strings>
+      </Button>
+
+      <Button guid="guidVexilCmdSet" id="StartHelperCommandId" priority="0x0100" type="Button">
+        <Parent guid="guidVexilCmdSet" id="VexilActionsGroup" />
+        <Icon guid="ImageCatalogGuid" id="Run" />
+        <CommandFlag>IconIsMoniker</CommandFlag>
+        <Strings>
+          <ButtonText>Start Vexil Helper</ButtonText>
+          <ToolTipText>Start or reconnect to the detached Vexil background helper.</ToolTipText>
+        </Strings>
+      </Button>
+
+      <Button guid="guidVexilCmdSet" id="RefreshUsageCommandId" priority="0x0200" type="Button">
+        <Parent guid="guidVexilCmdSet" id="VexilActionsGroup" />
+        <Icon guid="ImageCatalogGuid" id="Refresh" />
+        <CommandFlag>IconIsMoniker</CommandFlag>
+        <Strings>
+          <ButtonText>Refresh Provider Quotas</ButtonText>
+          <ToolTipText>Refresh Codex, Claude Code, Antigravity, and LM Studio status.</ToolTipText>
+        </Strings>
+      </Button>
+
+      <Button guid="guidVexilCmdSet" id="OpenMemoryIndexCommandId" priority="0x0300" type="Button">
+        <Parent guid="guidVexilCmdSet" id="VexilActionsGroup" />
+        <Icon guid="ImageCatalogGuid" id="OpenFile" />
+        <CommandFlag>IconIsMoniker</CommandFlag>
+        <Strings>
+          <ButtonText>Open Memory Index</ButtonText>
+          <ToolTipText>Open the shared Vexil workspace memory index in Visual Studio.</ToolTipText>
+        </Strings>
+      </Button>
+    </Buttons>
+  </Commands>
+
+  <CommandPlacements>
+    <CommandPlacement guid="guidVexilCmdSet" id="OpenVexilCommandId" priority="0x0100">
+      <Parent guid="guidSHLMainMenu" id="IDG_VS_WNDO_OTRWNDWS1" />
+    </CommandPlacement>
+    <CommandPlacement guid="guidVexilCmdSet" id="OpenVexilCommandId" priority="0x0100">
+      <Parent guid="guidVexilCmdSet" id="VexilToolsGroup" />
+    </CommandPlacement>
+  </CommandPlacements>
+
+  <Symbols>
+    <GuidSymbol name="guidVexilPackage" value="{8b4c9e21-5f3a-4d8e-b712-9a6e4c01d52f}" />
+    <GuidSymbol name="guidVexilCmdSet" value="{5a7d1e40-9b2c-4f1a-8e3d-6c0b2f7a9d14}">
+      <IDSymbol name="VexilSubMenu" value="0x1000" />
+      <IDSymbol name="VexilMainGroup" value="0x1020" />
+      <IDSymbol name="VexilActionsGroup" value="0x1021" />
+      <IDSymbol name="VexilToolsGroup" value="0x1022" />
+      <IDSymbol name="OpenVexilCommandId" value="0x0100" />
+      <IDSymbol name="StartHelperCommandId" value="0x0101" />
+      <IDSymbol name="RefreshUsageCommandId" value="0x0102" />
+      <IDSymbol name="OpenMemoryIndexCommandId" value="0x0103" />
+    </GuidSymbol>
+  </Symbols>
+</CommandTable>
