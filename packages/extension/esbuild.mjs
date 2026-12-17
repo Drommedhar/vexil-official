@@ -67,14 +67,45 @@ if (process.platform === 'win32') {
   const os = await import('node:os');
   const modCache = path.join(os.tmpdir(), 'vexil-swift-modcache');
   fs.mkdirSync(modCache, { recursive: true });
+  const trayOut = path.join(__dirname, 'dist/VexilTray');
   try {
     execFileSync('swiftc', [
       '-O',
       '-module-cache-path', modCache,
       '-framework', 'Cocoa',
-      '-o', path.join(__dirname, 'dist/VexilTray'),
+      '-o', trayOut,
       path.join(__dirname, 'src/VexilTray.swift'),
     ], { stdio: 'inherit' });
+
+    // Sign VexilTray with the best available Apple signing identity (SHA-1 hash avoids duplicate-name ambiguity)
+    let identity = process.env.VEXIL_CODESIGN_IDENTITY || '';
+    if (!identity) {
+      try {
+        const listed = execFileSync('security', ['find-identity', '-v', '-p', 'codesigning'], {
+          encoding: 'utf8',
+          stdio: ['ignore', 'pipe', 'ignore'],
+        });
+        const lines = listed.split(/\r?\n/);
+        const pickHash = (pattern) => {
+          for (const line of lines) {
+            const m = /^\s*\d+\)\s+([0-9A-Fa-f]{40})\s+"([^"]+)"/.exec(line);
+            if (m && pattern.test(m[2])) return m[1];
+          }
+          return '';
+        };
+        identity = pickHash(/Developer ID Application/i) || pickHash(/Apple Development/i);
+      } catch {
+        // Keychain unavailable; fall back to ad-hoc.
+      }
+    }
+    try {
+      const signArgs = identity
+        ? ['--force', '--options', 'runtime', '--timestamp', '--sign', identity, trayOut]
+        : ['--force', '--sign', '-', trayOut];
+      execFileSync('codesign', signArgs, { stdio: 'inherit' });
+    } catch (signErr) {
+      console.warn('[esbuild] Warning: could not sign VexilTray:', signErr instanceof Error ? signErr.message : signErr);
+    }
   } catch (err) {
     console.warn('[esbuild] Warning: could not compile macOS VexilTray via swiftc:', err instanceof Error ? err.message : err);
   }

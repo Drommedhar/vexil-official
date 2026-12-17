@@ -421,10 +421,49 @@ final class InstallerEngine {
                 try? fm.copyItem(at: icnsURL, to: dest)
             }
 
+            if let identity = Self.resolveSigningIdentity() {
+                let signRes = Self.runProcess(
+                    "/usr/bin/codesign",
+                    ["--force", "--deep", "--timestamp", "--sign", identity, appURL.path],
+                    cwd: appsDir,
+                    timeoutSec: 30
+                )
+                if signRes.exitCode == 0 {
+                    log("Signed Applications launcher with developer certificate (\(identity.prefix(8))…).")
+                }
+            } else {
+                _ = Self.runProcess(
+                    "/usr/bin/codesign",
+                    ["--force", "--deep", "--sign", "-", appURL.path],
+                    cwd: appsDir,
+                    timeoutSec: 30
+                )
+            }
+
             log("Created Applications launcher: \(appURL.path)")
         } catch {
             log("WARN: Could not create ~/Applications/Vexil.app: \(error.localizedDescription)")
         }
+    }
+
+    private static func resolveSigningIdentity() -> String? {
+        if let envId = ProcessInfo.processInfo.environment["VEXIL_CODESIGN_IDENTITY"], !envId.isEmpty {
+            return envId
+        }
+        let res = runProcess("/usr/bin/security", ["find-identity", "-v", "-p", "codesigning"], cwd: NSHomeDirectory(), timeoutSec: 8)
+        guard res.exitCode == 0 else { return nil }
+        let lines = res.stdOut.split(separator: "\n").map(String.init)
+        func pick(_ needle: String) -> String? {
+            for line in lines {
+                guard line.localizedCaseInsensitiveContains(needle) else { continue }
+                let parts = line.split(whereSeparator: { $0.isWhitespace })
+                if parts.count >= 2, parts[1].count == 40 {
+                    return String(parts[1])
+                }
+            }
+            return nil
+        }
+        return pick("Developer ID Application") ?? pick("Apple Development")
     }
 
     private func configureLaunchAgent(

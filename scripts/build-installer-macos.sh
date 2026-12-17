@@ -10,6 +10,7 @@ OUT_DIR="$ROOT/dist"
 SKIP_NODE_BUILD=0
 VERSION=""
 SKIP_DMG=0
+SIGN_IDENTITY="${VEXIL_CODESIGN_IDENTITY:-}"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -25,12 +26,48 @@ while [[ $# -gt 0 ]]; do
       SKIP_DMG=1
       shift
       ;;
+    --sign-identity)
+      SIGN_IDENTITY="$2"
+      shift 2
+      ;;
     *)
       echo "Unknown option: $1" >&2
       exit 1
       ;;
   esac
 done
+
+resolve_signing_identity() {
+  if [[ -n "$SIGN_IDENTITY" ]]; then
+    echo "$SIGN_IDENTITY"
+    return
+  fi
+  local listed
+  listed="$(security find-identity -v -p codesigning 2>/dev/null || true)"
+  local hash
+  hash="$(printf '%s\n' "$listed" | awk '/Developer ID Application/ { print $2; exit }')"
+  if [[ -z "$hash" ]]; then
+    hash="$(printf '%s\n' "$listed" | awk '/Apple Development/ { print $2; exit }')"
+  fi
+  echo "$hash"
+}
+
+SIGN_IDENTITY="$(resolve_signing_identity)"
+if [[ -n "$SIGN_IDENTITY" ]]; then
+  echo "Using macOS signing identity: $SIGN_IDENTITY"
+else
+  echo "No Apple signing identity found in keychain; falling back to ad-hoc signing."
+fi
+
+sign_target() {
+  local target="$1"
+  shift
+  if [[ -n "$SIGN_IDENTITY" ]]; then
+    codesign --force "$@" --options runtime --timestamp --sign "$SIGN_IDENTITY" "$target"
+  else
+    codesign --force "$@" --sign - "$target"
+  fi
+}
 
 if [[ "$(uname -s)" != "Darwin" ]]; then
   echo "build-installer-macos.sh must be run on macOS." >&2
@@ -76,6 +113,9 @@ if [[ "$SKIP_NODE_BUILD" -eq 0 || ! -f "$VSCODE_VSIX" || ! -f "$HELPER_ZIP" ]]; 
   if [[ -f "$BUNDLE/VexilTray" ]]; then
     cp "$BUNDLE/VexilTray" "$TMP_HELPER/"
     chmod +x "$TMP_HELPER/VexilTray"
+    if command -v codesign >/dev/null 2>&1; then
+      sign_target "$TMP_HELPER/VexilTray"
+    fi
   fi
   cp "$EXTENSION/HELPER.md" "$TMP_HELPER/"
   rm -f "$HELPER_ZIP"
@@ -157,9 +197,11 @@ cat > "$APP_DIR/Contents/Info.plist" <<EOF
 </plist>
 EOF
 
-# Ad-hoc code sign so Gatekeeper/local execution works smoothly
+# Code sign VexilSetup.app with developer certificate (or ad-hoc fallback) and verify strictly
 if command -v codesign >/dev/null 2>&1; then
-  codesign --force --deep --sign - "$APP_DIR" >/dev/null 2>&1 || true
+  sign_target "$APP_DIR" --deep
+  codesign --verify --deep --strict "$APP_DIR"
+  echo "Verified code signature for $APP_DIR"
 fi
 
 # Package distributable ZIP
@@ -176,6 +218,9 @@ if [[ "$SKIP_DMG" -eq 0 ]] && command -v hdiutil >/dev/null 2>&1; then
   DMG_OUT="$OUT_DIR/VexilSetup-macos-$VERSION.dmg"
   rm -f "$DMG_OUT"
   if hdiutil create -volname "Vexil Setup $VERSION" -srcfolder "$DMG_STAGE" -ov -format UDZO "$DMG_OUT" >/dev/null 2>&1; then
+    if [[ -n "$SIGN_IDENTITY" ]] && command -v codesign >/dev/null 2>&1; then
+      codesign --force --timestamp --sign "$SIGN_IDENTITY" "$DMG_OUT" || true
+    fi
     echo "Built macOS installer DMG: $DMG_OUT"
   else
     echo "NOTE: hdiutil could not create DMG in this environment; ZIP installer is ready at $ZIP_OUT"
