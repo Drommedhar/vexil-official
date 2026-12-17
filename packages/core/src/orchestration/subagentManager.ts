@@ -17,6 +17,7 @@ import {
   type OrchestratorPolicy,
   type PendingSubagentQuestion,
   type PendingUserQuestion,
+  type PermissionMode,
   type ProviderId,
   type SpawnSubagentRequest,
   type SubagentPreset,
@@ -64,7 +65,7 @@ export interface SubagentManagerOptions {
   getUsageCapPolicy?: () => UsageCapPolicy;
   getOrchestratorTarget?: () => { provider: ProviderId; model?: string } | undefined;
   onStreamDelta?: (payload: StreamDeltaPayload) => void;
-  onSubagentQuestion?: (question: PendingSubagentQuestion) => void;
+  onSubagentQuestion?: (question: PendingSubagentQuestion, wokeWaiter: boolean) => void;
   onSubagentTerminal?: (run: SubagentRun) => void;
   onBeforeChildSpawn?: (parentRunId: string) => void;
   onNotice?: (message: string) => void;
@@ -580,10 +581,11 @@ export class SubagentManager {
         this.pendingSubagentQuestions.set(id, { record, resolve, reject });
         this.emit();
         // Wake up any orchestrator currently blocked in waitForSubagents.
+        let wokeWaiter = false;
         for (const wake of this.subagentQuestionWaiters) {
-          wake();
+          if (wake()) wokeWaiter = true;
         }
-        this.options.onSubagentQuestion?.(record);
+        this.options.onSubagentQuestion?.(record, wokeWaiter);
       },
     );
 
@@ -746,6 +748,15 @@ export class SubagentManager {
       }
     }
 
+    const restrictToCoordination = Boolean(
+      extra?.isOrchestrator &&
+        policy.allowSubagents &&
+        (policy.orchestratorDelegationOnly ?? true),
+    );
+    const effectivePermissionMode: PermissionMode = restrictToCoordination
+      ? 'read-only'
+      : (effectiveReq.permissionMode ?? 'read-only');
+
     const run: SubagentRun = {
       id: runId,
       parentRunId: effectiveReq.parentRunId,
@@ -758,7 +769,7 @@ export class SubagentManager {
       provider: effectiveReq.provider,
       model: effectiveReq.model,
       effort: effectiveReq.effort ?? 'default',
-      permissionMode: effectiveReq.permissionMode ?? 'read-only',
+      permissionMode: effectivePermissionMode,
       workspaceMode: worktreePath ? 'worktree' : 'shared',
       cwd: effectiveCwd,
       worktreePath,
@@ -801,8 +812,15 @@ export class SubagentManager {
     const roleHeader = extra?.isOrchestrator
       ? [
           'You are the Main Orchestrator of Vexil.',
+          ...(policy.allowSubagents
+            ? [
+                restrictToCoordination
+                  ? 'STRICT ORCHESTRATOR RULE — ORCHESTRATE, DO NOT DO WORK YOURSELF: Your ONLY job is to plan, coordinate, delegate work to subagents, triage worker questions, and answer the user. NEVER write/edit code or files, NEVER run builds/tests/linters/merges/installers/servers/long-running commands, and NEVER do deep multi-file investigation or debugging yourself — ALL actual work goes to subagents via `spawn_subagent` (or steering an existing worker via `update_subagent`). Doing work yourself blocks your turn and leaves both the user and waiting workers unanswered. Keep your own actions strictly fast (<5s coordination, memory reads/writes, brief handoff inspection) and yield immediately once work is dispatched.'
+                  : 'ORCHESTRATOR ROLE — DELEGATE WORK TO AGENTS: Your primary job is to coordinate and delegate actual work (edits, builds, tests, merges, debugging, deep research) to subagents via `spawn_subagent` so you stay free and responsive to the user and waiting workers. Never trap yourself in long-running commands or multi-step implementation loops.',
+              ]
+            : []),
           'USER QUESTIONS: Whenever you need clarification or a user decision, use the `ask_user` MCP tool with concise prefilled options (the harness automatically lets the user pick an option or type a custom answer).',
-          'SUBAGENT QUESTIONS: Subagents route all questions to you first via `ask_coordinator` — they are never shown directly to the user. Whenever you receive pending subagent questions (via `wait_for_subagents`, `list_subagent_questions`, or a routed prompt), decide whether to: (1) answer directly via `answer_subagent_question` if you have enough context, (2) investigate or take action first (read files, run tools, check memory, etc.) and then call `answer_subagent_question`, or (3) forward the question to the user via `ask_user` (passing `relayToSubagentQuestionId` to automatically forward the user answer back to the waiting subagent).',
+          'SUBAGENT QUESTIONS: Subagents route all questions to you first via `ask_coordinator` — they are never shown directly to the user. Whenever you receive pending subagent questions (via `wait_for_subagents`, `list_subagent_questions`, a live steer, or a routed prompt), respond promptly: (1) answer directly via `answer_subagent_question` if you already know from memory/context, (2) if answering requires non-trivial investigation, running commands/builds/tests, or making changes, delegate that work to a subagent (or tell the worker/peer how to proceed) rather than doing long work yourself — only do a quick memory/file lookup directly before calling `answer_subagent_question`, or (3) forward the question to the user via `ask_user` (passing `relayToSubagentQuestionId` to automatically forward the user answer back to the waiting subagent).',
           ...(policy.allowSubagents
             ? [
                 'QUOTA EFFICIENCY (EVENT-DRIVEN COORDINATION — NO POLLING): You run on a high-effort model, so minimize unnecessary turns. NEVER poll subagents with sleep loops, shell checks, or repeated status calls. Preferred pattern: (a) END/YIELD your turn cleanly after spawning or updating long-running subagents — Vexil is event-driven and automatically wakes you when all workers complete, immediately if any worker fails, or if a worker calls `ask_coordinator` — OR (b) call `wait_for_subagents` (purely event-driven, no timeout; pass `waitMode: "any"` to wake on the first completion).',
@@ -865,6 +883,7 @@ export class SubagentManager {
       addDirs,
       attachments: effectiveReq.attachments,
       isOrchestrator: Boolean(extra?.isOrchestrator),
+      restrictToCoordination,
       enforcePolicy: Boolean(extra?.enforcePolicy),
       preflightWaitForQuota,
       policy,
@@ -883,6 +902,7 @@ export class SubagentManager {
     addDirs: string[];
     attachments?: AttachmentRef[];
     isOrchestrator: boolean;
+    restrictToCoordination: boolean;
     enforcePolicy: boolean;
     preflightWaitForQuota: boolean;
     policy: OrchestratorPolicy;
@@ -957,6 +977,7 @@ export class SubagentManager {
           addDirs: ctx.addDirs,
           attachments: ctx.attachments,
           permissionMode: run.permissionMode,
+          restrictToCoordination: ctx.restrictToCoordination,
           resumeSessionId: resumeId,
           mcpServerScriptPath: mcpInfo?.scriptPath,
           mcpServerEnv: mcpInfo

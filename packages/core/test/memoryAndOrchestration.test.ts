@@ -8,6 +8,7 @@ import {
   delegationOptions,
   formatPolicyForPrompt,
 } from '../src/orchestration/delegation.js';
+import { mapClaudePermissionMode } from '../src/providers/claude/claudeAdapter.js';
 import {
   ControlBridgeServer,
   QuotaAggregator,
@@ -210,7 +211,7 @@ describe('SubagentManager live updates & ControlBridgeServer', () => {
     const fresh = await turn();
     const resumed = await turn('previous');
     for (const prompt of [fresh.systemPrompt, resumed.prompt]) {
-      expect(prompt).toContain('proactively delegate');
+      expect(prompt).toContain('MUST be delegated to subagents');
       expect(prompt).toContain('Prefer a different provider');
       expect(prompt).toContain('claude/claude-default');
       expect(prompt).not.toContain('antigravity/antigravity-default');
@@ -765,5 +766,172 @@ describe('SubagentManager live updates & ControlBridgeServer', () => {
     } finally {
       await bridge.stop();
     }
+  });
+
+  it('enforces Strict Orchestrator Mode in policy prompt, Claude tools, and SubagentManager', async () => {
+    const root = await makeTempDir('vexil-strict-orch-');
+    const capturedCalls: Array<{
+      role: string;
+      permissionMode: string;
+      restrictToCoordination?: boolean;
+      systemPrompt?: string;
+    }> = [];
+
+    const makeCapturingAdapter = (provider: ProviderId): ProviderAdapter => ({
+      provider,
+      async discover() {
+        return {
+          snapshot: {
+            provider,
+            availability: 'available',
+            buckets: [],
+            fetchedAt: new Date().toISOString(),
+            source: 'live',
+            isStale: false,
+          },
+          models: [
+            {
+              provider,
+              id: `${provider}-model`,
+              displayName: `${provider} Model`,
+              supportedEfforts: ['medium', 'high'],
+              defaultEffort: 'high',
+              isAvailable: true,
+            },
+          ],
+        };
+      },
+      async startRun(opts) {
+        capturedCalls.push({
+          role: opts.systemPrompt?.includes('Main Orchestrator') ? 'Orchestrator' : 'Worker',
+          permissionMode: opts.permissionMode,
+          restrictToCoordination: opts.restrictToCoordination,
+          systemPrompt: opts.systemPrompt,
+        });
+        return {
+          provider,
+          runId: opts.runId,
+          getSessionId: () => `sess-${opts.runId}`,
+          isTurnActive: () => false,
+          sendLiveUpdate: async () => 'delivered_next_turn',
+          cancel: async () => {},
+          waitForCompletion: async () => ({ outputText: 'ok', sessionId: `sess-${opts.runId}` }),
+        };
+      },
+      async dispose() {},
+    });
+
+    const adapters: Record<ProviderId, ProviderAdapter> = {
+      codex: makeCapturingAdapter('codex'),
+      claude: makeCapturingAdapter('claude'),
+      antigravity: makeCapturingAdapter('antigravity'),
+      lmstudio: makeCapturingAdapter('lmstudio'),
+    };
+    const quotaAggregator = new QuotaAggregator(adapters);
+    const state = await quotaAggregator.refreshAll();
+
+    // 1. Prompt rules forbid direct execution and remove the "simple task" loophole
+    const strictPrompt = formatPolicyForPrompt(
+      DEFAULT_ORCHESTRATOR_POLICY,
+      state,
+      [],
+      'claude',
+      [],
+      'claude-model',
+    );
+    expect(strictPrompt).toContain('orchestratorDelegationOnly: true');
+    expect(strictPrompt).toContain('ORCHESTRATE ONLY, NEVER DO WORK YOURSELF');
+    expect(strictPrompt).not.toContain('Handle simple or tightly coupled tasks directly');
+
+    // When all concurrent slots are full, prompt still tells Orchestrator NOT to do work itself
+    const busyRun = {
+      id: 'run-busy-1',
+      role: 'Worker',
+      provider: 'codex' as const,
+      model: 'codex-model',
+      effort: 'high' as const,
+      permissionMode: 'accept-edits' as const,
+      workspaceMode: 'shared' as const,
+      cwd: root,
+      status: 'running' as const,
+      prompt: 'work',
+      startedAt: new Date().toISOString(),
+      outputText: '',
+      thoughtsText: '',
+      toolCalls: [],
+      updates: [],
+      todos: [],
+    };
+    const fullSlotsPrompt = formatPolicyForPrompt(
+      { ...DEFAULT_ORCHESTRATOR_POLICY, maxConcurrentSubagents: 1 },
+      state,
+      [],
+      'claude',
+      [busyRun],
+      'claude-model',
+    );
+    expect(fullSlotsPrompt).toContain('All concurrent worker slots are currently occupied');
+    expect(fullSlotsPrompt).toContain('Do NOT start doing the work yourself');
+
+    // 2. Claude permission mapper strips Bash/Edit/Write/Agent/Task when restrictToCoordination=true
+    const claudeStrict = mapClaudePermissionMode('full-auto', true);
+    expect(claudeStrict.permissionMode).toBe('default');
+    expect(claudeStrict.extraArgs).toContain('--disallowedTools');
+    const disallowedIdx = claudeStrict.extraArgs.indexOf('--disallowedTools');
+    expect(claudeStrict.extraArgs[disallowedIdx + 1]).toContain('Bash');
+    expect(claudeStrict.extraArgs[disallowedIdx + 1]).toContain('Edit');
+    expect(claudeStrict.extraArgs[disallowedIdx + 1]).toContain('Write');
+    expect(claudeStrict.extraArgs[disallowedIdx + 1]).toContain('Agent');
+
+    // 3. SubagentManager forces Orchestrator to read-only + restrictToCoordination=true,
+    // while leaving regular workers unrestricted to their requested permissionMode.
+    const memoryManager = new SharedMemoryManager({
+      workspaceMemoryDir: path.join(root, 'mem'),
+      enableGlobalMemory: false,
+    });
+    const manager = new SubagentManager({
+      adapters,
+      quotaAggregator,
+      memoryManager,
+      worktreeManager: new WorktreeManager(),
+      defaultCwd: root,
+      getPolicy: () => DEFAULT_ORCHESTRATOR_POLICY,
+    });
+
+    const orchRun = await manager.spawnSubagent(
+      {
+        role: 'Orchestrator',
+        provider: 'claude',
+        model: 'claude-model',
+        effort: 'high',
+        prompt: 'Coordinate the refactor',
+        permissionMode: 'full-auto',
+        workspaceMode: 'shared',
+      },
+      { isOrchestrator: true },
+    );
+    await manager.waitForCompletion(orchRun.id);
+
+    const workerRun = await manager.spawnSubagent({
+      role: 'Implementer',
+      provider: 'codex',
+      model: 'codex-model',
+      effort: 'high',
+      prompt: 'Apply edits',
+      permissionMode: 'accept-edits',
+      workspaceMode: 'shared',
+    });
+    await manager.waitForCompletion(workerRun.id);
+
+    expect(orchRun.permissionMode).toBe('read-only');
+    expect(capturedCalls[0]?.role).toBe('Orchestrator');
+    expect(capturedCalls[0]?.permissionMode).toBe('read-only');
+    expect(capturedCalls[0]?.restrictToCoordination).toBe(true);
+    expect(capturedCalls[0]?.systemPrompt).toContain('STRICT ORCHESTRATOR RULE');
+
+    expect(workerRun.permissionMode).toBe('accept-edits');
+    expect(capturedCalls[1]?.role).toBe('Worker');
+    expect(capturedCalls[1]?.permissionMode).toBe('accept-edits');
+    expect(capturedCalls[1]?.restrictToCoordination).toBe(false);
   });
 });

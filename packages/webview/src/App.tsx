@@ -1173,19 +1173,31 @@ export const App: React.FC = () => {
                   models={visibleModels}
                 />
 
-                <select
-                  className="dh-select"
-                  value={orch.permissionMode}
-                  onChange={(e) =>
-                    updateOrchConfig({ permissionMode: e.target.value as PermissionMode })
-                  }
-                  title="Orchestrator Permission Policy"
-                >
-                  <option value="read-only">Read-only</option>
-                  <option value="accept-edits">Accept edits</option>
-                  <option value="ask-in-chat">Ask in chat</option>
-                  <option value="full-auto">Full auto</option>
-                </select>
+                {state.orchestratorPolicy.allowSubagents &&
+                (state.orchestratorPolicy.orchestratorDelegationOnly ?? true) ? (
+                  <button
+                    type="button"
+                    className="dh-btn"
+                    onClick={() => setActiveView('settings')}
+                    title="Strict Orchestrator Mode is active: the Orchestrator runs read-only and delegates all implementation, builds, and commands to subagents so it stays responsive to you and workers. Click to change in Settings."
+                  >
+                    <span>Orchestrate only</span>
+                  </button>
+                ) : (
+                  <select
+                    className="dh-select"
+                    value={orch.permissionMode}
+                    onChange={(e) =>
+                      updateOrchConfig({ permissionMode: e.target.value as PermissionMode })
+                    }
+                    title="Orchestrator Permission Policy"
+                  >
+                    <option value="read-only">Read-only</option>
+                    <option value="accept-edits">Accept edits</option>
+                    <option value="ask-in-chat">Ask in chat</option>
+                    <option value="full-auto">Full auto</option>
+                  </select>
+                )}
 
                 {(pickerDiffersFromActiveRun || (!state.isOrchestratorBusy && canIdleTakeover)) && (
                   <button

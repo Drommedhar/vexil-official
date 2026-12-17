@@ -174,15 +174,28 @@ export function buildOrchestratorReserveWarning(
   };
 }
 
-const delegationGuidance = [
-  'For substantial tasks, proactively delegate useful independent work via Vexil MCP without waiting for the user to request agents. Respect explicit user instructions about delegation and providers.',
-  'Call `list_available_models` before dispatch. Match each assignment to the best eligible model using its description, saved roles, effort, permissions and remaining quota. Treat role names as hints only.',
-  'Multi-bucket providers (e.g. Antigravity with separate Gemini vs Claude/GPT pools, or Codex/Claude split pools) report `partially_available` when one model group is exhausted while another still has quota. NEVER ignore a `partially_available` provider — every model listed in `delegation.candidates` belongs to a healthy, non-exhausted bucket and is fully available.',
-  'Prefer a different provider from your own when similarly suited. Spread parallel assignments across suitable providers, favoring those with fewer active workers, stronger remaining quota, and longer projected runway. For known longer-running tasks, check each candidate\'s projected runway (`effectiveRunwayMinutes` / `lastsUntilReset`) early and pick a provider/bucket (or lower effort) that can sustain the task without hitting a rate limit mid-run.',
-  'When a local LM Studio model (`provider: "lmstudio"`) is listed among candidates, it runs locally at ZERO cloud quota cost and has full workspace file/search/edit/command tools (within its assigned permissionMode & worktree). Proactively offload simpler, well-scoped tasks to it — such as codebase/file summaries, docs/comments, boilerplate or test scaffolding, log parsing, formatting, quick read-only searches, or straightforward edits — especially when cloud quotas or runway are tight. Reserve frontier cloud models for complex architecture, deep multi-file debugging, and hard reasoning. Because LM Studio runs one loaded model on local GPU, avoid spawning multiple concurrent `lmstudio` workers at once (prefer at most 1 active local worker at a time).',
-  'Use `spawn_subagent` with a focused deliverable and minimum permissions. Keep ownership of edits disjoint. NEVER poll running subagents with sleeps, shell loops, or repeated status checks. After spawning/updating long-running subagents, prefer ENDING YOUR TURN cleanly (yield with a brief status line) — Vexil is event-driven and automatically wakes you once all workers finish, immediately on any failure, or if a worker asks a question via `ask_coordinator`. Only call `wait_for_subagents` (which is purely event-driven with no timer timeout) if you want to stay inside the current turn.',
-  'Use only Vexil for delegation. If one provider fits, use it. Handle simple or tightly coupled tasks directly. Never duplicate work or spawn just to diversify.',
-].join('\n');
+function buildDelegationGuidance(strictDelegation: boolean): string {
+  const coreRule = strictDelegation
+    ? [
+        'CORE RULE — ORCHESTRATE ONLY, NEVER DO WORK YOURSELF: You are the coordinator, NOT a worker. ALL implementation, code/file edits, debugging, builds, compilers, test suites, linters, installers, git merges/rebases, servers/benchmarks, log analysis, and multi-file codebase investigations MUST be delegated to subagents via `spawn_subagent` (or steered onto an active worker via `update_subagent`).',
+        'STAY FAST & RESPONSIVE: Never trap yourself in long-running commands, tool loops, or direct execution — doing work yourself blocks your turn and leaves the user and waiting subagents unanswered. Only do fast (<5s) coordination actions directly (Vexil memory tools, brief handoff/status reads, `ask_user`, `answer_subagent_question`, `spawn_subagent`, `update_subagent`), then yield immediately.',
+        'NO "SIMPLE TASK" LOOPHOLE: Do NOT execute small edits, quick fixes, merges, doc tweaks, or test runs yourself — delegate them to a fast/low-effort model or local LM Studio instead. If all worker slots are currently full (`slots === 0`), do NOT do the work yourself: steer an existing worker, ask the user, or yield and wait for a worker slot to free up.',
+      ]
+    : [
+        'ORCHESTRATE FIRST, DELEGATE WORK TO SUBAGENTS: Your primary role is to coordinate and delegate work via Vexil MCP so you stay free to answer the user and unblock subagents. Never trap yourself in long-running builds, test suites, installs, merges, or multi-step implementation loops — always offload those to subagents via `spawn_subagent`.',
+        'Only do trivial read-only coordination checks directly unless the user explicitly instructs you to execute a task yourself.',
+      ];
+
+  return [
+    ...coreRule,
+    'Call `list_available_models` before dispatch. Match each assignment to the best eligible model using its description, saved roles, effort, permissions and remaining quota. Treat role names as hints only.',
+    'Multi-bucket providers (e.g. Antigravity with separate Gemini vs Claude/GPT pools, or Codex/Claude split pools) report `partially_available` when one model group is exhausted while another still has quota. NEVER ignore a `partially_available` provider — every model listed in `delegation.candidates` belongs to a healthy, non-exhausted bucket and is fully available.',
+    'Prefer a different provider from your own when similarly suited. Spread parallel assignments across suitable providers, favoring those with fewer active workers, stronger remaining quota, and longer projected runway. For known longer-running tasks, check each candidate\'s projected runway (`effectiveRunwayMinutes` / `lastsUntilReset`) early and pick a provider/bucket (or lower effort) that can sustain the task without hitting a rate limit mid-run.',
+    'When a local LM Studio model (`provider: "lmstudio"`) is listed among candidates, it runs locally at ZERO cloud quota cost and has full workspace file/search/edit/command tools (within its assigned permissionMode & worktree). Proactively offload simpler, well-scoped tasks to it — such as codebase/file summaries, docs/comments, boilerplate or test scaffolding, log parsing, formatting, quick read-only searches, or straightforward edits — especially when cloud quotas or runway are tight. Reserve frontier cloud models for complex architecture, deep multi-file debugging, and hard reasoning. Because LM Studio runs one loaded model on local GPU, avoid spawning multiple concurrent `lmstudio` workers at once (prefer at most 1 active local worker at a time).',
+    'Use `spawn_subagent` with a focused deliverable and minimum permissions. Keep ownership of edits disjoint. NEVER poll running subagents with sleeps, shell loops, or repeated status checks. After spawning/updating long-running subagents, prefer ENDING YOUR TURN cleanly (yield with a brief status line) — Vexil is event-driven and automatically wakes you once all workers finish, immediately on any failure, or if a worker asks a question via `ask_coordinator`. Only call `wait_for_subagents` (which is purely event-driven with no timer timeout) if you want to stay inside the current turn.',
+    'Use only Vexil for delegation (never native subagent/Task tools). If one provider fits, use it. Never duplicate work or spawn just to diversify.',
+  ].join('\n');
+}
 
 export function formatPolicyForPrompt(
   policy: OrchestratorPolicy,
@@ -200,9 +213,11 @@ export function formatPolicyForPrompt(
     runs,
     coordinatorModel,
   );
+  const strictDelegation = policy.allowSubagents && (policy.orchestratorDelegationOnly ?? true);
   const lines = [
     '<orchestrator_policy>',
     `allowSubagents: ${policy.allowSubagents}`,
+    `orchestratorDelegationOnly: ${strictDelegation}${strictDelegation ? ' (STRICT ORCHESTRATOR MODE — you ONLY coordinate; delegate ALL actual work to subagents)' : ''}`,
     `maxConcurrentSubagents: ${policy.maxConcurrentSubagents} (Vexil subagents via MCP, excluding the Orchestrator itself)`,
     `allowedProviders: ${policy.allowedProviders.join(', ') || 'none'}`,
     `maxEffort: ${policy.maxEffort}`,
@@ -222,7 +237,7 @@ export function formatPolicyForPrompt(
   }
 
   if (policy.allowSubagents) {
-    lines.push(delegationGuidance, `Available worker slots at turn start: ${slots}`);
+    lines.push(buildDelegationGuidance(strictDelegation), `Available worker slots at turn start: ${slots}`);
     lines.push('Eligible models at turn start (task fit comes first; all listed models have healthy quota):');
     for (const candidate of candidates) {
       const {
@@ -249,7 +264,15 @@ export function formatPolicyForPrompt(
       lines.push(`- ${provider}/${model}${localTag} (efforts: ${efforts.join('|')}, permissions: ${permissions.join('|')}${quotaInfo})` +
         (roles.length ? ` saved roles: ${JSON.stringify(roles.map(r => r.role))}` : ''));
     }
-    if (!candidates.length) lines.push('No eligible workers now. Continue directly while capacity is unavailable.');
+    if (!candidates.length) {
+      lines.push(
+        slots === 0
+          ? 'All concurrent worker slots are currently occupied. Do NOT start doing the work yourself — steer an existing worker, ask the user, or yield your turn and wait for a slot to free up.'
+          : strictDelegation
+            ? 'No eligible worker models are currently available. Inform the user (or wait for quota/provider availability) instead of executing long work directly.'
+            : 'No eligible workers now. Continue directly while capacity is unavailable.',
+      );
+    }
   } else {
     lines.push('Complete the task yourself. Do not delegate to any agents.');
   }

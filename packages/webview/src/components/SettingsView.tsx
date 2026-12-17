@@ -442,10 +442,23 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             <strong>Allow Orchestrator to spawn subagents</strong>
           </label>
           <p>
-            For substantial tasks, the orchestrator can delegate independent work automatically.
-            It considers model capabilities, saved roles and quota, and prefers different providers
-            when they fit equally well. Delegated work uses the selected providers’ quotas.
+            The orchestrator coordinates and delegates work to subagents based on model
+            capabilities, saved roles, remaining quota, and runway, preferring different providers
+            when they fit equally well.
           </p>
+
+          <label className="dh-checkbox-row">
+            <input
+              type="checkbox"
+              checked={policy.orchestratorDelegationOnly ?? true}
+              disabled={!policy.allowSubagents}
+              onChange={(e) => savePolicy({ orchestratorDelegationOnly: e.target.checked })}
+            />
+            <span>
+              <strong>Strict Orchestrator Mode</strong> — orchestrator only coordinates &amp;
+              delegates work (runs read-only, never edits files or runs builds/commands itself)
+            </span>
+          </label>
 
           <label className="dh-checkbox-row">
             <input

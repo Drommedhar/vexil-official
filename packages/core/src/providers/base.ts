@@ -48,6 +48,8 @@ export interface StartRunOptions {
   addDirs?: string[];
   attachments?: AttachmentRef[];
   permissionMode: PermissionMode;
+  /** When true (Strict Orchestrator Mode), strip/deny code-edit and shell execution tools so the run can only coordinate and delegate. */
+  restrictToCoordination?: boolean;
   mcpServerScriptPath?: string;
   mcpServerEnv?: Record<string, string>;
   resumeSessionId?: string;

@@ -41,6 +41,7 @@ export const DEFAULT_USAGE_CAP_POLICY: UsageCapPolicy = {
 
 export const OrchestratorPolicySchema = z.object({
   allowSubagents: z.boolean().default(true),
+  orchestratorDelegationOnly: z.boolean().default(true),
   maxConcurrentSubagents: z.number().int().min(1).max(20).default(4),
   allowedProviders: z.array(ProviderIdSchema).default([...ALL_PROVIDERS]),
   allowedModelKeys: z.array(z.string()).default([]),
@@ -58,6 +59,7 @@ export type OrchestratorPolicy = z.infer<typeof OrchestratorPolicySchema>;
 
 export const DEFAULT_ORCHESTRATOR_POLICY: OrchestratorPolicy = {
   allowSubagents: true,
+  orchestratorDelegationOnly: true,
   maxConcurrentSubagents: 4,
   allowedProviders: ['codex', 'claude', 'antigravity', 'lmstudio'],
   allowedModelKeys: [],

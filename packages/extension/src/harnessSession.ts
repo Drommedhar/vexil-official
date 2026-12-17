@@ -294,7 +294,11 @@ export class HarnessSession {
       onStreamDelta: (delta) => {
         this.handleStreamDelta(delta);
       },
-      onSubagentQuestion: () => {
+      onSubagentQuestion: (question, wokeWaiter) => {
+        if (!wokeWaiter && this.activeOrchestratorRunId && !this.startingTurn) {
+          void this.steerActiveOrchestratorForQuestion(question);
+          return;
+        }
         void this.scheduleSubagentQuestionTriage();
       },
       onSubagentTerminal: (finishedRun) => {
@@ -343,7 +347,7 @@ export class HarnessSession {
       provider: 'antigravity',
       model: 'gemini-4-neon',
       effort: 'high',
-      permissionMode: 'accept-edits',
+      permissionMode: 'read-only',
     };
 
     this.quotaAggregator.onUpdate((state) => {
@@ -1539,6 +1543,23 @@ export class HarnessSession {
     this.drainAfterOrchestratorTurn(outcome.convIdAtStart);
   }
 
+  private async steerActiveOrchestratorForQuestion(
+    question: PendingSubagentQuestion,
+  ): Promise<void> {
+    const activeRunId = this.activeOrchestratorRunId;
+    if (!activeRunId || this.startingTurn) return;
+    try {
+      await this.subagentManager.updateSubagent({
+        runId: activeRunId,
+        message: formatSubagentQuestionTriagePrompt([question], false),
+        mode: 'steer',
+        source: 'peer',
+      });
+    } catch {
+      // If live steering isn't possible right now, drainAfterOrchestratorTurn will triage once the turn ends.
+    }
+  }
+
   private async scheduleSubagentQuestionTriage(): Promise<void> {
     if (this.startingTurn || this.activeOrchestratorRunId) return;
     const pending = this.subagentManager
@@ -2539,9 +2560,9 @@ function formatSubagentQuestionTriagePrompt(
     : '[SUBAGENT QUESTION ROUTED TO ORCHESTRATOR] A running subagent asked a question that has been routed to you first instead of being shown to the user.';
 
   const instructions = [
-    'Decide how to handle each question:',
-    '1. If you already know the answer from the codebase, conversation, or shared memory, call `answer_subagent_question` with `questionId` and `answer`.',
-    '2. If you need to investigate or take action first (read files, run tools, inspect memory, coordinate agents), do that work first and then call `answer_subagent_question`.',
+    'Decide how to handle each question promptly without blocking on long work:',
+    '1. If you already know the answer from the conversation, workspace context, or shared memory, call `answer_subagent_question` with `questionId` and `answer`.',
+    '2. If answering requires non-trivial investigation, running commands/builds/tests, or making changes, delegate that work to a subagent (or tell the asking worker / a peer subagent how to proceed) — NEVER run long-running commands or edits yourself. Only do a quick (<5s) memory or handoff check directly before calling `answer_subagent_question`.',
     '3. If a user decision or preference is genuinely required, forward the question to the user via `ask_user` with `relayToSubagentQuestionId` set to `questionId` so the user answer is automatically delivered back to the subagent.',
   ].join('\n');
 
@@ -2602,7 +2623,7 @@ function formatSubagentCompletionEventPrompt(
   }
 
   sections.push(
-    'Review the results above, take the next coordination step (merge, follow-up, or report to the user), and simply end/yield your turn cleanly if further subagents are still running — Vexil will automatically wake you when they finish or fail (do NOT poll with sleeps, shell loops, or repeated status checks).',
+    'Review the results above, take the next coordination step (spawn a subagent for any merge, fix, build/test verification, or follow-up; steer active workers; or report to the user — do NOT run merges, builds, tests, or edits yourself), and simply end/yield your turn cleanly if further subagents are still running — Vexil will automatically wake you when they finish, fail, or ask a question (do NOT poll with sleeps, shell loops, or repeated status checks).',
   );
   return sections.join('\n\n');
 }

@@ -62,6 +62,7 @@ interface ActiveThreadState {
   model: string;
   effort: EffortLevel;
   permissionMode: PermissionMode;
+  restrictToCoordination?: boolean;
 }
 
 export interface CodexAdapterOptions {
@@ -318,6 +319,9 @@ export class CodexAdapter implements ProviderAdapter {
         method === 'item/commandExecution/requestApproval' ||
         method === 'item/fileChange/requestApproval'
       ) {
+        if (state?.restrictToCoordination && method === 'item/fileChange/requestApproval') {
+          return { decision: 'decline' };
+        }
         if (!state || state.permissionMode === 'full-auto') {
           return { decision: 'accept' };
         }
@@ -459,7 +463,10 @@ export class CodexAdapter implements ProviderAdapter {
         : undefined,
     );
     const dedicatedClient = client !== this.rpc;
-    const { approvalPolicy, threadSandbox } = mapCodexPolicies(options.permissionMode);
+    const effectivePermissionMode: PermissionMode = options.restrictToCoordination
+      ? 'read-only'
+      : options.permissionMode;
+    const { approvalPolicy, threadSandbox } = mapCodexPolicies(effectivePermissionMode);
 
     let threadId = options.resumeSessionId;
     if (threadId) {
@@ -499,7 +506,8 @@ export class CodexAdapter implements ProviderAdapter {
       cwd: options.cwd,
       model: options.model,
       effort: options.effort,
-      permissionMode: options.permissionMode,
+      permissionMode: effectivePermissionMode,
+      restrictToCoordination: options.restrictToCoordination,
     };
     this.threads.set(threadId, state);
 

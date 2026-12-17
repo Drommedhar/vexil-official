@@ -48,10 +48,24 @@ export interface ClaudeAdapterOptions {
   onQuotaUpdated?: (snapshot: ProviderQuotaSnapshot) => void;
 }
 
-function mapClaudePermissionMode(mode: PermissionMode): {
+export function mapClaudePermissionMode(
+  mode: PermissionMode,
+  restrictToCoordination = false,
+): {
   permissionMode: string;
   extraArgs: string[];
 } {
+  if (restrictToCoordination) {
+    return {
+      permissionMode: 'default',
+      extraArgs: [
+        '--allowedTools',
+        'Read,Glob,Grep,WebFetch,WebSearch,mcp__vexil__*',
+        '--disallowedTools',
+        'Bash,Edit,Write,MultiEdit,NotebookEdit,Agent,Task',
+      ],
+    };
+  }
   switch (mode) {
     case 'read-only':
       return {
@@ -530,7 +544,10 @@ export class ClaudeAdapter implements ProviderAdapter {
       if (modelOverride) currentModel = modelOverride;
       if (effortOverride) currentEffort = effortOverride;
 
-      const { permissionMode, extraArgs } = mapClaudePermissionMode(options.permissionMode);
+      const { permissionMode, extraArgs } = mapClaudePermissionMode(
+        options.permissionMode,
+        Boolean(options.restrictToCoordination),
+      );
       const args = [
         '-p',
         '--input-format',

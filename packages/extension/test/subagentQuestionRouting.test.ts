@@ -56,7 +56,13 @@ afterEach(async () => {
 });
 
 describe('HarnessSession subagent question routing through Orchestrator', () => {
-  function setupAdapterMocks(onStartRun: (opts: StartRunOptions) => Promise<string>) {
+  function setupAdapterMocks(
+    onStartRun: (opts: StartRunOptions) => Promise<string>,
+    onLiveUpdate?: (
+      opts: StartRunOptions,
+      update: { message: string; mode: string },
+    ) => Promise<'injected_mid_turn' | 'interrupted_and_resumed' | 'delivered_next_turn'>,
+  ) {
     for (const [Cls, provider] of [
       [CodexAdapter, 'codex'],
       [ClaudeAdapter, 'claude'],
@@ -93,7 +99,8 @@ describe('HarnessSession subagent question routing through Orchestrator', () => 
           runId: opts.runId,
           getSessionId: () => `sess-${opts.runId}`,
           isTurnActive: () => true,
-          sendLiveUpdate: async () => 'injected_mid_turn',
+          sendLiveUpdate: async (update) =>
+            onLiveUpdate ? onLiveUpdate(opts, update) : 'injected_mid_turn',
           cancel: async () => {},
           waitForCompletion: () => done,
         };
@@ -268,6 +275,92 @@ describe('HarnessSession subagent question routing through Orchestrator', () => 
         answeredBy: 'user',
         answer: 'Staging',
       });
+    } finally {
+      session.dispose();
+    }
+  });
+
+  it('steers a busy Orchestrator live when a worker calls ask_coordinator mid-turn', async () => {
+    const events: HelperEvent[] = [];
+    const steeredMessages: string[] = [];
+    let subagentAnswer: unknown;
+    let releaseOrchestrator!: () => void;
+    const orchGate = new Promise<void>((resolve) => {
+      releaseOrchestrator = resolve;
+    });
+    let orchEnv: Record<string, string> | undefined;
+
+    setupAdapterMocks(
+      async (opts) => {
+        const env = opts.mcpServerEnv ?? {};
+        if (env.DROMMEDHAR_IS_ORCHESTRATOR === '1') {
+          orchEnv = env;
+          await orchGate;
+          return 'Orchestrator finished after answering live steer.';
+        }
+
+        const rpc = await callMcpRpc(env, 'ask_coordinator', {
+          question: 'Which port should the dev server bind to?',
+        });
+        subagentAnswer = rpc.result;
+        return 'Started server on answered port.';
+      },
+      async (opts, update) => {
+        if (opts.mcpServerEnv?.DROMMEDHAR_IS_ORCHESTRATOR === '1') {
+          steeredMessages.push(update.message);
+          // Simulate Orchestrator immediately handling the steered question mid-turn
+          const listed = await callMcpRpc(orchEnv!, 'list_subagent_questions', {});
+          const pending = (listed.result as { pendingSubagentQuestions: Array<{ id: string }> })
+            .pendingSubagentQuestions;
+          if (pending.length > 0) {
+            await callMcpRpc(orchEnv!, 'answer_subagent_question', {
+              questionId: pending[0]!.id,
+              answer: 'Bind to port 4173.',
+            });
+          }
+        }
+        return 'injected_mid_turn';
+      },
+    );
+
+    const session = await createSession(events);
+    try {
+      // Start an active Orchestrator turn that stays busy (not inside wait_for_subagents)
+      const orchTurnPromise = session.handleWebviewMessage({
+        type: 'send_chat',
+        text: 'Coordinate the work',
+        provider: 'claude',
+        model: 'claude-model',
+        effort: 'high',
+        permissionMode: 'read-only',
+      });
+      await waitFor(() => orchEnv !== undefined);
+
+      // While Orchestrator is mid-turn, a worker asks a question via ask_coordinator
+      await session.handleWebviewMessage({
+        type: 'spawn_subagent',
+        request: {
+          role: 'Server Worker',
+          provider: 'codex',
+          model: 'codex-model',
+          effort: 'high',
+          prompt: 'Start dev server',
+          permissionMode: 'read-only',
+          workspaceMode: 'shared',
+        },
+      });
+
+      // Worker gets answered immediately via live steer BEFORE Orchestrator turn even ends!
+      await waitFor(() => subagentAnswer !== undefined);
+      expect(steeredMessages.length).toBe(1);
+      expect(steeredMessages[0]).toContain('Which port should the dev server bind to?');
+      expect(subagentAnswer).toEqual({
+        answeredBy: 'coordinator',
+        answer: 'Bind to port 4173.',
+      });
+
+      releaseOrchestrator();
+      await orchTurnPromise;
     } finally {
       session.dispose();
     }

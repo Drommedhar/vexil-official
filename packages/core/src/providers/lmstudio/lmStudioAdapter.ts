@@ -277,10 +277,14 @@ export class LmStudioAdapter implements ProviderAdapter {
         });
       });
 
+    const effectivePermissionMode = options.restrictToCoordination
+      ? 'read-only'
+      : options.permissionMode;
+
     const toolCtx = {
       cwd: options.cwd,
       addDirs: options.addDirs,
-      permissionMode: options.permissionMode,
+      permissionMode: effectivePermissionMode,
       mcpServerEnv: options.mcpServerEnv,
       requestApproval,
     };
@@ -299,10 +303,12 @@ export class LmStudioAdapter implements ProviderAdapter {
         const systemParts = [
           options.systemPrompt?.trim(),
           [
-            `You are a local AI coding assistant running inside Vexil via LM Studio.`,
+            options.restrictToCoordination
+              ? `You are running inside Vexil via LM Studio in read-only coordination mode.`
+              : `You are a local AI coding assistant running inside Vexil via LM Studio.`,
             `Workspace directory: ${options.cwd}`,
-            `Permission mode: ${options.permissionMode}`,
-            `You have direct workspace tools (${tools.map((t) => t.function.name).join(', ')}). Use them to inspect files, search code, and complete the task accurately — do not guess file contents when you can read them.`,
+            `Permission mode: ${effectivePermissionMode}`,
+            `Available tools (${tools.map((t) => t.function.name).join(', ')}).`,
           ].join('\n'),
         ].filter(Boolean);
 
