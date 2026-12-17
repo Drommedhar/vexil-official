@@ -1,0 +1,610 @@
+import { randomBytes } from 'node:crypto';
+import net, { type Server, type Socket } from 'node:net';
+import os from 'node:os';
+import type { HostNetworkStatus, RemoteWorkspaceSummary } from '@drommedhar/shared';
+import type { Health } from './connection.js';
+import { DiscoveryAnnouncer } from './discovery.js';
+import {
+  NetworkStore,
+  generatePairingCode,
+  getLanAddresses,
+  normalizePlatform,
+  type PersistedNetworkConfig,
+} from './networkConfig.js';
+import {
+  EncryptedChannel,
+  computePairingCodeProof,
+  computeRemoteAuthProof,
+  derivePairingAesKey,
+  deriveSessionKeys,
+  encryptPayload,
+  generateEphemeralX25519,
+  timingSafeHexEqual,
+} from './remoteCrypto.js';
+import type { HelperEvent } from './transport.js';
+
+export interface RemoteWorkspaceSubscription {
+  setSubscribed: (enabled: boolean) => void;
+  detach: () => void;
+}
+
+export interface RemoteWorkspaceHandle {
+  id: string;
+  workspaceRoot: string;
+  name: string;
+  health: () => Health;
+  dispatch: (frame: unknown, reply: (event: unknown) => void) => void;
+  attachRemote: (send: (event: HelperEvent | { type: 'stopping' }) => void) => RemoteWorkspaceSubscription;
+  shutdown: () => boolean;
+}
+
+export interface RemoteGatewayDelegate {
+  version: string;
+  listWorkspaces: () => Promise<RemoteWorkspaceSummary[]>;
+  listRunningWorkspaces: () => RemoteWorkspaceSummary[];
+  getWorkspace: (idOrRoot: string) => RemoteWorkspaceHandle | undefined;
+  openWorkspace: (workspaceRoot: string) => Promise<RemoteWorkspaceHandle>;
+  stopWorkspace: (idOrRoot: string) => Promise<{ stopped: boolean; busy?: boolean }>;
+  discoveryPort?: number;
+  multicastAddr?: string;
+}
+
+interface AuthenticatedConnection {
+  socket: Socket;
+  channel: EncryptedChannel;
+  clientId: string;
+  clientName: string;
+  serviceSubscribed: boolean;
+  attachedWorkspace?: RemoteWorkspaceHandle;
+  workspaceSub?: RemoteWorkspaceSubscription;
+}
+
+const PAIR_WINDOW_MS = 5 * 60_000;
+const PAIR_MAX_FAILURES = 5;
+
+export class RemoteGateway {
+  private readonly store: NetworkStore;
+  private config!: PersistedNetworkConfig;
+  private server?: Server;
+  private announcer?: DiscoveryAnnouncer;
+  private boundPort = 0;
+  private readonly connections = new Set<AuthenticatedConnection>();
+  private readonly pairFailures = new Map<string, number[]>();
+  private closed = false;
+
+  constructor(
+    storageDir: string,
+    private readonly delegate: RemoteGatewayDelegate,
+    private readonly initialDefaults?: { enabled?: boolean; port?: number },
+  ) {
+    this.store = new NetworkStore(storageDir);
+  }
+
+  async start(): Promise<void> {
+    this.config = await this.store.loadConfig(this.initialDefaults);
+    if (this.config.enabled && process.env.VEXIL_DISABLE_NETWORK !== '1') {
+      await this.startListener();
+    }
+  }
+
+  get hostId(): string {
+    return this.config?.hostId ?? '';
+  }
+
+  get port(): number {
+    return this.boundPort;
+  }
+
+  async getStatus(): Promise<HostNetworkStatus> {
+    if (!this.config) {
+      this.config = await this.store.loadConfig(this.initialDefaults);
+    }
+    return this.store.buildStatus(this.config, this.boundPort);
+  }
+
+  async updateConfig(patch: {
+    enabled?: boolean;
+    port?: number;
+    pairingEnabled?: boolean;
+  }): Promise<HostNetworkStatus> {
+    const prevEnabled = this.config.enabled;
+    const prevPort = this.config.port;
+
+    if (typeof patch.enabled === 'boolean') this.config.enabled = patch.enabled;
+    if (typeof patch.port === 'number' && patch.port >= 1024 && patch.port <= 65535) {
+      this.config.port = patch.port;
+    }
+    if (typeof patch.pairingEnabled === 'boolean') {
+      this.config.pairingEnabled = patch.pairingEnabled;
+    }
+    await this.store.saveConfig(this.config);
+
+    if (process.env.VEXIL_DISABLE_NETWORK !== '1') {
+      if (!this.config.enabled && (prevEnabled || this.server)) {
+        await this.stopListener();
+      } else if (this.config.enabled && (!this.server || prevPort !== this.config.port)) {
+        await this.stopListener();
+        await this.startListener();
+      }
+    }
+
+    return this.getStatus();
+  }
+
+  async regeneratePairingCode(): Promise<HostNetworkStatus> {
+    this.config.pairingCode = generatePairingCode();
+    await this.store.saveConfig(this.config);
+    return this.getStatus();
+  }
+
+  async revokeClient(clientId: string): Promise<HostNetworkStatus> {
+    await this.store.revokeClient(clientId);
+    for (const conn of this.connections) {
+      if (conn.clientId === clientId) {
+        conn.socket.destroy();
+      }
+    }
+    return this.getStatus();
+  }
+
+  notifyWorkspacesChanged(): void {
+    this.announcer?.notifyChange();
+    const hasSubscribers = [...this.connections].some((c) => c.serviceSubscribed);
+    if (!hasSubscribers) return;
+    void this.delegate.listWorkspaces().then((workspaces) => {
+      for (const conn of this.connections) {
+        if (conn.serviceSubscribed) {
+          conn.channel.send({
+            type: 'workspaces',
+            host: {
+              hostId: this.config.hostId,
+              hostname: os.hostname(),
+              platform: normalizePlatform(process.platform),
+              version: this.delegate.version,
+            },
+            workspaces,
+          });
+        }
+      }
+    }).catch(() => {});
+  }
+
+  async close(): Promise<void> {
+    if (this.closed) return;
+    this.closed = true;
+    await this.stopListener();
+  }
+
+  private async startListener(): Promise<void> {
+    if (this.closed || this.server) return;
+
+    const server = net.createServer((socket) => this.handleSocket(socket));
+    server.maxConnections = 64;
+
+    const listenOn = (port: number) =>
+      new Promise<number>((resolve, reject) => {
+        const onError = (err: NodeJS.ErrnoException) => {
+          server.off('listening', onListening);
+          reject(err);
+        };
+        const onListening = () => {
+          server.off('error', onError);
+          const addr = server.address();
+          resolve(typeof addr === 'object' && addr ? addr.port : port);
+        };
+        server.once('error', onError);
+        server.once('listening', onListening);
+        server.listen(port, '0.0.0.0');
+      });
+
+    try {
+      this.boundPort = await listenOn(this.config.port);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'EADDRINUSE') {
+        this.boundPort = await listenOn(0);
+      } else {
+        console.error('[vexil-remote] Failed to bind remote gateway:', err);
+        return;
+      }
+    }
+
+    server.on('error', (err) => {
+      console.warn('[vexil-remote] Gateway error:', err.message);
+    });
+    this.server = server;
+
+    const announcer = new DiscoveryAnnouncer({
+      hostId: this.config.hostId,
+      version: this.delegate.version,
+      getPort: () => this.boundPort,
+      getWorkspaces: () => this.delegate.listRunningWorkspaces(),
+      discoveryPort: this.delegate.discoveryPort,
+      multicastAddr: this.delegate.multicastAddr,
+    });
+    this.announcer = announcer;
+    await announcer.start();
+  }
+
+  private async stopListener(): Promise<void> {
+    this.announcer?.close();
+    this.announcer = undefined;
+    for (const conn of this.connections) {
+      conn.workspaceSub?.detach();
+      conn.socket.destroy();
+    }
+    this.connections.clear();
+    const server = this.server;
+    this.server = undefined;
+    this.boundPort = 0;
+    if (server) {
+      await new Promise<void>((resolve) => {
+        try {
+          server.close(() => resolve());
+        } catch {
+          resolve();
+        }
+      });
+    }
+  }
+
+  private isRateLimited(ip: string): boolean {
+    const now = Date.now();
+    const recent = (this.pairFailures.get(ip) ?? []).filter((t) => now - t < PAIR_WINDOW_MS);
+    if (recent.length === 0) {
+      this.pairFailures.delete(ip);
+      return false;
+    }
+    this.pairFailures.set(ip, recent);
+    return recent.length >= PAIR_MAX_FAILURES;
+  }
+
+  private recordPairFailure(ip: string): void {
+    const now = Date.now();
+    const recent = (this.pairFailures.get(ip) ?? []).filter((t) => now - t < PAIR_WINDOW_MS);
+    recent.push(now);
+    this.pairFailures.set(ip, recent);
+  }
+
+  private handleSocket(socket: Socket): void {
+    socket.on('error', (err) => {
+      console.warn('[vexil-remote] Socket error:', err.message);
+    });
+    socket.setTimeout(10_000, () => socket.destroy());
+
+    const challenge = randomBytes(32).toString('hex');
+    const ephemeral = generateEphemeralX25519();
+    const remoteIp = socket.remoteAddress ?? 'unknown';
+    let authedConn: AuthenticatedConnection | undefined;
+
+    const channel = new EncryptedChannel(
+      socket,
+      (frame) => {
+        if (!authedConn) {
+          void this.handleHandshake(socket, channel, frame, challenge, ephemeral, remoteIp, (conn) => {
+            authedConn = conn;
+            this.connections.add(conn);
+          });
+          return;
+        }
+        void this.handleAuthenticatedFrame(authedConn, frame);
+      },
+      32 * 1024 * 1024,
+    );
+
+    socket.on('close', () => {
+      if (authedConn) {
+        authedConn.workspaceSub?.detach();
+        this.connections.delete(authedConn);
+      }
+    });
+
+    channel.send({
+      type: 'hello',
+      proto: 2,
+      hostId: this.config.hostId,
+      hostname: os.hostname(),
+      platform: normalizePlatform(process.platform),
+      version: this.delegate.version,
+      challenge,
+      pairingEnabled: this.config.pairingEnabled,
+      serverPubKey: ephemeral.publicKeyBase64,
+    });
+  }
+
+  private async handleHandshake(
+    socket: Socket,
+    channel: EncryptedChannel,
+    frame: unknown,
+    challenge: string,
+    ephemeral: ReturnType<typeof generateEphemeralX25519>,
+    remoteIp: string,
+    onAuthed: (conn: AuthenticatedConnection) => void,
+  ): Promise<void> {
+    if (!frame || typeof frame !== 'object') {
+      socket.destroy();
+      return;
+    }
+    const msg = frame as Record<string, unknown>;
+
+    if (msg.mode === 'probe') {
+      const workspaces = this.delegate.listRunningWorkspaces().map((w) => ({
+        ...w,
+        workspaceRoot: w.name,
+      }));
+      channel.send({
+        type: 'probe_result',
+        hostId: this.config.hostId,
+        hostname: os.hostname(),
+        platform: normalizePlatform(process.platform),
+        version: this.delegate.version,
+        port: this.boundPort,
+        addresses: getLanAddresses(),
+        pairingEnabled: this.config.pairingEnabled,
+        workspaces,
+      });
+      socket.end();
+      return;
+    }
+
+    if (msg.mode === 'pair') {
+      if (!this.config.pairingEnabled) {
+        channel.send({ type: 'pair_error', error: 'Pairing is disabled on this host.' });
+        socket.end();
+        return;
+      }
+      if (this.isRateLimited(remoteIp)) {
+        channel.send({
+          type: 'pair_error',
+          error: 'Too many failed pairing attempts. Try again in a few minutes.',
+        });
+        socket.end();
+        return;
+      }
+      const clientPubKey = typeof msg.clientPubKey === 'string' ? msg.clientPubKey : '';
+      const codeProof = typeof msg.codeProof === 'string' ? msg.codeProof : '';
+      const clientName = typeof msg.clientName === 'string' ? msg.clientName : 'Vexil IDE';
+      if (!clientPubKey || !codeProof) {
+        channel.send({ type: 'pair_error', error: 'Invalid pairing request.' });
+        socket.end();
+        return;
+      }
+
+      const expectedProof = computePairingCodeProof(
+        this.config.pairingCode,
+        challenge,
+        clientPubKey,
+        ephemeral.publicKeyBase64,
+      );
+      if (!timingSafeHexEqual(codeProof, expectedProof)) {
+        this.recordPairFailure(remoteIp);
+        channel.send({ type: 'pair_error', error: 'Invalid pairing code.' });
+        socket.end();
+        return;
+      }
+
+      try {
+        const aesKey = derivePairingAesKey(ephemeral.privateKey, clientPubKey, challenge);
+        const client = await this.store.registerClient(clientName);
+        const encrypted = encryptPayload(aesKey, 0, {
+          clientId: client.clientId,
+          clientKey: client.clientKey,
+          hostId: this.config.hostId,
+          hostname: os.hostname(),
+          platform: normalizePlatform(process.platform),
+        });
+        channel.send({ type: 'pair_ok', payload: encrypted });
+      } catch (err) {
+        channel.send({
+          type: 'pair_error',
+          error: err instanceof Error ? err.message : 'Pairing failed.',
+        });
+      }
+      socket.end();
+      return;
+    }
+
+    if (msg.mode === 'auth') {
+      const clientId = typeof msg.clientId === 'string' ? msg.clientId : '';
+      const nonce = typeof msg.nonce === 'string' ? msg.nonce : '';
+      const clientProof = typeof msg.proof === 'string' ? msg.proof : '';
+      if (!clientId || !/^[0-9a-f]{64}$/.test(nonce) || !/^[0-9a-f]{64}$/.test(clientProof)) {
+        channel.send({ type: 'auth_error', error: 'Invalid authentication frame.' });
+        socket.destroy();
+        return;
+      }
+
+      const record = await this.store.findClient(clientId);
+      if (!record) {
+        channel.send({ type: 'auth_error', error: 'Unknown or revoked client. Pair again.' });
+        socket.destroy();
+        return;
+      }
+
+      const combined = challenge + nonce;
+      const expected = computeRemoteAuthProof(record.clientKey, 'client', combined);
+      if (!timingSafeHexEqual(clientProof, expected)) {
+        channel.send({ type: 'auth_error', error: 'Authentication failed.' });
+        socket.destroy();
+        return;
+      }
+
+      const serverProof = computeRemoteAuthProof(record.clientKey, 'server', combined);
+      channel.send({ type: 'auth_ok', proof: serverProof, cipher: 'aes-256-gcm' });
+
+      const { c2sKey, s2cKey } = deriveSessionKeys(record.clientKey, challenge, nonce);
+      channel.enableEncryption(s2cKey, c2sKey);
+      socket.setTimeout(0);
+
+      void this.store.touchClient(record.clientId).catch(() => {});
+
+      const conn: AuthenticatedConnection = {
+        socket,
+        channel,
+        clientId: record.clientId,
+        clientName: record.clientName,
+        serviceSubscribed: false,
+      };
+      onAuthed(conn);
+      return;
+    }
+
+    socket.destroy();
+  }
+
+  private async handleAuthenticatedFrame(conn: AuthenticatedConnection, frame: unknown): Promise<void> {
+    if (!frame || typeof frame !== 'object' || !('type' in frame)) return;
+    const msg = frame as Record<string, unknown>;
+    const reqId = typeof msg.reqId === 'string' ? msg.reqId : undefined;
+
+    try {
+      switch (msg.type) {
+        case 'list_workspaces': {
+          const workspaces = await this.delegate.listWorkspaces();
+          conn.channel.send({
+            type: 'workspaces',
+            reqId,
+            host: {
+              hostId: this.config.hostId,
+              hostname: os.hostname(),
+              platform: normalizePlatform(process.platform),
+              version: this.delegate.version,
+            },
+            workspaces,
+          });
+          return;
+        }
+
+        case 'subscribe_service': {
+          conn.serviceSubscribed = msg.enabled === true;
+          if (conn.serviceSubscribed) {
+            const workspaces = await this.delegate.listWorkspaces();
+            conn.channel.send({
+              type: 'workspaces',
+              host: {
+                hostId: this.config.hostId,
+                hostname: os.hostname(),
+                platform: normalizePlatform(process.platform),
+                version: this.delegate.version,
+              },
+              workspaces,
+            });
+          }
+          return;
+        }
+
+        case 'open_workspace': {
+          const root = typeof msg.workspaceRoot === 'string' ? msg.workspaceRoot : '';
+          if (!root) throw new Error('workspaceRoot is required');
+          const handle = await this.delegate.openWorkspace(root);
+          conn.channel.send({
+            type: 'workspace_opened',
+            reqId,
+            workspaceId: handle.id,
+            workspaceRoot: handle.workspaceRoot,
+            name: handle.name,
+          });
+          return;
+        }
+
+        case 'stop_workspace': {
+          const target =
+            typeof msg.workspaceId === 'string'
+              ? msg.workspaceId
+              : typeof msg.workspaceRoot === 'string'
+                ? msg.workspaceRoot
+                : '';
+          if (!target) throw new Error('workspaceId is required');
+          const result = await this.delegate.stopWorkspace(target);
+          conn.channel.send({ type: 'workspace_stopped', reqId, ...result });
+          return;
+        }
+
+        case 'attach_workspace': {
+          const targetId = typeof msg.workspaceId === 'string' ? msg.workspaceId : '';
+          const targetRoot = typeof msg.workspaceRoot === 'string' ? msg.workspaceRoot : '';
+          let handle =
+            (targetId ? this.delegate.getWorkspace(targetId) : undefined) ??
+            (targetRoot ? this.delegate.getWorkspace(targetRoot) : undefined);
+
+          if (!handle && targetRoot) {
+            handle = await this.delegate.openWorkspace(targetRoot);
+          }
+          if (!handle) {
+            throw new Error(`Workspace not running on ${os.hostname()}`);
+          }
+
+          conn.workspaceSub?.detach();
+          conn.attachedWorkspace = handle;
+          conn.workspaceSub = handle.attachRemote((event) => {
+            conn.channel.send(event);
+          });
+
+          conn.channel.send({
+            type: 'attached',
+            reqId,
+            workspaceId: handle.id,
+            workspaceRoot: handle.workspaceRoot,
+            name: handle.name,
+          });
+          return;
+        }
+
+        case 'get_network_status': {
+          const status = await this.getStatus();
+          conn.channel.send({ type: 'network_status', reqId, status });
+          return;
+        }
+
+        case 'update_network_config': {
+          const status = await this.updateConfig({
+            enabled: typeof msg.enabled === 'boolean' ? msg.enabled : undefined,
+            port: typeof msg.port === 'number' ? msg.port : undefined,
+            pairingEnabled:
+              typeof msg.pairingEnabled === 'boolean' ? msg.pairingEnabled : undefined,
+          });
+          conn.channel.send({ type: 'network_status', reqId, status });
+          return;
+        }
+
+        case 'regenerate_pairing_code': {
+          const status = await this.regeneratePairingCode();
+          conn.channel.send({ type: 'network_status', reqId, status });
+          return;
+        }
+
+        case 'revoke_client': {
+          const cid = typeof msg.clientId === 'string' ? msg.clientId : '';
+          if (!cid) throw new Error('clientId is required');
+          const status = await this.revokeClient(cid);
+          conn.channel.send({ type: 'network_status', reqId, status });
+          return;
+        }
+
+        case 'subscribe': {
+          if (!conn.attachedWorkspace || !conn.workspaceSub) return;
+          conn.workspaceSub.setSubscribed(msg.enabled === true);
+          conn.attachedWorkspace.dispatch(frame, (ev) => conn.channel.send(ev));
+          return;
+        }
+
+        default: {
+          if (!conn.attachedWorkspace) {
+            conn.channel.send({
+              type: 'remote_error',
+              reqId,
+              error: 'Not attached to a workspace.',
+            });
+            return;
+          }
+          conn.attachedWorkspace.dispatch(frame, (ev) => conn.channel.send(ev));
+        }
+      }
+    } catch (err) {
+      conn.channel.send({
+        type: 'remote_error',
+        reqId,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+}

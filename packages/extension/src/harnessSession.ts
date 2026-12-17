@@ -3,6 +3,12 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import type { HelperOptions, HelperEvent } from './transport.js';
 import {
+  collectWorkspaceFiles,
+  filterAndRankWorkspaceFiles,
+  resolveWorkspaceAttachment,
+  type WorkspaceFileItem,
+} from './workspaceFileSearch.js';
+import {
   DEFAULT_CLI_UPDATE_CONFIG,
   DEFAULT_LMSTUDIO_CONFIG,
   DEFAULT_ORCHESTRATOR_POLICY,
@@ -158,6 +164,9 @@ export class HarnessSession {
     | undefined;
   private initialQuotaSyncDone = false;
   private pollTimer: NodeJS.Timeout | undefined;
+  private cachedRemoteWorkspaceFiles:
+    | { fetchedAt: number; files: WorkspaceFileItem[] }
+    | undefined;
   private subagentWakeTimer: NodeJS.Timeout | undefined;
   private pendingWakeSubagentIds = new Set<string>();
   private cleanStopState: HarnessStateSnapshot['cleanStopState'];
@@ -777,10 +786,179 @@ export class HarnessSession {
           return;
         }
 
+        case 'search_workspace_files': {
+          const files = await this.getCachedWorkspaceFiles();
+          const scored = filterAndRankWorkspaceFiles(files, msg.query, 20);
+          reply({
+            type: 'workspace_file_suggestions',
+            requestId: msg.requestId,
+            items: scored,
+          });
+          return;
+        }
+
+        case 'attach_by_path': {
+          const att = await this.buildSessionAttachmentFromPath(msg.path);
+          reply({
+            type: 'attachments_added',
+            target: msg.target,
+            attachments: [att],
+          });
+          return;
+        }
+
+        case 'save_pasted_image': {
+          const att = await this.saveSessionPastedImage(msg);
+          if (att) {
+            reply({
+              type: 'attachments_added',
+              target: msg.target,
+              attachments: [att],
+            });
+          }
+          return;
+        }
+
       }
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : String(err);
       this.toast('error', message);
+    }
+  }
+
+  private async getCachedWorkspaceFiles(): Promise<WorkspaceFileItem[]> {
+    const now = Date.now();
+    if (
+      this.cachedRemoteWorkspaceFiles &&
+      now - this.cachedRemoteWorkspaceFiles.fetchedAt <= 20_000
+    ) {
+      return this.cachedRemoteWorkspaceFiles.files;
+    }
+    const files = await collectWorkspaceFiles([
+      { name: path.basename(this.workspaceRoot), fsPath: this.workspaceRoot },
+    ]);
+    this.cachedRemoteWorkspaceFiles = { fetchedAt: Date.now(), files };
+    return files;
+  }
+
+  private async buildSessionAttachmentFromPath(rawPath: string): Promise<AttachmentRef> {
+    const abs = path.isAbsolute(rawPath)
+      ? path.resolve(rawPath)
+      : path.resolve(this.workspaceRoot, rawPath);
+    const ext = path.extname(abs).toLowerCase();
+    const isImage = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif']).has(ext);
+    const { insideWorkspace, label } = resolveWorkspaceAttachment(abs, [
+      { name: path.basename(this.workspaceRoot), fsPath: this.workspaceRoot },
+    ]);
+    const mimeType = isImage
+      ? ext === '.jpg' || ext === '.jpeg'
+        ? 'image/jpeg'
+        : ext === '.webp'
+          ? 'image/webp'
+          : ext === '.gif'
+            ? 'image/gif'
+            : 'image/png'
+      : undefined;
+    let sizeBytes: number | undefined;
+    let previewDataUrl: string | undefined;
+    try {
+      const stat = await fs.stat(abs);
+      sizeBytes = stat.size;
+      if (isImage && stat.size <= 250_000) {
+        const buf = await fs.readFile(abs);
+        previewDataUrl = `data:${mimeType};base64,${buf.toString('base64')}`;
+      }
+    } catch {
+      // Ignore stat errors.
+    }
+    return {
+      id: `att-${crypto.randomBytes(4).toString('hex')}`,
+      kind: isImage ? 'image' : insideWorkspace ? 'workspace_file' : 'external_file',
+      label,
+      path: abs,
+      mimeType,
+      previewDataUrl,
+      sizeBytes,
+    };
+  }
+
+  private async saveSessionPastedImage(
+    msg: Extract<WebviewToHostMessage, { type: 'save_pasted_image' }>,
+  ): Promise<AttachmentRef | undefined> {
+    const match = /^data:([^;]+);base64,(.+)$/.exec(msg.dataUrl);
+    if (!match || !match[2]) {
+      this.toast('error', 'Invalid pasted image payload.');
+      return undefined;
+    }
+    const mimeType = msg.mimeType || match[1] || 'image/png';
+    const ext = mimeType.includes('jpeg') || mimeType.includes('jpg')
+      ? 'jpg'
+      : mimeType.includes('webp')
+        ? 'webp'
+        : mimeType.includes('gif')
+          ? 'gif'
+          : 'png';
+    const attachmentsDir = path.join(this.options.storageDir, 'attachments');
+    await fs.mkdir(attachmentsDir, { recursive: true });
+    const stamp = `${new Date().toISOString().replace(/[:.]/g, '-').slice(11, 19)}-${crypto.randomBytes(4).toString('hex')}`;
+    const cleanedName = msg.filename?.replace(/[^a-zA-Z0-9._-]/g, '_').trim();
+    const rawStem = cleanedName
+      ? path.basename(cleanedName, path.extname(cleanedName)) || 'image'
+      : 'screenshot';
+    const isGeneric = /^(image|blob|paste|pasted|clipboard|screenshot)$/i.test(rawStem);
+    const uniqueFileName = `${rawStem}-${stamp}.${ext}`;
+    const label = cleanedName && !isGeneric ? cleanedName : uniqueFileName;
+    const fullPath = path.join(attachmentsDir, uniqueFileName);
+    const buffer = Buffer.from(match[2], 'base64');
+    await fs.writeFile(fullPath, buffer);
+    return {
+      id: `att-${crypto.randomBytes(4).toString('hex')}`,
+      kind: 'image',
+      label,
+      path: fullPath,
+      mimeType,
+      previewDataUrl: msg.dataUrl.length <= 350_000 ? msg.dataUrl : undefined,
+      sizeBytes: buffer.length,
+    };
+  }
+
+  async readFileForRemote(rawPath: string): Promise<{ path: string; content: string; truncated: boolean }> {
+    const resolved = path.isAbsolute(rawPath)
+      ? path.resolve(rawPath)
+      : path.resolve(this.workspaceRoot, rawPath);
+    const allowedRoots = [
+      path.resolve(this.workspaceRoot),
+      path.resolve(this.workspaceRoot, this.options.memoryDir),
+      path.resolve(this.options.storageDir, 'attachments'),
+    ];
+    if (this.options.enableGlobalMemory) {
+      const globalMem = this.memoryManager.getGlobalDir();
+      if (globalMem) allowedRoots.push(path.resolve(globalMem));
+    }
+    const norm = (p: string) => (process.platform === 'win32' ? p.toLowerCase() : p);
+    const normTarget = norm(resolved);
+    const allowed = allowedRoots.some((root) => {
+      const nr = norm(root);
+      return normTarget === nr || normTarget.startsWith(nr + path.sep);
+    });
+    if (!allowed) {
+      throw new Error('Access denied: path is outside the remote workspace and memory directories.');
+    }
+    const maxBytes = 512 * 1024;
+    const stat = await fs.stat(resolved);
+    if (!stat.isFile()) throw new Error('Target is not a file.');
+    const handle = await fs.open(resolved, 'r');
+    try {
+      const toRead = Math.min(stat.size, maxBytes);
+      const buf = Buffer.alloc(toRead);
+      await handle.read(buf, 0, toRead, 0);
+      return {
+        path: resolved,
+        content: buf.toString('utf8'),
+        truncated: stat.size > maxBytes,
+      };
+    } finally {
+      await handle.close();
     }
   }
 

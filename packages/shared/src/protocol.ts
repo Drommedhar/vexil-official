@@ -30,6 +30,7 @@ import {
   QueuedChatMessageSchema,
 } from './types/chat.js';
 import { OrchestratorPolicySchema, UsageCapPolicySchema } from './types/policy.js';
+import { RemoteStateSnapshotSchema } from './types/network.js';
 
 export const HarnessStateSnapshotSchema = z.object({
   quotas: z.object({
@@ -309,6 +310,57 @@ export const WebviewToHostMessageSchema = z.discriminatedUnion('type', [
     path: z.string().min(1),
     target: z.enum(['composer', 'dispatch']),
   }),
+  z.object({
+    type: z.literal('remote_scan'),
+  }),
+  z.object({
+    type: z.literal('remote_pair'),
+    address: z.string().min(1),
+    port: z.number().int().min(1).max(65535),
+    pairingCode: z.string().min(1),
+    hostId: z.string().optional(),
+  }),
+  z.object({
+    type: z.literal('remote_connect_manual'),
+    address: z.string().min(1),
+    port: z.number().int().min(1).max(65535),
+  }),
+  z.object({
+    type: z.literal('remote_select_target'),
+    mode: z.enum(['local', 'remote']),
+    hostId: z.string().optional(),
+    address: z.string().optional(),
+    port: z.number().int().min(1).max(65535).optional(),
+    workspaceId: z.string().optional(),
+    workspaceRoot: z.string().optional(),
+  }),
+  z.object({
+    type: z.literal('remote_open_workspace'),
+    hostId: z.string().min(1),
+    workspaceRoot: z.string().min(1),
+  }),
+  z.object({
+    type: z.literal('remote_stop_workspace'),
+    hostId: z.string().min(1),
+    workspaceId: z.string().min(1),
+  }),
+  z.object({
+    type: z.literal('remote_forget_host'),
+    hostId: z.string().min(1),
+  }),
+  z.object({
+    type: z.literal('network_update_config'),
+    enabled: z.boolean().optional(),
+    port: z.number().int().min(1024).max(65535).optional(),
+    pairingEnabled: z.boolean().optional(),
+  }),
+  z.object({
+    type: z.literal('network_regenerate_code'),
+  }),
+  z.object({
+    type: z.literal('network_revoke_client'),
+    clientId: z.string().min(1),
+  }),
 ]);
 export type WebviewToHostMessage = z.infer<typeof WebviewToHostMessageSchema>;
 
@@ -348,6 +400,10 @@ export const HostToWebviewMessageSchema = z.discriminatedUnion('type', [
         isImage: z.boolean(),
       }),
     ),
+  }),
+  z.object({
+    type: z.literal('remote_state'),
+    remote: RemoteStateSnapshotSchema,
   }),
 ]);
 export type HostToWebviewMessage = z.infer<typeof HostToWebviewMessageSchema>;

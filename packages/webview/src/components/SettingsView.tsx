@@ -9,6 +9,7 @@ import {
   type CliProviderUpdateStatus,
   type CliUpdateConfig,
   type EffortLevel,
+  type HostNetworkStatus,
   type LmStudioConfig,
   type LmStudioModelInfo,
   type ModelDescriptor,
@@ -26,6 +27,7 @@ import { postToHost } from '../vscodeApi.js';
 import { UnifiedModelPicker } from './UnifiedModelPicker.js';
 import { LmStudioSettingsCard } from './LmStudioSettingsCard.js';
 import { CliUpdatesCard } from './CliUpdatesCard.js';
+import { NetworkSettingsCard } from './NetworkSettingsCard.js';
 import { GaugeIcon, ProviderIcon, RefreshIcon, ShieldIcon, SettingsIcon } from './Icons.js';
 
 interface SettingsViewProps {
@@ -40,6 +42,7 @@ interface SettingsViewProps {
   presets: SubagentPreset[];
   usageDisplayMode: UsageDisplayMode;
   showHiddenModels: boolean;
+  localNetwork?: HostNetworkStatus;
 }
 
 const ALL_PERMISSIONS: PermissionMode[] = ['read-only', 'accept-edits', 'ask-in-chat', 'full-auto'];
@@ -57,6 +60,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   presets,
   usageDisplayMode,
   showHiddenModels,
+  localNetwork,
 }) => {
   const firstModel = models.find((m) => m.isAvailable) ?? models[0];
   const [fallbackPickProvider, setFallbackPickProvider] = useState<ProviderId>(
@@ -185,6 +189,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   return (
     <div className="dh-page-scroll">
       <div className="dh-settings-grid">
+        {/* Remote LAN Access & Auto-Discovery */}
+        <NetworkSettingsCard network={localNetwork} />
+
         {/* Display & Providers */}
         <section className="dh-settings-section">
           <h3 className="dh-section-title">

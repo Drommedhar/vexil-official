@@ -22,6 +22,7 @@ export class HelperClient {
     cfg: WorkspaceConfiguration,
     private readonly publish: (event: HelperEvent) => void,
     private readonly disconnected: (stopped: boolean) => void,
+    private readonly onConnected?: () => void,
   ) {
     const state = context.globalState;
     this.options = {
@@ -36,6 +37,10 @@ export class HelperClient {
         codex: cfg.get<string>('cliPaths.codex'),
         claude: cfg.get<string>('cliPaths.claude'),
         antigravity: cfg.get<string>('cliPaths.antigravity'),
+      },
+      network: {
+        enabled: cfg.get<boolean>('network.enabled', true),
+        port: cfg.get<number>('network.port', 47420),
       },
       preferences: {
         presets: state.get('vexil.presets.v1'),
@@ -69,6 +74,7 @@ export class HelperClient {
       this.socket = socket;
       this.stopped = false;
       this.attempts = 0;
+      this.onConnected?.();
       socket.once('close', () => {
         this.socket = undefined;
         if (!this.disposed) this.disconnected(this.stopped);

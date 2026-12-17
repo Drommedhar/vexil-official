@@ -25,6 +25,12 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     vscode.commands.registerCommand('vexil.openMemoryFolder', async () => {
       await controller?.openMemoryFolder();
     }),
+    vscode.commands.registerCommand('vexil.switchHost', async () => {
+      await controller?.pickAndSwitchHost();
+    }),
+    vscode.commands.registerCommand('vexil.showPairingCode', async () => {
+      await controller?.showPairingCode();
+    }),
   );
 
   void controller.initialize();

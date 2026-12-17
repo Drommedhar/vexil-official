@@ -13,6 +13,10 @@ export interface HelperOptions {
   enableGlobalMemory: boolean;
   usagePollIntervalSeconds: number;
   cliPaths: Partial<Record<ProviderId, string>>;
+  network?: {
+    enabled?: boolean;
+    port?: number;
+  };
   preferences: Partial<Pick<HarnessStateSnapshot, 'presets' | 'orchestratorConfig' |
     'orchestratorPolicy' | 'usageCapPolicy' | 'showHiddenModels' | 'lmStudioConfig' | 'cliUpdateConfig'>>;
 }
@@ -22,10 +26,14 @@ export type HelperEvent = HostToWebviewMessage
   | { type: 'diff'; content: string }
   | { type: 'status'; quotas: HarnessStateSnapshot['quotas']; mode: UsageDisplayMode; running: number };
 
-export async function endpoint(storageDir: string, root: string) {
+export function workspaceHash(root: string): string {
   const resolved = path.resolve(root);
-  const id = createHash('sha256').update(process.platform === 'win32' ? resolved.toLowerCase() : resolved)
+  return createHash('sha256').update(process.platform === 'win32' ? resolved.toLowerCase() : resolved)
     .digest('hex');
+}
+
+export async function endpoint(storageDir: string, root: string) {
+  const id = workspaceHash(root);
   return addressFor(path.join(storageDir, 'helpers', id), 20000, 26000);
 }
 

@@ -1,9 +1,17 @@
+import { spawn } from 'node:child_process';
 import path from 'node:path';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import { setTimeout as delay } from 'node:timers/promises';
 import { connect } from './connection.js';
+import { DiscoveryBrowser } from './discovery.js';
 import { launch } from './launcher.js';
+import { NetworkStore, generatePairingCode } from './networkConfig.js';
+import {
+  getLocalNetworkStatus,
+  regenerateLocalPairingCode,
+  updateLocalNetworkConfig,
+} from './serviceClient.js';
 import { endpoint, sendFrame, type HelperOptions } from './transport.js';
 
 async function workspaceOptions(dir: string, storageDir: string, workspaceRoot: string): Promise<HelperOptions> {
@@ -27,13 +35,115 @@ function defaultStorage(): string {
   return path.join(base, 'Code/User/globalStorage/vexil.vexil-harness');
 }
 
-async function main(): Promise<void> {
-  const [action, root = '.', storage = defaultStorage()] = process.argv.slice(2);
-  if (!action || !['start', 'status', 'stop'].includes(action)) {
-    throw new Error('Usage: node vexil.js start|status|stop [workspace] [storage]');
+async function runDaemon(storageArg?: string): Promise<void> {
+  const storageDir = path.resolve(storageArg ?? defaultStorage());
+  await fs.mkdir(storageDir, { recursive: true, mode: 0o700 });
+  const existing = await getLocalNetworkStatus(storageDir);
+  if (existing) {
+    process.stdout.write(JSON.stringify(existing, null, 2) + '\n');
+    return;
   }
-  const workspaceRoot = path.resolve(root);
-  const storageDir = path.resolve(storage);
+
+  const log = await fs.open(path.join(storageDir, 'daemon.log'), 'a', 0o600);
+  try {
+    const child = spawn(process.execPath, [path.join(__dirname, 'helper.js'), '--daemon', storageDir], {
+      detached: true,
+      windowsHide: true,
+      cwd: storageDir,
+      stdio: ['ignore', log.fd, log.fd],
+      env: process.env,
+    });
+    await new Promise<void>((resolve, reject) => {
+      child.once('error', reject);
+      child.once('spawn', resolve);
+    });
+    child.unref();
+  } finally {
+    await log.close();
+  }
+
+  for (let i = 0; i < 25; i++) {
+    await delay(200);
+    const status = await getLocalNetworkStatus(storageDir);
+    if (status) {
+      process.stdout.write(JSON.stringify(status, null, 2) + '\n');
+      return;
+    }
+  }
+  throw new Error('Vexil daemon failed to start. Check ' + path.join(storageDir, 'daemon.log'));
+}
+
+async function runDiscover(): Promise<void> {
+  const browser = new DiscoveryBrowser({
+    localHostId: 'cli-discover',
+    includeSelf: true,
+    onChange: () => {},
+  });
+  await browser.start();
+  await delay(800);
+  browser.scan();
+  await delay(1500);
+  const peers = browser.getPeers();
+  browser.close();
+  process.stdout.write(JSON.stringify(peers, null, 2) + '\n');
+}
+
+async function runNetwork(sub = 'status', storageArg?: string): Promise<void> {
+  const storageDir = path.resolve(storageArg ?? defaultStorage());
+  const store = new NetworkStore(storageDir);
+  let status = await getLocalNetworkStatus(storageDir).catch(() => undefined);
+
+  if (sub === 'enable' || sub === 'disable') {
+    const enabled = sub === 'enable';
+    status = await updateLocalNetworkConfig(storageDir, { enabled }).catch(() => undefined);
+    if (!status) {
+      const cfg = await store.loadConfig();
+      cfg.enabled = enabled;
+      await store.saveConfig(cfg);
+      status = await store.buildStatus(cfg, 0);
+    }
+  } else if (sub === 'regen' || sub === 'regenerate') {
+    status = await regenerateLocalPairingCode(storageDir).catch(() => undefined);
+    if (!status) {
+      const cfg = await store.loadConfig();
+      cfg.pairingCode = generatePairingCode();
+      await store.saveConfig(cfg);
+      status = await store.buildStatus(cfg, 0);
+    }
+  } else if (!status) {
+    const cfg = await store.loadConfig();
+    status = await store.buildStatus(cfg, 0);
+  }
+
+  process.stdout.write(JSON.stringify(status, null, 2) + '\n');
+}
+
+async function main(): Promise<void> {
+  const [action, arg1, arg2] = process.argv.slice(2);
+  if (action === 'daemon') {
+    return runDaemon(arg1);
+  }
+  if (action === 'discover') {
+    return runDiscover();
+  }
+  if (action === 'pair') {
+    return runNetwork('status', arg1);
+  }
+  if (action === 'network') {
+    return runNetwork(arg1 ?? 'status', arg2);
+  }
+
+  if (!action || !['start', 'status', 'stop'].includes(action)) {
+    throw new Error(
+      'Usage: node vexil.js start|status|stop [workspace] [storage]\n' +
+      '       node vexil.js daemon [storage]\n' +
+      '       node vexil.js discover\n' +
+      '       node vexil.js pair [storage]\n' +
+      '       node vexil.js network [status|enable|disable|regen] [storage]',
+    );
+  }
+  const workspaceRoot = path.resolve(arg1 ?? '.');
+  const storageDir = path.resolve(arg2 ?? defaultStorage());
   const address = await endpoint(storageDir, workspaceRoot);
   const request = async () => {
     const socket = await connect(address, event => {

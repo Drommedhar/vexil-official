@@ -722,8 +722,8 @@ namespace Vexil.Installer
                     if (key == null) return;
                     if (enable && File.Exists(trayExePath))
                     {
-                        key.SetValue("VexilTray", $"\"{trayExePath}\"");
-                        log("Enabled automatic Vexil Tray startup on Windows sign-in.");
+                        key.SetValue("VexilTray", $"\"{trayExePath}\" --daemon");
+                        log("Enabled automatic Vexil Service & Tray startup on Windows sign-in.");
                     }
                     else if (!enable && key.GetValue("VexilTray") != null)
                     {

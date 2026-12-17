@@ -57,8 +57,34 @@ internal static class VexilTray {
         }
     }
 
+    static void LaunchDaemon() {
+        var cli = Path.Combine(Application.StartupPath, "vexil.js");
+        var start = new ProcessStartInfo("node.exe", "\"" + cli + "\" daemon") {
+            WorkingDirectory = Application.StartupPath,
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            RedirectStandardError = true,
+            RedirectStandardOutput = true
+        };
+        using (var child = Process.Start(start)) {
+            child.BeginOutputReadLine();
+            var error = child.StandardError.ReadToEnd();
+            child.WaitForExit();
+            if (child.ExitCode != 0) throw new InvalidOperationException(error);
+        }
+    }
+
     [STAThread]
     static void Main(string[] args) {
+        if (args.Length == 1 && args[0] == "--daemon") {
+            try {
+                LaunchDaemon();
+            } catch (Exception error) {
+                MessageBox.Show(error.Message + "\nCheck that Node.js 20+ is on PATH.",
+                    "Vexil service could not start", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            }
+            return;
+        }
         if (args.Length != 1 || args[0] != "--managed") {
             try {
                 LaunchWorkspace(args);
@@ -107,6 +133,27 @@ internal static class VexilTray {
             menu.Items.Add(item);
             AddWorkspace(item.DropDownItems, state);
         }
+        var pairingCode = ReadPairingCode();
+        if (!string.IsNullOrEmpty(pairingCode)) {
+            menu.Items.Add(new ToolStripSeparator());
+            menu.Items.Add("Copy Pairing Code (" + pairingCode + ")", null, (sender, args) => {
+                try { Clipboard.SetText(pairingCode); } catch { }
+            });
+        }
+    }
+
+    static string ReadPairingCode() {
+        try {
+            var storageDir = Environment.GetEnvironmentVariable("VEXIL_STORAGE_DIR");
+            if (string.IsNullOrEmpty(storageDir)) return null;
+            var cfgPath = Path.Combine(storageDir, "network", "config.json");
+            if (!File.Exists(cfgPath)) return null;
+            var obj = Json.DeserializeObject(File.ReadAllText(cfgPath, Encoding.UTF8)) as System.Collections.Generic.Dictionary<string, object>;
+            if (obj != null && obj.TryGetValue("pairingCode", out var codeObj)) {
+                return codeObj as string;
+            }
+        } catch { }
+        return null;
     }
 
     static void AddWorkspace(ToolStripItemCollection items, Health state) {

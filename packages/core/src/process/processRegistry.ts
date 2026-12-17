@@ -1,5 +1,6 @@
 import { spawn, type ChildProcess, type SpawnOptions } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 
 export interface ExecCaptureOptions {
@@ -205,23 +206,80 @@ export async function resolveBinary(
 
   const locator = process.platform === 'win32' ? 'where.exe' : 'which';
   const result = await execCapture(locator, [binaryName], { timeoutMs: 5000 });
-  if (result.exitCode !== 0) {
-    return undefined;
+  if (result.exitCode === 0) {
+    const lines = result.stdout
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter((line) => line.length > 0);
+
+    if (process.platform === 'win32') {
+      const exeMatch = lines.find((line) => /\.exe$/i.test(line));
+      if (exeMatch) return exeMatch;
+      const cmdMatch = lines.find((line) => /\.(cmd|bat)$/i.test(line));
+      if (cmdMatch) return cmdMatch;
+    }
+
+    if (lines[0]) return lines[0];
   }
 
-  const lines = result.stdout
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .filter((line) => line.length > 0);
-
-  if (process.platform === 'win32') {
-    const exeMatch = lines.find((line) => /\.exe$/i.test(line));
-    if (exeMatch) return exeMatch;
-    const cmdMatch = lines.find((line) => /\.(cmd|bat)$/i.test(line));
-    if (cmdMatch) return cmdMatch;
+  if (process.platform !== 'win32') {
+    return resolveUnixFallbackBinary(binaryName);
   }
 
-  return lines[0];
+  return undefined;
+}
+
+export function getUnixFallbackBinDirs(homeDir = os.homedir()): string[] {
+  const dirs: string[] = [
+    '/opt/homebrew/bin',
+    '/opt/homebrew/sbin',
+    '/usr/local/bin',
+    '/usr/local/sbin',
+    path.join(homeDir, '.local', 'bin'),
+    path.join(homeDir, '.npm-global', 'bin'),
+    path.join(homeDir, '.volta', 'bin'),
+    path.join(homeDir, '.asdf', 'shims'),
+    path.join(homeDir, '.cargo', 'bin'),
+    path.join(homeDir, '.gemini', 'antigravity', 'bin'),
+    path.join(homeDir, '.antigravity-ide', 'antigravity-ide', 'bin'),
+    path.join(homeDir, '.lmstudio', 'bin'),
+  ];
+
+  // Probe nvm & fnm managed Node versions (newest first)
+  for (const [root, sub] of [
+    [path.join(homeDir, '.nvm', 'versions', 'node'), 'bin'],
+    [path.join(homeDir, '.fnm', 'node-versions'), path.join('installation', 'bin')],
+    [path.join(homeDir, 'Library', 'Application Support', 'fnm', 'node-versions'), path.join('installation', 'bin')],
+  ] as const) {
+    try {
+      const entries = fs
+        .readdirSync(root, { withFileTypes: true })
+        .filter((d) => d.isDirectory())
+        .map((d) => d.name)
+        .sort((a, b) => b.localeCompare(a, undefined, { numeric: true }));
+      for (const ver of entries) {
+        dirs.push(path.join(root, ver, sub));
+      }
+    } catch {
+      // Directory not present.
+    }
+  }
+
+  return dirs;
+}
+
+function resolveUnixFallbackBinary(binaryName: string): string | undefined {
+  for (const dir of getUnixFallbackBinDirs()) {
+    const candidate = path.join(dir, binaryName);
+    try {
+      fs.accessSync(candidate, fs.constants.X_OK);
+      const stat = fs.statSync(candidate);
+      if (stat.isFile()) return candidate;
+    } catch {
+      // Try next fallback dir.
+    }
+  }
+  return undefined;
 }
 
 let cachedNodeRuntime: { command: string; extraEnv: Record<string, string> } | undefined;

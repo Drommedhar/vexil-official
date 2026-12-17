@@ -75,6 +75,7 @@ function formatBucketSummary(
 
 export class HarnessStatusBar implements vscode.Disposable {
   private readonly item: vscode.StatusBarItem;
+  private remoteLabel?: string;
 
   constructor() {
     this.item = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 100);
@@ -83,9 +84,20 @@ export class HarnessStatusBar implements vscode.Disposable {
     this.item.show();
   }
 
+  setRemoteLabel(label?: string): void {
+    this.remoteLabel = label;
+  }
+
   disconnected(stopped: boolean): void {
-    this.item.text = stopped ? '$(debug-stop) Vexil: stopped' : '$(sync~spin) Vexil: reconnecting';
-    this.item.tooltip = stopped ? 'Click to restart the workspace helper' : 'Waiting for the workspace helper';
+    const prefix = this.remoteLabel ? `${this.remoteLabel} · ` : '';
+    this.item.text = stopped
+      ? `$(debug-stop) ${prefix}Vexil: stopped`
+      : `$(sync~spin) ${prefix}Vexil: reconnecting`;
+    this.item.tooltip = this.remoteLabel
+      ? `Waiting for remote Vexil host (${this.remoteLabel})`
+      : stopped
+        ? 'Click to restart the workspace helper'
+        : 'Waiting for the workspace helper';
   }
 
   update(
@@ -110,13 +122,16 @@ export class HarnessStatusBar implements vscode.Disposable {
       parts.push(`${SHORT_NAMES[provider]} ${formatBucketSummary(snap, mode)}`);
     }
 
-    const icon = unavailableCount > 0 ? '$(warning)' : '$(hubot)';
+    const icon = this.remoteLabel ? '$(remote)' : unavailableCount > 0 ? '$(warning)' : '$(hubot)';
+    const hostPrefix = this.remoteLabel ? `${this.remoteLabel} · ` : '';
     const activeSuffix = runningSubagents > 0 ? ` · ${runningSubagents} running` : '';
-    this.item.text = `${icon} ${parts.join(' | ')}${activeSuffix}`;
+    this.item.text = `${icon} ${hostPrefix}${parts.join(' | ')}${activeSuffix}`;
 
     const md = new vscode.MarkdownString(undefined, true);
     md.appendMarkdown(
-      `**Vexil — Provider Usage (${mode === 'remaining' ? '% remaining' : '% used'})**\n\n`,
+      this.remoteLabel
+        ? `**Vexil (${this.remoteLabel}) — Provider Usage (${mode === 'remaining' ? '% remaining' : '% used'})**\n\n`
+        : `**Vexil — Provider Usage (${mode === 'remaining' ? '% remaining' : '% used'})**\n\n`,
     );
 
     for (const provider of ALL_PROVIDERS) {

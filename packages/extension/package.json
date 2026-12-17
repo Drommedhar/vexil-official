@@ -51,6 +51,14 @@
       {
         "command": "vexil.openMemoryFolder",
         "title": "Vexil: Open Combined Memory Folder"
+      },
+      {
+        "command": "vexil.switchHost",
+        "title": "Vexil: Switch Host / Workspace (Local or Remote)"
+      },
+      {
+        "command": "vexil.showPairingCode",
+        "title": "Vexil: Show Remote Pairing Code"
       }
     ],
     "configuration": {
@@ -87,7 +95,19 @@
         "vexil.showTrayIcon": {
           "type": "boolean",
           "default": true,
-          "description": "Show a Windows notification area icon for the workspace helper on startup."
+          "description": "Show a Windows notification area / macOS menu bar icon for the workspace helper on startup."
+        },
+        "vexil.network.enabled": {
+          "type": "boolean",
+          "default": true,
+          "description": "Allow this machine's Vexil service to be auto-discovered on the local network and controlled by paired remote IDEs."
+        },
+        "vexil.network.port": {
+          "type": "number",
+          "default": 47420,
+          "minimum": 1024,
+          "maximum": 65535,
+          "description": "TCP port used by the Vexil remote gateway for paired LAN clients."
         },
         "vexil.cliPaths.codex": {
           "type": "string",

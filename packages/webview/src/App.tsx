@@ -10,9 +10,11 @@ import {
   type HostToWebviewMessage,
   type PermissionMode,
   type ProviderId,
+  type RemoteStateSnapshot,
 } from '@drommedhar/shared';
 import { postToHost } from './vscodeApi.js';
 import { UsageHud } from './components/UsageHud.js';
+import { HostSwitcher } from './components/HostSwitcher.js';
 import { SubagentDock } from './components/SubagentDock.js';
 import { ManualDispatchModal } from './components/ManualDispatchModal.js';
 import { MemoryDrawer } from './components/MemoryDrawer.js';
@@ -54,6 +56,7 @@ type ActiveView = 'workspace' | 'memory' | 'history' | 'settings';
 
 export const App: React.FC = () => {
   const [state, setState] = useState<HarnessStateSnapshot | null>(null);
+  const [remoteState, setRemoteState] = useState<RemoteStateSnapshot | null>(null);
   const [activeView, setActiveView] = useState<ActiveView>('workspace');
   const [showSpawnPanel, setShowSpawnPanel] = useState(false);
   const [input, setInput] = useState('');
@@ -81,6 +84,8 @@ export const App: React.FC = () => {
 
       if (msg.type === 'state_snapshot') {
         setState(msg.state);
+      } else if (msg.type === 'remote_state') {
+        setRemoteState(msg.remote);
       } else if (msg.type === 'stream_delta') {
         setState((prev) => {
           if (!prev) return prev;
@@ -212,7 +217,21 @@ export const App: React.FC = () => {
     return (
       <div className="dh-empty vx-splash">
         <VexilLogo size={32} className="vx-ico-accent vx-pulse-ico" />
-        <div className="vx-empty-title">Starting Vexil…</div>
+        <div className="vx-empty-title">
+          {remoteState?.activeTarget.mode === 'remote'
+            ? `Connecting to ${remoteState.activeTarget.hostname}…`
+            : 'Starting Vexil…'}
+        </div>
+        {remoteState?.activeTarget.error && (
+          <div style={{ fontSize: 12, color: 'var(--dh-warn)', maxWidth: 420, textAlign: 'center' }}>
+            {remoteState.activeTarget.error}
+          </div>
+        )}
+        {remoteState && (
+          <div style={{ marginTop: 12 }}>
+            <HostSwitcher remoteState={remoteState} />
+          </div>
+        )}
       </div>
     );
   }
@@ -408,6 +427,7 @@ export const App: React.FC = () => {
             <VexilLogo size={18} className="vx-brand-logo" />
             <span className="vx-brand-name">Vexil</span>
           </div>
+          <HostSwitcher remoteState={remoteState} />
           <UsageHud quotas={state.quotas} displayMode={state.usageDisplayMode} />
         </div>
 
@@ -470,6 +490,24 @@ export const App: React.FC = () => {
         </nav>
       </header>
 
+      {remoteState?.activeTarget.mode === 'remote' && (
+        <div className="vx-remote-banner">
+          <span>
+            Remote host: <strong>{remoteState.activeTarget.hostname}</strong> ·{' '}
+            <code>{remoteState.activeTarget.workspaceRoot}</code> — agents execute on{' '}
+            {remoteState.activeTarget.hostname}
+            {!remoteState.activeTarget.connected ? ' (reconnecting…)' : ''}
+          </span>
+          <button
+            type="button"
+            className="dh-btn"
+            onClick={() => postToHost({ type: 'remote_select_target', mode: 'local' })}
+          >
+            Back to Local
+          </button>
+        </div>
+      )}
+
       {/* Main Content Area */}
       {activeView === 'settings' ? (
         <SettingsView
@@ -484,6 +522,7 @@ export const App: React.FC = () => {
           presets={state.presets}
           usageDisplayMode={state.usageDisplayMode}
           showHiddenModels={state.showHiddenModels}
+          localNetwork={remoteState?.localNetwork}
         />
       ) : activeView === 'memory' ? (
         <div className="dh-page-scroll">

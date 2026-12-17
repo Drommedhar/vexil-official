@@ -5,6 +5,7 @@ export * from './types/subagent.js';
 export * from './types/memory.js';
 export * from './types/chat.js';
 export * from './types/policy.js';
+export * from './types/network.js';
 export * from './effort.js';
 export * from './toolDisplay.js';
 export * from './protocol.js';

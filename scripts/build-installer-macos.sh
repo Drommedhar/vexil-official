@@ -1,0 +1,185 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+EXTENSION="$ROOT/packages/extension"
+BUNDLE="$EXTENSION/dist"
+INSTALLER_SRC="$ROOT/packages/installer-macos"
+OUT_DIR="$ROOT/dist"
+
+SKIP_NODE_BUILD=0
+VERSION=""
+SKIP_DMG=0
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --version)
+      VERSION="$2"
+      shift 2
+      ;;
+    --skip-node-build)
+      SKIP_NODE_BUILD=1
+      shift
+      ;;
+    --skip-dmg)
+      SKIP_DMG=1
+      shift
+      ;;
+    *)
+      echo "Unknown option: $1" >&2
+      exit 1
+      ;;
+  esac
+done
+
+if [[ "$(uname -s)" != "Darwin" ]]; then
+  echo "build-installer-macos.sh must be run on macOS." >&2
+  exit 1
+fi
+
+cd "$ROOT"
+
+if [[ "$SKIP_NODE_BUILD" -eq 0 ]]; then
+  if command -v pnpm >/dev/null 2>&1; then
+    pnpm build
+  else
+    npm run build
+  fi
+fi
+
+if [[ -z "$VERSION" ]]; then
+  VERSION="$(node -e "const fs=require('fs'); const m=fs.readFileSync('packages/vs-extension/source.extension.vsixmanifest','utf8').match(/Identity[^>]*Version=\"([^\"]+)\"/); console.log(m ? m[1] : JSON.parse(fs.readFileSync('packages/extension/package.json','utf8')).version);")"
+fi
+
+mkdir -p "$OUT_DIR"
+
+VSCODE_VSIX="$OUT_DIR/vexil-harness-$VERSION.vsix"
+HELPER_ZIP="$OUT_DIR/vexil-helper-macos-$VERSION.zip"
+
+if [[ "$SKIP_NODE_BUILD" -eq 0 || ! -f "$VSCODE_VSIX" || ! -f "$HELPER_ZIP" ]]; then
+  (
+    cd "$EXTENSION"
+    if [[ -f "node_modules/@vscode/vsce/vsce" ]]; then
+      node node_modules/@vscode/vsce/vsce package "$VERSION" --no-update-package-json --no-dependencies --allow-missing-repository --skip-license --out "$VSCODE_VSIX"
+    else
+      npx --yes @vscode/vsce package "$VERSION" --no-update-package-json --no-dependencies --allow-missing-repository --skip-license --out "$VSCODE_VSIX"
+    fi
+  )
+
+  TMP_HELPER="$(mktemp -d)"
+  trap 'rm -rf "$TMP_HELPER"' EXIT
+  for f in helper.js vexil.js mcp-server.js claude-statusline.js vexil.png; do
+    if [[ -f "$BUNDLE/$f" ]]; then
+      cp "$BUNDLE/$f" "$TMP_HELPER/"
+    fi
+  done
+  if [[ -f "$BUNDLE/VexilTray" ]]; then
+    cp "$BUNDLE/VexilTray" "$TMP_HELPER/"
+    chmod +x "$TMP_HELPER/VexilTray"
+  fi
+  cp "$EXTENSION/HELPER.md" "$TMP_HELPER/"
+  rm -f "$HELPER_ZIP"
+  (cd "$TMP_HELPER" && zip -q -r "$HELPER_ZIP" .)
+  rm -rf "$TMP_HELPER"
+  trap - EXIT
+fi
+
+APP_DIR="$OUT_DIR/VexilSetup.app"
+rm -rf "$APP_DIR"
+mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources/Payloads"
+
+# Generate PayloadMeta.swift and compile native macOS installer
+TMP_BUILD="$(mktemp -d)"
+trap 'rm -rf "$TMP_BUILD"' EXIT
+
+cat > "$TMP_BUILD/PayloadMeta.swift" <<EOF
+enum PayloadMeta {
+    static let version = "$VERSION"
+}
+EOF
+
+mkdir -p "$TMP_BUILD/modcache"
+echo "Compiling VexilSetup.app v$VERSION with swiftc..."
+swiftc -O \
+  -module-cache-path "$TMP_BUILD/modcache" \
+  -framework Cocoa \
+  -o "$APP_DIR/Contents/MacOS/VexilSetup" \
+  "$TMP_BUILD/PayloadMeta.swift" \
+  "$INSTALLER_SRC/SessionInspector.swift" \
+  "$INSTALLER_SRC/InstallerEngine.swift" \
+  "$INSTALLER_SRC/InstallerUI.swift" \
+  "$INSTALLER_SRC/main.swift"
+
+chmod +x "$APP_DIR/Contents/MacOS/VexilSetup"
+
+# Copy payloads and branding assets
+cp "$HELPER_ZIP" "$APP_DIR/Contents/Resources/Payloads/helper.zip"
+cp "$VSCODE_VSIX" "$APP_DIR/Contents/Resources/Payloads/vscode.vsix"
+if [[ -f "$EXTENSION/media/vexil.png" ]]; then
+  cp "$EXTENSION/media/vexil.png" "$APP_DIR/Contents/Resources/vexil.png"
+  # Generate .icns if sips + iconutil are available
+  if command -v sips >/dev/null 2>&1 && command -v iconutil >/dev/null 2>&1; then
+    ICONSET="$TMP_BUILD/vexil.iconset"
+    mkdir -p "$ICONSET"
+    for sz in 16 32 64 128 256 512; do
+      sips -z "$sz" "$sz" "$EXTENSION/media/vexil.png" --out "$ICONSET/icon_${sz}x${sz}.png" >/dev/null 2>&1 || true
+      sz2=$((sz * 2))
+      sips -z "$sz2" "$sz2" "$EXTENSION/media/vexil.png" --out "$ICONSET/icon_${sz}x${sz}@2x.png" >/dev/null 2>&1 || true
+    done
+    iconutil -c icns "$ICONSET" -o "$APP_DIR/Contents/Resources/vexil.icns" >/dev/null 2>&1 || true
+  fi
+fi
+
+cat > "$APP_DIR/Contents/Info.plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleExecutable</key>
+    <string>VexilSetup</string>
+    <key>CFBundleIdentifier</key>
+    <string>com.vexil.setup</string>
+    <key>CFBundleName</key>
+    <string>VexilSetup</string>
+    <key>CFBundleDisplayName</key>
+    <string>Vexil Setup</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+    <key>CFBundleShortVersionString</key>
+    <string>$VERSION</string>
+    <key>CFBundleVersion</key>
+    <string>$VERSION</string>
+    <key>CFBundleIconFile</key>
+    <string>vexil</string>
+    <key>NSHighResolutionCapable</key>
+    <true/>
+</dict>
+</plist>
+EOF
+
+# Ad-hoc code sign so Gatekeeper/local execution works smoothly
+if command -v codesign >/dev/null 2>&1; then
+  codesign --force --deep --sign - "$APP_DIR" >/dev/null 2>&1 || true
+fi
+
+# Package distributable ZIP
+ZIP_OUT="$OUT_DIR/VexilSetup-macos-$VERSION.zip"
+rm -f "$ZIP_OUT"
+(cd "$OUT_DIR" && zip -q -r "$ZIP_OUT" "VexilSetup.app")
+echo "Built macOS installer ZIP: $ZIP_OUT"
+
+# Package distributable DMG if hdiutil is available
+if [[ "$SKIP_DMG" -eq 0 ]] && command -v hdiutil >/dev/null 2>&1; then
+  DMG_STAGE="$TMP_BUILD/dmg-stage"
+  mkdir -p "$DMG_STAGE"
+  cp -R "$APP_DIR" "$DMG_STAGE/"
+  DMG_OUT="$OUT_DIR/VexilSetup-macos-$VERSION.dmg"
+  rm -f "$DMG_OUT"
+  if hdiutil create -volname "Vexil Setup $VERSION" -srcfolder "$DMG_STAGE" -ov -format UDZO "$DMG_OUT" >/dev/null 2>&1; then
+    echo "Built macOS installer DMG: $DMG_OUT"
+  else
+    echo "NOTE: hdiutil could not create DMG in this environment; ZIP installer is ready at $ZIP_OUT"
+  fi
+fi
+
+echo "Done! App bundle ready at: $APP_DIR"

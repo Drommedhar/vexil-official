@@ -1,9 +1,12 @@
 import * as esbuild from 'esbuild';
+import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(__dirname, '..', '..');
+const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, 'package.json'), 'utf8'));
+const version = typeof pkg.version === 'string' ? pkg.version : '0.1.24';
 
 const sharedOpts = {
   bundle: true,
@@ -11,6 +14,9 @@ const sharedOpts = {
   target: 'node20',
   format: 'cjs',
   sourcemap: true,
+  define: {
+    __VEXIL_VERSION__: JSON.stringify(version),
+  },
   alias: {
     '@drommedhar/shared': path.join(root, 'packages/shared/src/index.ts'),
     '@drommedhar/core': path.join(root, 'packages/core/src/index.ts'),
@@ -41,6 +47,12 @@ await Promise.all([
   }),
 ]);
 
+// Copy vexil.png beside dist binaries so standalone helper & macOS tray can display the icon.
+const logoSrc = path.join(__dirname, 'media/vexil.png');
+if (fs.existsSync(logoSrc)) {
+  fs.copyFileSync(logoSrc, path.join(__dirname, 'dist/vexil.png'));
+}
+
 if (process.platform === 'win32') {
   const { execFileSync } = await import('node:child_process');
   const compiler = path.join(process.env.SystemRoot, 'Microsoft.NET/Framework64/v4.0.30319/csc.exe');
@@ -50,4 +62,20 @@ if (process.platform === 'win32') {
     '/resource:' + path.join(__dirname, 'media/vexil-pending.ico') + ',pending.ico',
     '/out:' + path.join(__dirname, 'dist/VexilTray.exe'), path.join(__dirname, 'src/VexilTray.cs'),
   ], { stdio: 'inherit' });
+} else if (process.platform === 'darwin') {
+  const { execFileSync } = await import('node:child_process');
+  const os = await import('node:os');
+  const modCache = path.join(os.tmpdir(), 'vexil-swift-modcache');
+  fs.mkdirSync(modCache, { recursive: true });
+  try {
+    execFileSync('swiftc', [
+      '-O',
+      '-module-cache-path', modCache,
+      '-framework', 'Cocoa',
+      '-o', path.join(__dirname, 'dist/VexilTray'),
+      path.join(__dirname, 'src/VexilTray.swift'),
+    ], { stdio: 'inherit' });
+  } catch (err) {
+    console.warn('[esbuild] Warning: could not compile macOS VexilTray via swiftc:', err instanceof Error ? err.message : err);
+  }
 }

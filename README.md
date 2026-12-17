@@ -1,6 +1,6 @@
 # Vexil
 
-Vexil runs Codex, Claude Code and Antigravity in a detached local helper. The VS Code extension reconnects to the same workspace session after the IDE closes or crashes. On Windows, use the notification area menu to monitor work, cancel runs or stop an idle helper.
+Vexil runs Codex, Claude Code and Antigravity in a detached local helper on Windows and macOS. The IDE extension reconnects to the same workspace session after the IDE closes or crashes — and can auto-discover and securely control Vexil services running on other PCs on your network (for example, controlling and monitoring Windows Vexil agents from macOS, or vice versa). On Windows and macOS, use the tray / menu bar icon to monitor work, cancel runs, copy your pairing code, or stop an idle helper.
 
 See [workspace helper controls and protocol](packages/extension/HELPER.md) for standalone CLI usage, lifecycle limits and integration with other IDEs.
 
@@ -19,6 +19,10 @@ With subagents enabled, give the orchestrator the goal directly. For substantial
   - Always visible directly inside Vexil and the VS Code bottom status bar with hover popovers for per-bucket breakdown and reset countdowns.
 - **Combined Cross-Provider Shared Memory Folder**:
   - Single human-readable Markdown folder (`.vexil/memory/` + optional global `~/.vexil/memory/`) shared across Codex, Claude Code, and Antigravity with automatic `<shared_memory>` briefing injection, file-locked atomic MCP writes, auto-maintained `INDEX.md`, and an in-harness **Memory** tab.
+- **Cross-PC LAN Auto-Discovery & Remote Agent Control (macOS ↔ Windows)**:
+  - Automatically discovers Vexil services on your local network via UDP multicast/broadcast (plus manual IP/hostname support for VPN/Tailscale).
+  - Pair once with an 8-character pairing code (X25519 key exchange + AES-256-GCM encrypted transport).
+  - Control and monitor remote workspaces, chat, steer subagents, approve actions, paste screenshots, search remote `@` workspace files, and view diffs/memory from another machine — while all agents continue running directly on the host PC without needing local workspace files.
 
 ## Writing messages
 
@@ -28,7 +32,7 @@ In chat, **Enter** sends or queues a message. **Ctrl+Enter** (or **Cmd+Enter** o
 
 ## Development & Installation
 
-The Windows build compiles the tray program with the 64-bit .NET Framework C# compiler. The standalone helper files are built into `packages/extension/dist` alongside the extension bundle.
+The Windows build compiles the tray program with the 64-bit .NET Framework C# compiler. The macOS build compiles the native AppKit menu bar tray (`VexilTray`) with `swiftc`. The standalone helper files are built into `packages/extension/dist` alongside the extension bundle.
 
 ```bash
 pnpm install
@@ -37,6 +41,8 @@ pnpm test
 ```
 
 - **Run in Extension Development Host**: Open the repository folder in VS Code and press `F5`.
+- **Build macOS Installer (`VexilSetup.app` / `.dmg` / `.zip`)**: Run `pnpm run build:installer:mac` on macOS (requires Xcode Command Line Tools / `swiftc` and Node.js 20+).
+- **Deploy Locally on macOS**: Run `pnpm run deploy:mac` on macOS.
 - **Publish a Local Release to GitHub** (no GitHub Actions workflows): Run `pnpm run release:gh` (or `pwsh -File scripts/release-gh.ps1 -SkipBuild` if artifacts are already built in `dist/`) to build locally and upload `VexilSetup`, VS Code VSIX, and Visual Studio 2026/2022 VSIXes via the `gh` CLI.
 ### Install or update on Windows
 
