@@ -6,7 +6,11 @@ import { fileURLToPath } from 'node:url';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(__dirname, '..', '..');
 const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, 'package.json'), 'utf8'));
-const version = typeof pkg.version === 'string' ? pkg.version : '0.1.24';
+const vsManifestPath = path.join(root, 'packages/vs-extension/source.extension.vsixmanifest');
+const vsManifestMatch = fs.existsSync(vsManifestPath)
+  ? /Identity[^>]*Version="([^"]+)"/.exec(fs.readFileSync(vsManifestPath, 'utf8'))
+  : null;
+const version = vsManifestMatch?.[1] ?? (typeof pkg.version === 'string' ? pkg.version : '0.1.24');
 
 const sharedOpts = {
   bundle: true,

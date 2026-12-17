@@ -10,6 +10,7 @@
     "build:installer": "pwsh -NoProfile -File scripts/build-installer.ps1",
     "build:installer:mac": "bash scripts/build-installer-macos.sh",
     "release:gh": "pwsh -NoProfile -File scripts/release-gh.ps1",
+    "release:gh:mac": "bash scripts/release-gh-macos.sh",
     "build": "pnpm --filter @drommedhar/shared build && pnpm --filter @drommedhar/core build && pnpm --filter @drommedhar/webview build && pnpm --filter vexil-harness build",
     "typecheck": "pnpm -r typecheck",
     "test": "vitest run",
