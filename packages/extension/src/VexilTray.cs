@@ -149,7 +149,8 @@ internal static class VexilTray {
             var cfgPath = Path.Combine(storageDir, "network", "config.json");
             if (!File.Exists(cfgPath)) return null;
             var obj = Json.DeserializeObject(File.ReadAllText(cfgPath, Encoding.UTF8)) as System.Collections.Generic.Dictionary<string, object>;
-            if (obj != null && obj.TryGetValue("pairingCode", out var codeObj)) {
+            object codeObj;
+            if (obj != null && obj.TryGetValue("pairingCode", out codeObj)) {
                 return codeObj as string;
             }
         } catch { }
