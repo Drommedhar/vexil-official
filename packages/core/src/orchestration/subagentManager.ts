@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import path from 'node:path';
 import {
+  createToolDisplayOptions,
   DEFAULT_ORCHESTRATOR_POLICY,
   DEFAULT_USAGE_CAP_POLICY,
   evaluateSpawnAgainstPolicy,
@@ -1738,11 +1739,12 @@ export class SubagentManager {
       case 'tool_start': {
         run.toolCalls.push(event.toolCall);
         run.lastActivityKind = 'tool';
-        const display = formatToolCallDisplay(event.toolCall, {
-          resolveRunRole: (id) => this.runs.get(id)?.role,
-        });
+        const display = formatToolCallDisplay(
+          event.toolCall,
+          createToolDisplayOptions(this.runs.values()),
+        );
         run.latestStep = display.detail
-          ? `⚙ ${display.label}: ${display.detail.slice(0, 75)}`
+          ? `⚙ ${display.label}: ${display.detail.slice(0, 95)}`
           : `⚙ ${display.label}`;
         break;
       }
@@ -1753,9 +1755,10 @@ export class SubagentManager {
           existing.status = event.status;
           existing.resultPreview = event.resultPreview;
           existing.finishedAt = new Date().toISOString();
-          const display = formatToolCallDisplay(existing, {
-            resolveRunRole: (id) => this.runs.get(id)?.role,
-          });
+          const display = formatToolCallDisplay(
+            existing,
+            createToolDisplayOptions(this.runs.values()),
+          );
           run.latestStep = `${event.status === 'failed' ? '✕' : '✓'} ${display.label}`;
         }
         break;

@@ -1,5 +1,9 @@
 import { describe, expect, it } from 'vitest';
-import { formatToolCallDisplay, formatToolCallLine } from '../src/toolDisplay.js';
+import {
+  createToolDisplayOptions,
+  formatToolCallDisplay,
+  formatToolCallLine,
+} from '../src/toolDisplay.js';
 
 describe('formatToolCallDisplay', () => {
   it('formats wait_for_subagents with resolved role names and timeout', () => {
@@ -88,5 +92,68 @@ describe('formatToolCallDisplay', () => {
       label: 'read_file',
       detail: 'src/index.ts',
     });
+  });
+
+  it('resolves agent names from Bash worktree paths, truncated run IDs, and wait commands', () => {
+    const opts = createToolDisplayOptions([
+      {
+        id: 'run-mxrp3dq2-92ffba',
+        role: 'UI Agent',
+        status: 'running',
+        worktreePath: 'D:\\git\\EnhancedSCCTEngine\\.vexil\\worktrees\\run-mxrp3dq2-92ffba',
+      },
+      {
+        id: 'run-mxrp9999-abcdef',
+        role: 'Merge Worker',
+        status: 'running',
+      },
+    ]);
+
+    // Truncated Bash JSON line with prefix-truncated run ID (exact pattern seen in live UI)
+    const truncatedBash = formatToolCallLine(
+      {
+        name: 'Bash',
+        argsPreview: '{"command":"P=/d/git/EnhancedSCCTEngine/.vexil/worktrees/run-mxrp3dq2-92ffb',
+        status: 'running',
+      },
+      opts,
+    );
+    expect(truncatedBash).toBe('⚙ Bash: UI Agent · P=[UI Agent worktree]');
+    expect(truncatedBash).not.toContain('{"command"');
+
+    // Bash wait/poll loop referencing an agent worktree clearly states "Waiting on <Agent>"
+    const waitingBash = formatToolCallLine(
+      {
+        name: 'Bash',
+        argsPreview:
+          '{"description":"Wait for UI build","command":"P=/d/git/EnhancedSCCTEngine/.vexil/worktrees/run-mxrp3dq2-92ffba && while [ ! -f $P/done ]; do sleep 5; done"}',
+        status: 'running',
+      },
+      opts,
+    );
+    expect(waitingBash).toBe('⚙ Bash: Waiting on UI Agent · Wait for UI build');
+
+    // File tool targeting a subagent worktree surfaces the agent name and relative path
+    const readWorktree = formatToolCallLine(
+      {
+        name: 'Read',
+        argsPreview:
+          '{"file_path":"D:/git/EnhancedSCCTEngine/.vexil/worktrees/run-mxrp3dq2-92ffba/src/ui.cpp"}',
+        status: 'running',
+      },
+      opts,
+    );
+    expect(readWorktree).toBe('⚙ Read: UI Agent · [UI Agent]/src/ui.cpp');
+
+    // wait_for_subagents with empty runIds still lists the active running agents
+    const waitAll = formatToolCallLine(
+      {
+        name: 'mcp__vexil__wait_for_subagents',
+        argsPreview: '{}',
+        status: 'running',
+      },
+      opts,
+    );
+    expect(waitAll).toBe('⚙ Wait for subagents: UI Agent, Merge Worker · event-driven');
   });
 });

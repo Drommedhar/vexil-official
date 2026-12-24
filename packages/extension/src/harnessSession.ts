@@ -11,6 +11,7 @@ import {
 import {
   DEFAULT_CLI_UPDATE_CONFIG,
   DEFAULT_LMSTUDIO_CONFIG,
+  createToolDisplayOptions,
   DEFAULT_ORCHESTRATOR_POLICY,
   DEFAULT_USAGE_CAP_POLICY,
   LmStudioConfigSchema,
@@ -2140,9 +2141,10 @@ export class HarnessSession {
           startedAt: latestTool.startedAt,
         };
       }
-      const display = formatToolCallDisplay(latestTool, {
-        resolveRunRole: (id) => this.subagentManager.getRun(id)?.role,
-      });
+      const display = formatToolCallDisplay(
+        latestTool,
+        createToolDisplayOptions(this.subagentManager.getRuns()),
+      );
       return {
         phase: 'calling_tool',
         label: display.isInternal ? display.label : `Running ${display.label}`,

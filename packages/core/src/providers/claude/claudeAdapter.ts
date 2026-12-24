@@ -94,6 +94,20 @@ export function mapClaudePermissionMode(
   }
 }
 
+function buildClaudeToolArgsPreview(input: unknown): string {
+  if (input && typeof input === 'object' && !Array.isArray(input)) {
+    const obj = input as Record<string, unknown>;
+    if (typeof obj.description === 'string' && 'command' in obj) {
+      const ordered: Record<string, unknown> = { description: obj.description };
+      for (const [k, v] of Object.entries(obj)) {
+        if (k !== 'description') ordered[k] = v;
+      }
+      return JSON.stringify(ordered).slice(0, 500);
+    }
+  }
+  return JSON.stringify(input ?? {}).slice(0, 500);
+}
+
 function buildClaudeChildEnv(extra?: Record<string, string>): NodeJS.ProcessEnv {
   return {
     ...process.env,
@@ -651,7 +665,7 @@ export class ClaudeAdapter implements ProviderAdapter {
                   toolCall: {
                     id: block.id,
                     name: block.name,
-                    argsPreview: JSON.stringify(block.input ?? {}).slice(0, 200),
+                    argsPreview: buildClaudeToolArgsPreview(block.input),
                     status: 'running',
                     startedAt: new Date().toISOString(),
                   },

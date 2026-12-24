@@ -1,7 +1,56 @@
-import type { ToolCallRecord } from './types/subagent.js';
+import type { SubagentRun, ToolCallRecord } from './types/subagent.js';
 
 export interface ToolDisplayOptions {
   resolveRunRole?: (runId: string) => string | undefined;
+  activeRunRoles?: readonly string[];
+}
+
+export function createToolDisplayOptions(
+  runs: Iterable<Pick<SubagentRun, 'id' | 'role' | 'status' | 'worktreePath'>>,
+): ToolDisplayOptions {
+  const list = Array.from(runs);
+  const exactById = new Map<string, string>();
+  const byWorktreeBase = new Map<string, string>();
+  const activeRunRoles: string[] = [];
+
+  for (const run of list) {
+    exactById.set(run.id, run.role);
+    if (run.worktreePath) {
+      const base = run.worktreePath.replace(/[\\/]+$/, '').split(/[\\/]/).pop();
+      if (base) byWorktreeBase.set(base, run.role);
+    }
+    if (
+      run.role !== 'Orchestrator' &&
+      (run.status === 'running' ||
+        run.status === 'waiting_approval' ||
+        run.status === 'waiting_for_quota')
+    ) {
+      activeRunRoles.push(run.role);
+    }
+  }
+
+  return {
+    activeRunRoles,
+    resolveRunRole: (rawId: string): string | undefined => {
+      const id = rawId.trim();
+      if (!id) return undefined;
+      const exact = exactById.get(id) ?? byWorktreeBase.get(id);
+      if (exact) return exact;
+      if (id.length >= 10) {
+        let matchedRole: string | undefined;
+        for (const run of list) {
+          if (run.id.startsWith(id)) {
+            if (matchedRole && matchedRole !== run.role) {
+              return undefined;
+            }
+            matchedRole = run.role;
+          }
+        }
+        return matchedRole;
+      }
+      return undefined;
+    },
+  };
 }
 
 export interface FormattedToolDisplay {
@@ -69,13 +118,25 @@ function extractStringArg(
     return direct.trim();
   }
   if (!raw) return undefined;
-  const match = new RegExp(`"${key}"\\s*:\\s*"((?:\\\\.|[^"\\\\])*)"`).exec(raw);
-  if (!match || match[1] === undefined) return undefined;
-  try {
-    return JSON.parse(`"${match[1]}"`).trim() || undefined;
-  } catch {
-    return match[1].trim() || undefined;
+  const closedMatch = new RegExp(`"${key}"\\s*:\\s*"((?:\\\\.|[^"\\\\])*)"`).exec(raw);
+  if (closedMatch && closedMatch[1] !== undefined) {
+    try {
+      return JSON.parse(`"${closedMatch[1]}"`).trim() || undefined;
+    } catch {
+      return closedMatch[1].trim() || undefined;
+    }
   }
+  // Args previews are frequently truncated mid-string (missing closing quote).
+  const openMatch = new RegExp(`"${key}"\\s*:\\s*"((?:\\\\.|[^"\\\\])*)`).exec(raw);
+  if (!openMatch || !openMatch[1]) return undefined;
+  const unescaped = openMatch[1]
+    .replace(/\\n/g, ' ')
+    .replace(/\\r/g, ' ')
+    .replace(/\\t/g, ' ')
+    .replace(/\\"/g, '"')
+    .replace(/\\\\/g, '\\')
+    .trim();
+  return unescaped || undefined;
 }
 
 function extractNumberArg(
@@ -139,18 +200,134 @@ function describeRunList(
   return runIds.length === 1 ? '1 subagent' : `${runIds.length} subagents`;
 }
 
+const RUN_ID_TOKEN_RE = /\brun-[a-z0-9]{5,12}-[0-9a-f]{3,8}\b/gi;
+const WORKTREE_PATH_RE =
+  /(?:[A-Za-z]:)?[^\s"'`=]*[/\\]\.vexil[/\\]worktrees[/\\](run-[a-z0-9]{5,12}-[0-9a-f]{3,8})(?:[/\\]([^\s"'`;|&]*))?/gi;
+const WAIT_COMMAND_RE =
+  /(?:\b(?:sleep|wait|while|until|watch|poll|start-sleep|wait-process)\b|tail\s+-f|\bwaiting\s+(?:on|for)\b)/i;
+
+function formatRoleList(roles: readonly string[]): string | undefined {
+  const unique = Array.from(new Set(roles.map((r) => r.trim()).filter(Boolean)));
+  if (unique.length === 0) return undefined;
+  if (unique.length <= 2) return unique.join(', ');
+  return `${unique.slice(0, 2).join(', ')} +${unique.length - 2} more`;
+}
+
+function extractReferencedRuns(
+  text: string,
+  resolveRunRole?: (runId: string) => string | undefined,
+): { runIds: string[]; roles: string[] } {
+  const runIds: string[] = [];
+  const roles: string[] = [];
+  const seenIds = new Set<string>();
+  const seenRoles = new Set<string>();
+  for (const match of text.matchAll(RUN_ID_TOKEN_RE)) {
+    const id = match[0];
+    if (!id || seenIds.has(id)) continue;
+    seenIds.add(id);
+    runIds.push(id);
+    const role = resolveRunRole?.(id)?.trim();
+    if (role && !seenRoles.has(role)) {
+      seenRoles.add(role);
+      roles.push(role);
+    }
+  }
+  return { runIds, roles };
+}
+
+function humanizeRunReferences(
+  text: string,
+  resolveRunRole?: (runId: string) => string | undefined,
+): string {
+  const withWorktrees = text.replace(
+    WORKTREE_PATH_RE,
+    (full, runId: string, subPath?: string) => {
+      const role = resolveRunRole?.(runId)?.trim();
+      if (!role) return full;
+      return subPath ? `[${role}]/${subPath}` : `[${role} worktree]`;
+    },
+  );
+  return withWorktrees.replace(RUN_ID_TOKEN_RE, (runId) => {
+    const role = resolveRunRole?.(runId)?.trim();
+    return role ? role : runId;
+  });
+}
+
+function formatExternalToolDisplay(
+  tool: Pick<ToolCallRecord, 'name' | 'argsPreview'>,
+  options?: ToolDisplayOptions,
+): FormattedToolDisplay {
+  const raw = tool.argsPreview;
+  const cleanArgs = raw?.replace(/\s+/g, ' ').trim();
+  if (!cleanArgs || cleanArgs === '{}') {
+    return { isInternal: false, label: tool.name };
+  }
+
+  const isJsonLike = cleanArgs.startsWith('{');
+  const parsed = isJsonLike ? tryParseArgs(raw) : undefined;
+  const str = (k: string) => (isJsonLike ? extractStringArg(parsed, raw, k) : undefined);
+
+  const description = str('description');
+  const command = str('command') ?? str('cmd') ?? str('commandLine');
+  const filePath = str('file_path') ?? str('path') ?? str('filePath');
+  const pattern = str('pattern') ?? str('query');
+
+  const scanTarget = [description, command, filePath, pattern, cleanArgs].filter(Boolean).join(' ');
+  const { runIds, roles } = extractReferencedRuns(scanTarget, options?.resolveRunRole);
+  const who = formatRoleList(roles) ?? (runIds.length > 0 ? formatRoleList(runIds) : undefined);
+
+  if (command) {
+    const humanizedCmd = humanizeRunReferences(command, options?.resolveRunRole);
+    const humanizedDesc = description
+      ? humanizeRunReferences(description, options?.resolveRunRole)
+      : undefined;
+    const isWaiting = WAIT_COMMAND_RE.test(`${description ?? ''} ${command}`);
+    const summary = humanizedDesc ?? humanizedCmd;
+    if (who) {
+      const prefix = isWaiting ? `Waiting on ${who}` : who;
+      const detail = summary && summary !== `[${who} worktree]`
+        ? `${prefix} · ${clip(summary, 70)}`
+        : prefix;
+      return { isInternal: false, label: tool.name, detail };
+    }
+    return { isInternal: false, label: tool.name, detail: clip(summary, 95) };
+  }
+
+  if (filePath || pattern) {
+    const target = filePath
+      ? humanizeRunReferences(filePath, options?.resolveRunRole)
+      : humanizeRunReferences(pattern!, options?.resolveRunRole);
+    if (who) {
+      return { isInternal: false, label: tool.name, detail: `${who} · ${clip(target, 75)}` };
+    }
+    return { isInternal: false, label: tool.name, detail: clip(target, 95) };
+  }
+
+  if (who) {
+    const humanized = humanizeRunReferences(cleanArgs, options?.resolveRunRole);
+    const isWaiting = WAIT_COMMAND_RE.test(cleanArgs);
+    const prefix = isWaiting ? `Waiting on ${who}` : who;
+    return {
+      isInternal: false,
+      label: tool.name,
+      detail: `${prefix} · ${clip(humanized, 70)}`,
+    };
+  }
+
+  return {
+    isInternal: false,
+    label: tool.name,
+    detail: cleanArgs,
+  };
+}
+
 export function formatToolCallDisplay(
   tool: Pick<ToolCallRecord, 'name' | 'argsPreview'>,
   options?: ToolDisplayOptions,
 ): FormattedToolDisplay {
   const baseName = extractInternalToolName(tool.name);
   if (!baseName) {
-    const cleanArgs = tool.argsPreview?.replace(/\s+/g, ' ').trim();
-    return {
-      isInternal: false,
-      label: tool.name,
-      detail: cleanArgs && cleanArgs !== '{}' ? cleanArgs : undefined,
-    };
+    return formatExternalToolDisplay(tool, options);
   }
 
   const raw = tool.argsPreview;
@@ -164,7 +341,11 @@ export function formatToolCallDisplay(
       const ids = arr('runIds');
       const single = str('runId');
       const targetIds = ids.length > 0 ? ids : single ? [single] : [];
-      const who = describeRunList(targetIds, options?.resolveRunRole);
+      const who =
+        describeRunList(targetIds, options?.resolveRunRole) ??
+        (targetIds.length === 0 && options?.activeRunRoles
+          ? formatRoleList(options.activeRunRoles)
+          : undefined);
       const waitMode = str('waitMode');
       const timeout = num('timeoutSec');
       const detailParts = [

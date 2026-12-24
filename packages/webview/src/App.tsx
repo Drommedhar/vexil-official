@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import {
   EFFORT_LABELS,
   PROVIDER_DISPLAY_NAMES,
+  createToolDisplayOptions,
   formatToolCallDisplay,
   modelSupportsEffort,
   type AttachmentRef,
@@ -265,10 +266,7 @@ export const App: React.FC = () => {
       s.status === 'waiting_approval' ||
       s.status === 'waiting_for_quota',
   ).length;
-  const subagentRoleById = new Map(state.subagents.map((s) => [s.id, s.role]));
-  const toolDisplayOpts = {
-    resolveRunRole: (runId: string) => subagentRoleById.get(runId),
-  };
+  const toolDisplayOpts = createToolDisplayOptions(state.subagents);
 
   // Relevant subagents for split workspace: currently live/working OR belonging strictly to the latest message turn
   const latestNonSteerUserMsg = [...state.messages]

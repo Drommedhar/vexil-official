@@ -3,6 +3,7 @@ import {
   ALL_PROVIDERS,
   EFFORT_LABELS,
   PROVIDER_DISPLAY_NAMES,
+  createToolDisplayOptions,
   formatToolCallDisplay,
   modelSupportsEffort,
   type EffortLevel,
@@ -565,10 +566,7 @@ export const SubagentDock: React.FC<SubagentDockProps> = ({
     setExpandedInCompact((prev) => ({ ...prev, [id]: !prev[id] }));
   };
 
-  const roleById = new Map(subagents.map((s) => [s.id, s.role]));
-  const toolDisplayOpts: ToolDisplayOptions = {
-    resolveRunRole: (id) => roleById.get(id),
-  };
+  const toolDisplayOpts: ToolDisplayOptions = createToolDisplayOptions(subagents);
 
   const runningCount = subagents.filter(
     (s) =>
