@@ -2631,3 +2631,150 @@ body,
   font-weight: 600;
   color: var(--dh-fg);
 }
+
+.vx-host-badge {
+  background: color-mix(in srgb, var(--dh-focus) 16%, var(--dh-surface-alt));
+  border-color: color-mix(in srgb, var(--dh-focus) 45%, var(--dh-border));
+  color: var(--dh-fg);
+  font-weight: 600;
+}
+
+.vx-ws-picker {
+  display: inline-flex;
+  align-items: center;
+}
+
+.vx-standalone-splash-card {
+  margin-top: 10px;
+  width: min(480px, 92vw);
+  padding: 16px;
+  border-radius: 10px;
+  background: var(--dh-surface);
+  border: 1px solid var(--dh-border);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  align-items: stretch;
+}
+
+.vx-drop-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 900;
+  background: color-mix(in srgb, var(--dh-bg) 72%, transparent);
+  backdrop-filter: blur(2px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  pointer-events: none;
+}
+
+.vx-drop-overlay-card {
+  padding: 22px 30px;
+  border-radius: 12px;
+  border: 2px dashed var(--dh-focus);
+  background: var(--dh-surface);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  align-items: center;
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
+}
+
+.vx-diff-modal {
+  width: min(920px, 94vw);
+  max-height: 86vh;
+  display: flex;
+  flex-direction: column;
+}
+
+.vx-diff-body {
+  overflow: auto;
+  flex: 1;
+  background: var(--dh-bg);
+  border-top: 1px solid var(--dh-border);
+  padding: 10px 0;
+}
+
+.vx-diff-pre {
+  margin: 0;
+  font-family: var(--vscode-editor-font-family, ui-monospace, SFMono-Regular, Consolas, monospace);
+  font-size: 12px;
+  line-height: 1.45;
+  white-space: pre;
+}
+
+.vx-diff-line {
+  padding: 0 14px;
+}
+
+.vx-diff-line.file {
+  color: var(--dh-focus);
+  font-weight: 700;
+  background: color-mix(in srgb, var(--dh-focus) 10%, transparent);
+  padding-top: 4px;
+  padding-bottom: 2px;
+}
+
+.vx-diff-line.hunk {
+  color: var(--dh-muted);
+  background: color-mix(in srgb, var(--dh-fg) 6%, transparent);
+}
+
+.vx-diff-line.add {
+  color: var(--dh-ok);
+  background: color-mix(in srgb, var(--dh-ok) 12%, transparent);
+}
+
+.vx-diff-line.del {
+  color: var(--dh-err);
+  background: color-mix(in srgb, var(--dh-err) 12%, transparent);
+}
+
+.vx-update-pill-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+
+.vx-update-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--dh-fg);
+  background: color-mix(in srgb, var(--dh-ok) 18%, var(--dh-surface-alt));
+  border: 1px solid color-mix(in srgb, var(--dh-ok) 55%, var(--dh-border));
+  cursor: pointer;
+}
+
+.vx-update-pill:hover {
+  background: color-mix(in srgb, var(--dh-ok) 28%, var(--dh-surface-alt));
+}
+
+.vx-update-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--dh-ok);
+  box-shadow: 0 0 6px var(--dh-ok);
+}
+
+.vx-update-popover {
+  position: absolute;
+  top: calc(100% + 6px);
+  left: 0;
+  z-index: 400;
+  width: 280px;
+  padding: 12px;
+  border-radius: 10px;
+  background: var(--dh-surface);
+  border: 1px solid var(--dh-border);
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.45);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}

@@ -1,7 +1,19 @@
 import { randomBytes } from 'node:crypto';
 import net, { type Server, type Socket } from 'node:net';
 import os from 'node:os';
-import type { HostNetworkStatus, RemoteWorkspaceSummary } from '@drommedhar/shared';
+import type {
+  ClusterNodeProviderSummary,
+  EffortLevel,
+  HostNetworkStatus,
+  LiveUpdateMode,
+  LiveUpdateRecord,
+  ProviderId,
+  RemoteWorkspaceSummary,
+  SpawnSubagentRequest,
+  SubagentRun,
+} from '@drommedhar/shared';
+import type { PatchBundle } from '@drommedhar/core';
+import type { InlineClusterAttachment } from './clusterManager.js';
 import type { Health } from './connection.js';
 import { DiscoveryAnnouncer } from './discovery.js';
 import {
@@ -28,6 +40,39 @@ export interface RemoteWorkspaceSubscription {
   detach: () => void;
 }
 
+export interface RemoteWorkspaceClusterApi {
+  getCapabilities: () => {
+    providers: ClusterNodeProviderSummary[];
+    activeSubagents: number;
+    maxConcurrentSubagents: number;
+  };
+  getGitRemoteUrl: () => Promise<string | undefined>;
+  spawnWorkerSubagent: (
+    req: SpawnSubagentRequest,
+    inlineAttachments: InlineClusterAttachment[] | undefined,
+    onEvent: (event: Record<string, unknown>) => void,
+  ) => Promise<{ run: SubagentRun; detach: () => void }>;
+  updateWorkerSubagent: (params: {
+    remoteRunId: string;
+    message: string;
+    mode: LiveUpdateMode;
+    newProvider?: ProviderId;
+    newModel?: string;
+    newEffort?: EffortLevel;
+    inlineAttachments?: InlineClusterAttachment[];
+  }) => Promise<LiveUpdateRecord['status']>;
+  cancelWorkerSubagent: (remoteRunId: string) => Promise<void>;
+  respondWorkerApproval: (approvalId: string, approved: boolean) => Promise<void>;
+  answerWorkerQuestion: (
+    questionId: string,
+    answer: string,
+    answeredBy?: 'coordinator' | 'user',
+  ) => boolean;
+  getWorkerDiff: (remoteRunId: string) => Promise<string>;
+  exportWorkerPatchBundle: (remoteRunId: string) => Promise<PatchBundle>;
+  applyWorkerWorktree: (remoteRunId: string) => Promise<{ appliedFiles: string[] }>;
+}
+
 export interface RemoteWorkspaceHandle {
   id: string;
   workspaceRoot: string;
@@ -36,6 +81,7 @@ export interface RemoteWorkspaceHandle {
   dispatch: (frame: unknown, reply: (event: unknown) => void) => void;
   attachRemote: (send: (event: HelperEvent | { type: 'stopping' }) => void) => RemoteWorkspaceSubscription;
   shutdown: () => boolean;
+  cluster?: RemoteWorkspaceClusterApi;
 }
 
 export interface RemoteGatewayDelegate {
@@ -45,6 +91,15 @@ export interface RemoteGatewayDelegate {
   getWorkspace: (idOrRoot: string) => RemoteWorkspaceHandle | undefined;
   openWorkspace: (workspaceRoot: string) => Promise<RemoteWorkspaceHandle>;
   stopWorkspace: (idOrRoot: string) => Promise<{ stopped: boolean; busy?: boolean }>;
+  resolveClusterWorkspace?: (opts: {
+    workspaceRoot?: string;
+    workspaceName?: string;
+    gitRemoteUrl?: string;
+  }) => Promise<RemoteWorkspaceHandle>;
+  getClusterCapabilities?: () => Promise<{
+    providers: ClusterNodeProviderSummary[];
+    activeSubagents: number;
+  }>;
   discoveryPort?: number;
   multicastAddr?: string;
 }
@@ -57,6 +112,7 @@ interface AuthenticatedConnection {
   serviceSubscribed: boolean;
   attachedWorkspace?: RemoteWorkspaceHandle;
   workspaceSub?: RemoteWorkspaceSubscription;
+  clusterRunDetachers: Map<string, { workspace: RemoteWorkspaceHandle; detach: () => void }>;
 }
 
 const PAIR_WINDOW_MS = 5 * 60_000;
@@ -294,6 +350,10 @@ export class RemoteGateway {
     socket.on('close', () => {
       if (authedConn) {
         authedConn.workspaceSub?.detach();
+        for (const entry of authedConn.clusterRunDetachers.values()) {
+          entry.detach();
+        }
+        authedConn.clusterRunDetachers.clear();
         this.connections.delete(authedConn);
       }
     });
@@ -443,6 +503,7 @@ export class RemoteGateway {
         clientId: record.clientId,
         clientName: record.clientName,
         serviceSubscribed: false,
+        clusterRunDetachers: new Map(),
       };
       onAuthed(conn);
       return;
@@ -587,6 +648,149 @@ export class RemoteGateway {
           return;
         }
 
+        case 'cluster_capabilities': {
+          const workspaces = await this.delegate.listWorkspaces();
+          const caps = this.delegate.getClusterCapabilities
+            ? await this.delegate.getClusterCapabilities()
+            : { providers: [], activeSubagents: 0 };
+          conn.channel.send({
+            type: 'cluster_capabilities_result',
+            reqId,
+            hostId: this.config.hostId,
+            hostname: os.hostname(),
+            platform: normalizePlatform(process.platform),
+            version: this.delegate.version,
+            workspaces,
+            providers: caps.providers,
+            activeSubagents: caps.activeSubagents,
+          });
+          return;
+        }
+
+        case 'cluster_spawn_subagent': {
+          if (!this.delegate.resolveClusterWorkspace) {
+            throw new Error('This Vexil host does not support cluster subagent execution.');
+          }
+          const localRunId = typeof msg.localRunId === 'string' ? msg.localRunId : '';
+          const reqObj = msg.request as SpawnSubagentRequest | undefined;
+          if (!reqObj || typeof reqObj !== 'object') {
+            throw new Error('Missing subagent request payload.');
+          }
+          const wsHandle = await this.delegate.resolveClusterWorkspace({
+            workspaceRoot: typeof msg.workspaceRoot === 'string' ? msg.workspaceRoot : undefined,
+            workspaceName: typeof msg.workspaceName === 'string' ? msg.workspaceName : undefined,
+            gitRemoteUrl: typeof msg.gitRemoteUrl === 'string' ? msg.gitRemoteUrl : undefined,
+          });
+          if (!wsHandle.cluster) {
+            throw new Error('Workspace does not expose cluster execution API.');
+          }
+          const inlineAttachments = Array.isArray(msg.inlineAttachments)
+            ? (msg.inlineAttachments as InlineClusterAttachment[])
+            : undefined;
+          const { run, detach } = await wsHandle.cluster.spawnWorkerSubagent(
+            reqObj,
+            inlineAttachments,
+            (ev) => {
+              conn.channel.send({
+                type: 'cluster_run_event',
+                localRunId,
+                remoteRunId: run.id,
+                ...ev,
+              });
+            },
+          );
+          conn.clusterRunDetachers.set(run.id, { workspace: wsHandle, detach });
+          conn.channel.send({
+            type: 'cluster_spawned',
+            reqId,
+            remoteRunId: run.id,
+            workspaceRoot: wsHandle.workspaceRoot,
+            run,
+          });
+          return;
+        }
+
+        case 'cluster_update_subagent': {
+          const remoteRunId = typeof msg.remoteRunId === 'string' ? msg.remoteRunId : '';
+          const wsHandle = this.findClusterWorkspaceForRun(conn, remoteRunId, msg.workspaceRoot);
+          if (!wsHandle?.cluster) throw new Error(`Remote subagent ${remoteRunId} not found.`);
+          const status = await wsHandle.cluster.updateWorkerSubagent({
+            remoteRunId,
+            message: String(msg.message ?? ''),
+            mode: (msg.mode as LiveUpdateMode | undefined) ?? 'steer',
+            newProvider: msg.newProvider as ProviderId | undefined,
+            newModel: typeof msg.newModel === 'string' ? msg.newModel : undefined,
+            newEffort: msg.newEffort as EffortLevel | undefined,
+            inlineAttachments: Array.isArray(msg.inlineAttachments)
+              ? (msg.inlineAttachments as InlineClusterAttachment[])
+              : undefined,
+          });
+          conn.channel.send({ type: 'cluster_updated', reqId, status });
+          return;
+        }
+
+        case 'cluster_cancel_subagent': {
+          const remoteRunId = typeof msg.remoteRunId === 'string' ? msg.remoteRunId : '';
+          const wsHandle = this.findClusterWorkspaceForRun(conn, remoteRunId, msg.workspaceRoot);
+          if (wsHandle?.cluster) {
+            await wsHandle.cluster.cancelWorkerSubagent(remoteRunId);
+          }
+          conn.channel.send({ type: 'cluster_cancelled', reqId });
+          return;
+        }
+
+        case 'cluster_respond_approval': {
+          const remoteRunId = typeof msg.remoteRunId === 'string' ? msg.remoteRunId : '';
+          const wsHandle = this.findClusterWorkspaceForRun(conn, remoteRunId, msg.workspaceRoot);
+          if (!wsHandle?.cluster) throw new Error(`Remote subagent ${remoteRunId} not found.`);
+          await wsHandle.cluster.respondWorkerApproval(
+            String(msg.approvalId ?? ''),
+            Boolean(msg.approved),
+          );
+          conn.channel.send({ type: 'cluster_approval_ok', reqId });
+          return;
+        }
+
+        case 'cluster_answer_question': {
+          const remoteRunId = typeof msg.remoteRunId === 'string' ? msg.remoteRunId : '';
+          const wsHandle = this.findClusterWorkspaceForRun(conn, remoteRunId, msg.workspaceRoot);
+          if (!wsHandle?.cluster) throw new Error(`Remote subagent ${remoteRunId} not found.`);
+          wsHandle.cluster.answerWorkerQuestion(
+            String(msg.questionId ?? ''),
+            String(msg.answer ?? ''),
+            msg.answeredBy === 'user' ? 'user' : 'coordinator',
+          );
+          conn.channel.send({ type: 'cluster_question_ok', reqId });
+          return;
+        }
+
+        case 'cluster_get_diff': {
+          const remoteRunId = typeof msg.remoteRunId === 'string' ? msg.remoteRunId : '';
+          const wsHandle = this.findClusterWorkspaceForRun(conn, remoteRunId, msg.workspaceRoot);
+          if (!wsHandle?.cluster) throw new Error(`Remote subagent ${remoteRunId} not found.`);
+          const diff = await wsHandle.cluster.getWorkerDiff(remoteRunId);
+          conn.channel.send({ type: 'cluster_diff', reqId, diff });
+          return;
+        }
+
+        case 'cluster_export_patch': {
+          const remoteRunId = typeof msg.remoteRunId === 'string' ? msg.remoteRunId : '';
+          const wsHandle = this.findClusterWorkspaceForRun(conn, remoteRunId, msg.workspaceRoot);
+          if (!wsHandle?.cluster) throw new Error(`Remote subagent ${remoteRunId} not found.`);
+          const bundle = await wsHandle.cluster.exportWorkerPatchBundle(remoteRunId);
+          conn.channel.send({ type: 'cluster_patch_bundle', reqId, bundle });
+          return;
+        }
+
+        case 'cluster_apply_worktree': {
+          const remoteRunId = typeof msg.remoteRunId === 'string' ? msg.remoteRunId : '';
+          const wsHandle = this.findClusterWorkspaceForRun(conn, remoteRunId, msg.workspaceRoot);
+          if (!wsHandle?.cluster) throw new Error(`Remote subagent ${remoteRunId} not found.`);
+          const result = await wsHandle.cluster.applyWorkerWorktree(remoteRunId);
+          conn.channel.send({ type: 'cluster_applied', reqId, appliedFiles: result.appliedFiles });
+          return;
+        }
+
         default: {
           if (!conn.attachedWorkspace) {
             conn.channel.send({
@@ -606,5 +810,18 @@ export class RemoteGateway {
         error: err instanceof Error ? err.message : String(err),
       });
     }
+  }
+
+  private findClusterWorkspaceForRun(
+    conn: AuthenticatedConnection,
+    remoteRunId: string,
+    workspaceRoot?: unknown,
+  ): RemoteWorkspaceHandle | undefined {
+    const tracked = conn.clusterRunDetachers.get(remoteRunId);
+    if (tracked) return tracked.workspace;
+    if (typeof workspaceRoot === 'string' && workspaceRoot.trim()) {
+      return this.delegate.getWorkspace(workspaceRoot.trim());
+    }
+    return conn.attachedWorkspace;
   }
 }

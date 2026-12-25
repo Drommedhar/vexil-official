@@ -5,6 +5,12 @@ import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { DEFAULT_ORCHESTRATOR_POLICY, type ProviderQuotaSnapshot } from '@drommedhar/shared';
 import { LmStudioAdapter } from '../src/providers/lmstudio/lmStudioAdapter.js';
+import { buildLocalToolsForContext, executeLocalTool } from '../src/providers/lmstudio/localTools.js';
+import { ControlBridgeServer } from '../src/mcp/controlBridgeServer.js';
+import { SharedMemoryManager } from '../src/memory/sharedMemoryManager.js';
+import { QuotaAggregator } from '../src/quota/quotaAggregator.js';
+import { SubagentManager } from '../src/orchestration/subagentManager.js';
+import { WorktreeManager } from '../src/orchestration/worktreeManager.js';
 import { delegationOptions, formatPolicyForPrompt } from '../src/orchestration/delegation.js';
 
 interface MockLmServer {
@@ -295,5 +301,234 @@ describe('LmStudioAdapter', () => {
     const prompt = formatPolicyForPrompt(DEFAULT_ORCHESTRATOR_POLICY, state, [], 'claude', [], 'opus');
     expect(prompt).toContain('lmstudio/qwen3-14b [LOCAL · ZERO CLOUD QUOTA]');
     expect(prompt).toContain('Proactively offload simpler, well-scoped tasks');
+  });
+
+  it('exposes and executes memory_write / memory_search / memory_read over the Vexil control bridge even in read-only mode', async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'vexil-lms-memory-'));
+    cleanups.push(() => fs.rm(tmpDir, { recursive: true, force: true }));
+
+    const memoryManager = new SharedMemoryManager({
+      workspaceMemoryDir: path.join(tmpDir, '.vexil/memory'),
+      enableGlobalMemory: false,
+    });
+    await memoryManager.ensureInitialized();
+
+    const dummyAdapter = (provider: 'codex' | 'claude' | 'antigravity' | 'lmstudio') => ({
+      provider,
+      discover: async () => ({
+        snapshot: {
+          provider,
+          availability: 'available' as const,
+          buckets: [],
+          fetchedAt: new Date().toISOString(),
+          source: 'live' as const,
+          isStale: false,
+        },
+        models: [],
+      }),
+      startRun: async () => {
+        throw new Error('unused');
+      },
+      dispose: async () => {},
+    });
+    const adapters = {
+      codex: dummyAdapter('codex'),
+      claude: dummyAdapter('claude'),
+      antigravity: dummyAdapter('antigravity'),
+      lmstudio: dummyAdapter('lmstudio'),
+    };
+    const quotaAggregator = new QuotaAggregator(adapters);
+    const subagentManager = new SubagentManager({
+      adapters,
+      quotaAggregator,
+      memoryManager,
+      worktreeManager: new WorktreeManager(),
+      defaultCwd: tmpDir,
+    });
+    const bridge = new ControlBridgeServer({
+      quotaAggregator,
+      subagentManager,
+      memoryManager,
+    });
+    const { url, token } = await bridge.start();
+    cleanups.push(() => bridge.stop());
+
+    const toolCtx = {
+      cwd: tmpDir,
+      permissionMode: 'read-only' as const,
+      mcpServerEnv: {
+        DROMMEDHAR_CONTROL_URL: url,
+        DROMMEDHAR_CONTROL_TOKEN: token,
+        DROMMEDHAR_RUN_ID: 'run-lms-mem',
+        DROMMEDHAR_PROVIDER: 'lmstudio',
+        DROMMEDHAR_MODEL: 'qwen3-14b',
+      },
+      requestApproval: async () => false,
+    };
+
+    const tools = buildLocalToolsForContext(toolCtx);
+    const names = tools.map((t) => t.function.name);
+    expect(names).toContain('memory_write');
+    expect(names).toContain('memory_search');
+    expect(names).toContain('memory_read');
+
+    // Write via memory_write (including non-standard category normalized to 'entries')
+    const writeRaw = await executeLocalTool(
+      'memory_write',
+      {
+        title: 'LM Studio Findings',
+        category: 'findings',
+        content: 'Found root cause in localTools.ts.',
+        tags: ['lmstudio', 'memory'],
+      },
+      toolCtx,
+    );
+    const written = JSON.parse(writeRaw) as { relativePath: string; title: string; category: string };
+    expect(written.title).toBe('LM Studio Findings');
+    expect(written.category).toBe('entries');
+
+    // Search & read back via memory_search + memory_read
+    const searchRaw = await executeLocalTool('memory_search', { query: 'LM Studio Findings' }, toolCtx);
+    const searched = JSON.parse(searchRaw) as { entries: Array<{ relativePath: string }> };
+    expect(searched.entries.some((e) => e.relativePath === written.relativePath)).toBe(true);
+
+    const readRaw = await executeLocalTool('memory_read', { path: written.relativePath }, toolCtx);
+    const readEntry = JSON.parse(readRaw) as { content: string };
+    expect(readEntry.content).toContain('Found root cause in localTools.ts.');
+  });
+
+  it('serializes concurrent LM Studio runs on singleLoadedModel, surfaces SSE errors, and recovers empty/thought-only turns', async () => {
+    let inFlight = 0;
+    let maxInFlight = 0;
+    let mode: 'parallel' | 'sse_error' | 'thought_only' = 'parallel';
+
+    const server = http.createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on('data', (c: Buffer) => chunks.push(c));
+      req.on('end', () => {
+        const raw = Buffer.concat(chunks).toString('utf8');
+        const body = raw ? (JSON.parse(raw) as Record<string, unknown>) : {};
+        if (req.method === 'GET' && req.url === '/api/v1/models') {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              models: [
+                {
+                  type: 'llm',
+                  key: 'qwen3-14b',
+                  display_name: 'Qwen 3 14B',
+                  loaded_instances: [{ id: 'inst-qwen3-14b', config: { context_length: 16384 } }],
+                },
+              ],
+            }),
+          );
+          return;
+        }
+        if (req.method === 'POST' && req.url === '/v1/chat/completions') {
+          inFlight += 1;
+          maxInFlight = Math.max(maxInFlight, inFlight);
+          res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+          const msgs = (body.messages as Array<{ role: string; content: string }>) ?? [];
+          const lastUser = [...msgs].reverse().find((m) => m.role === 'user')?.content ?? '';
+          const hasTools = Array.isArray(body.tools) && body.tools.length > 0;
+
+          setTimeout(() => {
+            inFlight -= 1;
+            if (mode === 'sse_error') {
+              res.write(`data: ${JSON.stringify({ error: { message: 'Context window exceeded' } })}\n\n`);
+              res.write('data: [DONE]\n\n');
+              res.end();
+              return;
+            }
+            if (mode === 'thought_only') {
+              if (hasTools) {
+                res.write(
+                  `data: ${JSON.stringify({ choices: [{ delta: { reasoning_content: 'Deep analysis here' }, finish_reason: 'length' }] })}\n\n`,
+                );
+              } else {
+                res.write(
+                  `data: ${JSON.stringify({ choices: [{ delta: { content: 'Synthesized final answer!' }, finish_reason: 'stop' }] })}\n\n`,
+                );
+              }
+              res.write('data: [DONE]\n\n');
+              res.end();
+              return;
+            }
+            res.write(
+              `data: ${JSON.stringify({ choices: [{ delta: { content: `Done: ${lastUser}` }, finish_reason: 'stop' }] })}\n\n`,
+            );
+            res.write('data: [DONE]\n\n');
+            res.end();
+          }, 25);
+          return;
+        }
+        res.writeHead(404);
+        res.end();
+      });
+    });
+
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+    cleanups.push(() => new Promise<void>((resolve) => server.close(() => resolve())));
+    const addr = server.address();
+    const port = typeof addr === 'object' && addr ? addr.port : 0;
+
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'vexil-lms-queue-'));
+    cleanups.push(() => fs.rm(tmpDir, { recursive: true, force: true }));
+
+    const adapter = new LmStudioAdapter({
+      initialConfig: {
+        enabled: true,
+        baseUrl: `http://127.0.0.1:${port}`,
+        contextLength: 16384,
+        singleLoadedModel: true,
+        maxToolTurns: 4,
+      },
+    });
+
+    // 1. Spawn 4 runs concurrently -> must serialize cleanly (maxInFlight === 1) and ALL 4 succeed with output!
+    mode = 'parallel';
+    const handles = await Promise.all(
+      [1, 2, 3, 4].map((i) =>
+        adapter.startRun({
+          runId: `run-par-${i}`,
+          model: 'qwen3-14b',
+          effort: 'default',
+          prompt: `Task ${i}`,
+          cwd: tmpDir,
+          permissionMode: 'read-only',
+          onEvent: () => {},
+        }),
+      ),
+    );
+    const results = await Promise.all(handles.map((h) => h.waitForCompletion()));
+    expect(maxInFlight).toBe(1);
+    expect(results.map((r) => r.outputText)).toEqual(['Done: Task 1', 'Done: Task 2', 'Done: Task 3', 'Done: Task 4']);
+
+    // 2. Thought-only turn triggers plain-text synthesis pass instead of returning empty output
+    mode = 'thought_only';
+    const synthHandle = await adapter.startRun({
+      runId: 'run-synth',
+      model: 'qwen3-14b',
+      effort: 'default',
+      prompt: 'Analyze repo',
+      cwd: tmpDir,
+      permissionMode: 'read-only',
+      onEvent: () => {},
+    });
+    const synthRes = await synthHandle.waitForCompletion();
+    expect(synthRes.outputText).toContain('Synthesized final answer!');
+
+    // 3. SSE error payload rejects cleanly instead of succeeding with empty output
+    mode = 'sse_error';
+    const errHandle = await adapter.startRun({
+      runId: 'run-err',
+      model: 'qwen3-14b',
+      effort: 'default',
+      prompt: 'Overflow context',
+      cwd: tmpDir,
+      permissionMode: 'read-only',
+      onEvent: () => {},
+    });
+    await expect(errHandle.waitForCompletion()).rejects.toThrow(/Context window exceeded/);
   });
 });

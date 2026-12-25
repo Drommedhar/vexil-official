@@ -16,5 +16,7 @@ packages/vs-extension/bin/
 packages/vs-extension/obj/
 packages/installer/bin/
 packages/installer/obj/
+packages/desktop/native-win/bin/
+packages/desktop/native-win/obj/
 .DS_Store
 Thumbs.db

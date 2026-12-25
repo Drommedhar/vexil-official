@@ -16,7 +16,7 @@ namespace Vexil.Installer
             FormBorderStyle = FormBorderStyle.FixedDialog;
             MaximizeBox = false;
             MinimizeBox = false;
-            ClientSize = new Size(560, 320);
+            ClientSize = new Size(640, 340);
             Font = new Font("Segoe UI", 9.5f);
             BackColor = Color.FromArgb(30, 30, 30);
             ForeColor = Color.FromArgb(235, 235, 235);
@@ -32,9 +32,9 @@ namespace Vexil.Installer
 
             var desc = new Label
             {
-                Text = "Updating now will restart the Vexil background service. Choose whether to wait safely until all active workspaces finish, or force the update immediately:",
+                Text = "Hot Update checkpoints all active agents, worktrees, and queues, updates Vexil, and seamlessly hands every session back over on the new version:",
                 Location = new Point(18, 46),
-                Size = new Size(524, 42),
+                Size = new Size(604, 42),
                 ForeColor = Color.FromArgb(205, 205, 205),
             };
 
@@ -44,7 +44,7 @@ namespace Vexil.Installer
                 ReadOnly = true,
                 ScrollBars = ScrollBars.Vertical,
                 Location = new Point(18, 96),
-                Size = new Size(524, 152),
+                Size = new Size(604, 168),
                 BackColor = Color.FromArgb(22, 22, 22),
                 ForeColor = Color.FromArgb(225, 225, 225),
                 BorderStyle = BorderStyle.FixedSingle,
@@ -59,12 +59,29 @@ namespace Vexil.Installer
             }
             listBox.Text = string.Join(Environment.NewLine, lines);
 
+            var btnHandoff = new Button
+            {
+                Text = "Hot Update & Resume (Recommended)",
+                Size = new Size(240, 34),
+                Location = new Point(18, 282),
+                BackColor = Color.FromArgb(14, 99, 156),
+                ForeColor = Color.White,
+                FlatStyle = FlatStyle.Flat,
+            };
+            btnHandoff.FlatAppearance.BorderSize = 0;
+            btnHandoff.Click += (s, e) =>
+            {
+                SelectedStrategy = BusyResolutionStrategy.HotHandoff;
+                DialogResult = DialogResult.OK;
+                Close();
+            };
+
             var btnWait = new Button
             {
-                Text = "Wait Until Idle (Recommended)",
-                Size = new Size(215, 34),
-                Location = new Point(18, 266),
-                BackColor = Color.FromArgb(14, 99, 156),
+                Text = "Wait Until Idle",
+                Size = new Size(125, 34),
+                Location = new Point(268, 282),
+                BackColor = Color.FromArgb(52, 56, 66),
                 ForeColor = Color.White,
                 FlatStyle = FlatStyle.Flat,
             };
@@ -78,9 +95,9 @@ namespace Vexil.Installer
 
             var btnForce = new Button
             {
-                Text = "Force Update Now",
-                Size = new Size(145, 34),
-                Location = new Point(244, 266),
+                Text = "Force Stop",
+                Size = new Size(110, 34),
+                Location = new Point(403, 282),
                 BackColor = Color.FromArgb(170, 52, 48),
                 ForeColor = Color.White,
                 FlatStyle = FlatStyle.Flat,
@@ -96,8 +113,8 @@ namespace Vexil.Installer
             var btnCancel = new Button
             {
                 Text = "Cancel",
-                Size = new Size(100, 34),
-                Location = new Point(442, 266),
+                Size = new Size(98, 34),
+                Location = new Point(524, 282),
                 BackColor = Color.FromArgb(58, 58, 62),
                 ForeColor = Color.White,
                 FlatStyle = FlatStyle.Flat,
@@ -110,8 +127,8 @@ namespace Vexil.Installer
                 Close();
             };
 
-            Controls.AddRange(new Control[] { title, desc, listBox, btnWait, btnForce, btnCancel });
-            AcceptButton = btnWait;
+            Controls.AddRange(new Control[] { title, desc, listBox, btnHandoff, btnWait, btnForce, btnCancel });
+            AcceptButton = btnHandoff;
             CancelButton = btnCancel;
         }
     }

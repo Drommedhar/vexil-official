@@ -1,6 +1,7 @@
 export * from './process/atomicFile.js';
 export * from './process/processRegistry.js';
 export * from './process/cliUpdater.js';
+export * from './process/vexilUpdater.js';
 export * from './providers/base.js';
 export * from './providers/antigravity/quotaParser.js';
 export * from './providers/antigravity/antigravityAdapter.js';
@@ -17,6 +18,7 @@ export * from './quota/burnRateTracker.js';
 export * from './quota/quotaAggregator.js';
 export * from './memory/sharedMemoryManager.js';
 export * from './orchestration/worktreeManager.js';
+export * from './orchestration/clusterTypes.js';
 export * from './orchestration/delegation.js';
 export * from './orchestration/subagentManager.js';
 export * from './orchestration/usageCapRecovery.js';

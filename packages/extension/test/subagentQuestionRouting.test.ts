@@ -145,22 +145,24 @@ describe('HarnessSession subagent question routing through Orchestrator', () => 
   it('routes a subagent question to an idle Orchestrator so it can answer directly without asking the user', async () => {
     const events: HelperEvent[] = [];
     let subagentAnswer: unknown;
-    let orchestratorSawPrompt = '';
+    const orchestratorPrompts: string[] = [];
     let userQuestionObserved = false;
 
     setupAdapterMocks(async (opts) => {
       const env = opts.mcpServerEnv!;
       if (env.DROMMEDHAR_IS_ORCHESTRATOR === '1') {
-        orchestratorSawPrompt = opts.prompt;
+        orchestratorPrompts.push(opts.prompt);
         const listed = await callMcpRpc(env, 'list_subagent_questions', {});
         const pending = (listed.result as { pendingSubagentQuestions: Array<{ id: string }> })
           .pendingSubagentQuestions;
-        expect(pending).toHaveLength(1);
-        await callMcpRpc(env, 'answer_subagent_question', {
-          questionId: pending[0]!.id,
-          answer: 'Use strict mode in tsconfig.',
-        });
-        return 'Answered subagent question directly.';
+        if (pending.length > 0) {
+          await callMcpRpc(env, 'answer_subagent_question', {
+            questionId: pending[0]!.id,
+            answer: 'Use strict mode in tsconfig.',
+          });
+          return 'Answered subagent question directly.';
+        }
+        return 'Noted subagent stop.';
       }
 
       // Subagent calls ask_coordinator
@@ -197,8 +199,13 @@ describe('HarnessSession subagent question routing through Orchestrator', () => 
       }
 
       expect(userQuestionObserved).toBe(false);
-      expect(orchestratorSawPrompt).toContain('[SUBAGENT QUESTION ROUTED TO ORCHESTRATOR]');
-      expect(orchestratorSawPrompt).toContain('Should I enable strict mode?');
+      expect(
+        orchestratorPrompts.some(
+          (p) =>
+            p.includes('[SUBAGENT QUESTION ROUTED TO ORCHESTRATOR]') &&
+            p.includes('Should I enable strict mode?'),
+        ),
+      ).toBe(true);
       expect(subagentAnswer).toEqual({
         answeredBy: 'coordinator',
         answer: 'Use strict mode in tsconfig.',

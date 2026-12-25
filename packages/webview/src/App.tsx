@@ -12,16 +12,19 @@ import {
   type PermissionMode,
   type ProviderId,
   type RemoteStateSnapshot,
+  type StandaloneWorkspaceState,
 } from '@drommedhar/shared';
-import { postToHost } from './vscodeApi.js';
+import { isStandaloneMode, postToHost } from './vscodeApi.js';
 import { UsageHud } from './components/UsageHud.js';
 import { HostSwitcher } from './components/HostSwitcher.js';
+import { WorkspaceBar } from './components/WorkspaceBar.js';
+import { DiffViewerModal, type DiffModalData } from './components/DiffViewerModal.js';
 import { SubagentDock } from './components/SubagentDock.js';
 import { ManualDispatchModal } from './components/ManualDispatchModal.js';
 import { MemoryDrawer } from './components/MemoryDrawer.js';
 import { MarkdownContent } from './components/MarkdownContent.js';
 import { HistoryDrawer } from './components/HistoryDrawer.js';
-import { AttachButtons, AttachmentStrip } from './components/AttachmentStrip.js';
+import { AttachButtons, AttachmentStrip, handleImageTransfer } from './components/AttachmentStrip.js';
 import { AtMentionTextarea } from './components/AtMentionTextarea.js';
 import { UnifiedModelPicker } from './components/UnifiedModelPicker.js';
 import { SettingsView } from './components/SettingsView.js';
@@ -58,6 +61,11 @@ type ActiveView = 'workspace' | 'memory' | 'history' | 'settings';
 export const App: React.FC = () => {
   const [state, setState] = useState<HarnessStateSnapshot | null>(null);
   const [remoteState, setRemoteState] = useState<RemoteStateSnapshot | null>(null);
+  const [standaloneWorkspace, setStandaloneWorkspace] = useState<StandaloneWorkspaceState | null>(null);
+  const [diffModal, setDiffModal] = useState<DiffModalData | null>(null);
+  const [showUpdatePopover, setShowUpdatePopover] = useState(false);
+  const [isDragOver, setIsDragOver] = useState(false);
+  const [splashPathInput, setSplashPathInput] = useState('');
   const [activeView, setActiveView] = useState<ActiveView>('workspace');
   const [showSpawnPanel, setShowSpawnPanel] = useState(false);
   const [input, setInput] = useState('');
@@ -87,6 +95,18 @@ export const App: React.FC = () => {
         setState(msg.state);
       } else if (msg.type === 'remote_state') {
         setRemoteState(msg.remote);
+      } else if (msg.type === 'standalone_workspace_state') {
+        setStandaloneWorkspace(msg.workspace);
+      } else if (msg.type === 'diff_content') {
+        if (isStandaloneMode()) {
+          setDiffModal({
+            runId: msg.runId,
+            title: msg.title,
+            content: msg.content,
+            isRemote: msg.isRemote,
+            hostname: msg.hostname,
+          });
+        }
       } else if (msg.type === 'stream_delta') {
         setState((prev) => {
           if (!prev) return prev;
@@ -157,6 +177,42 @@ export const App: React.FC = () => {
     return () => window.removeEventListener('message', onMessage);
   }, []);
 
+  // Global drag-and-drop support for files & images (especially useful in Standalone App)
+  useEffect(() => {
+    let dragDepth = 0;
+    const onDragEnter = (e: DragEvent) => {
+      if (e.dataTransfer?.types?.includes('Files')) {
+        dragDepth += 1;
+        setIsDragOver(true);
+      }
+    };
+    const onDragOver = (e: DragEvent) => {
+      if (e.dataTransfer?.types?.includes('Files')) {
+        e.preventDefault();
+      }
+    };
+    const onDragLeave = () => {
+      dragDepth = Math.max(0, dragDepth - 1);
+      if (dragDepth === 0) setIsDragOver(false);
+    };
+    const onDrop = (e: DragEvent) => {
+      dragDepth = 0;
+      setIsDragOver(false);
+      if (e.defaultPrevented) return;
+      handleImageTransfer(e, showSpawnPanel ? 'dispatch' : 'composer');
+    };
+    window.addEventListener('dragenter', onDragEnter);
+    window.addEventListener('dragover', onDragOver);
+    window.addEventListener('dragleave', onDragLeave);
+    window.addEventListener('drop', onDrop);
+    return () => {
+      window.removeEventListener('dragenter', onDragEnter);
+      window.removeEventListener('dragover', onDragOver);
+      window.removeEventListener('dragleave', onDragLeave);
+      window.removeEventListener('drop', onDrop);
+    };
+  }, [showSpawnPanel]);
+
   useEffect(() => {
     if (!toast) return;
     const timer = setTimeout(() => setToast(null), 4000);
@@ -215,14 +271,82 @@ export const App: React.FC = () => {
   };
 
   if (!state) {
+    const needsStandaloneFolder =
+      standaloneWorkspace?.isStandalone &&
+      !standaloneWorkspace.workspaceRoot &&
+      remoteState?.activeTarget.mode !== 'remote';
     return (
       <div className="dh-empty vx-splash">
-        <VexilLogo size={32} className="vx-ico-accent vx-pulse-ico" />
+        <VexilLogo size={36} className="vx-ico-accent vx-pulse-ico" />
         <div className="vx-empty-title">
-          {remoteState?.activeTarget.mode === 'remote'
-            ? `Connecting to ${remoteState.activeTarget.hostname}…`
-            : 'Starting Vexil…'}
+          {needsStandaloneFolder
+            ? 'Open a Workspace Folder'
+            : remoteState?.activeTarget.mode === 'remote'
+              ? `Connecting to ${remoteState.activeTarget.hostname}…`
+              : 'Starting Vexil…'}
         </div>
+        {needsStandaloneFolder && (
+          <div className="vx-standalone-splash-card">
+            <p style={{ margin: 0, fontSize: 12, color: 'var(--dh-muted)', textAlign: 'center' }}>
+              Pick a local project folder to run Vexil standalone, or connect to another PC on your network.
+            </p>
+            <div style={{ display: 'flex', gap: 8, justifyContent: 'center', flexWrap: 'wrap' }}>
+              <button
+                type="button"
+                className="dh-btn dh-btn-primary"
+                onClick={() =>
+                  postToHost({ type: 'standalone_pick_workspace_folder', mode: 'switch' })
+                }
+              >
+                <WorkspaceIcon size={13} />
+                <span>Choose Workspace Folder…</span>
+              </button>
+            </div>
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                const trimmed = splashPathInput.trim();
+                if (!trimmed) return;
+                postToHost({ type: 'standalone_set_workspace', workspaceRoot: trimmed });
+                setSplashPathInput('');
+              }}
+              className="vx-host-pair-row"
+            >
+              <input
+                type="text"
+                className="dh-input"
+                placeholder="Or paste folder path (e.g. D:\git\MyProject)…"
+                value={splashPathInput}
+                onChange={(e) => setSplashPathInput(e.target.value)}
+              />
+              <button type="submit" className="dh-btn" disabled={!splashPathInput.trim()}>
+                Open
+              </button>
+            </form>
+            {standaloneWorkspace.recentWorkspaces.length > 0 && (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 5, width: '100%' }}>
+                <div className="vx-host-section-label">Recent Workspaces</div>
+                {standaloneWorkspace.recentWorkspaces.slice(0, 6).map((recent) => (
+                  <button
+                    key={recent}
+                    type="button"
+                    className="dh-btn"
+                    style={{ justifyContent: 'flex-start', textAlign: 'left', overflow: 'hidden' }}
+                    onClick={() =>
+                      postToHost({ type: 'standalone_set_workspace', workspaceRoot: recent })
+                    }
+                    title={recent}
+                  >
+                    <WorkspaceIcon size={12} />
+                    <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                      {recent}
+                    </span>
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
         {remoteState?.activeTarget.error && (
           <div style={{ fontSize: 12, color: 'var(--dh-warn)', maxWidth: 420, textAlign: 'center' }}>
             {remoteState.activeTarget.error}
@@ -425,8 +549,97 @@ export const App: React.FC = () => {
             <VexilLogo size={18} className="vx-brand-logo" />
             <span className="vx-brand-name">Vexil</span>
           </div>
+          <WorkspaceBar workspace={standaloneWorkspace} />
           <HostSwitcher remoteState={remoteState} />
           <UsageHud quotas={state.quotas} displayMode={state.usageDisplayMode} />
+          {state.vexilUpdateStatus &&
+            ((state.vexilUpdateStatus.state === 'update_available' &&
+              state.vexilUpdateStatus.latestVersion &&
+              state.vexilUpdateStatus.latestVersion !== state.vexilUpdateStatus.dismissedVersion) ||
+              state.vexilUpdateStatus.state === 'downloading' ||
+              state.vexilUpdateStatus.state === 'installing') && (
+              <div className="vx-update-pill-wrap">
+                <button
+                  type="button"
+                  className="vx-update-pill"
+                  onClick={() => setShowUpdatePopover((v) => !v)}
+                  title={`Vexil v${state.vexilUpdateStatus.latestVersion} available — click to update`}
+                >
+                  {state.vexilUpdateStatus.state === 'downloading' ? (
+                    <>
+                      <SpinnerIcon size={11} />
+                      <span>Downloading {state.vexilUpdateStatus.downloadProgressPercent ?? 0}%</span>
+                    </>
+                  ) : state.vexilUpdateStatus.state === 'installing' ? (
+                    <>
+                      <SpinnerIcon size={11} />
+                      <span>Updating…</span>
+                    </>
+                  ) : (
+                    <>
+                      <span className="vx-update-dot" />
+                      <span>Update v{state.vexilUpdateStatus.latestVersion}</span>
+                    </>
+                  )}
+                </button>
+                {showUpdatePopover && state.vexilUpdateStatus.state === 'update_available' && (
+                  <div className="vx-update-popover">
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+                      <strong>Vexil v{state.vexilUpdateStatus.latestVersion} Ready</strong>
+                      <button
+                        type="button"
+                        className="dh-btn dh-btn-ghost"
+                        onClick={() => setShowUpdatePopover(false)}
+                        aria-label="Close"
+                      >
+                        <XIcon size={12} />
+                      </button>
+                    </div>
+                    <div style={{ fontSize: 11, color: 'var(--dh-muted)' }}>
+                      Current: v{state.vexilUpdateStatus.currentVersion} · Hot Update checkpoints &amp;
+                      resumes active agents automatically.
+                    </div>
+                    <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginTop: 4 }}>
+                      <button
+                        type="button"
+                        className="dh-btn dh-btn-primary"
+                        onClick={() => {
+                          setShowUpdatePopover(false);
+                          postToHost({ type: 'install_vexil_update', strategy: 'handoff' });
+                        }}
+                      >
+                        Hot Update Now
+                      </button>
+                      <button
+                        type="button"
+                        className="dh-btn"
+                        onClick={() => {
+                          setShowUpdatePopover(false);
+                          postToHost({ type: 'install_vexil_update', strategy: 'wait' });
+                        }}
+                      >
+                        When Idle
+                      </button>
+                      <button
+                        type="button"
+                        className="dh-btn"
+                        onClick={() => {
+                          setShowUpdatePopover(false);
+                          if (state.vexilUpdateStatus?.latestVersion) {
+                            postToHost({
+                              type: 'dismiss_vexil_update',
+                              version: state.vexilUpdateStatus.latestVersion,
+                            });
+                          }
+                        }}
+                      >
+                        Dismiss
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
         </div>
 
         <nav className="dh-nav-row" aria-label="Main navigation">
@@ -521,6 +734,10 @@ export const App: React.FC = () => {
           usageDisplayMode={state.usageDisplayMode}
           showHiddenModels={state.showHiddenModels}
           localNetwork={remoteState?.localNetwork}
+          clusterConfig={state.clusterConfig}
+          clusterNodes={state.clusterNodes}
+          vexilUpdateConfig={state.vexilUpdateConfig}
+          vexilUpdateStatus={state.vexilUpdateStatus}
         />
       ) : activeView === 'memory' ? (
         <div className="dh-page-scroll">
@@ -1357,6 +1574,7 @@ export const App: React.FC = () => {
                   models={visibleModels}
                   quotas={state.quotas}
                   presets={state.presets}
+                  clusterNodes={state.clusterNodes}
                   attachments={dispatchAttachments}
                   onRemoveAttachment={(id) =>
                     setDispatchAttachments((prev) => prev.filter((a) => a.id !== id))
@@ -1381,6 +1599,17 @@ export const App: React.FC = () => {
           </aside>
         </div>
       )}
+
+      {isDragOver && (
+        <div className="vx-drop-overlay">
+          <div className="vx-drop-overlay-card">
+            <strong>Drop files or images to attach</strong>
+            <span>Files and screenshots are added directly to your prompt.</span>
+          </div>
+        </div>
+      )}
+
+      <DiffViewerModal diff={diffModal} onClose={() => setDiffModal(null)} />
 
       {toast && <div className={`dh-toast ${toast.level}`}>{toast.message}</div>}
     </div>

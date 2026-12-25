@@ -32,7 +32,11 @@ function emptyInputTool(name: string, description: string) {
 const ORCHESTRATION_TOOLS = [
   emptyInputTool(
     'list_available_models',
-    'Check delegation.candidates and open slots before spawning. Match roles to model descriptions, saved role hints, allowed efforts and permissions, and live 5h/weekly quotas. Equally suitable alternatives to the coordinator provider come first.',
+    'Check delegation.candidates, open slots, and available multi-PC cluster nodes before spawning. Match roles to model descriptions, saved role hints, allowed efforts and permissions, and live 5h/weekly quotas. Equally suitable alternatives to the coordinator provider come first.',
+  ),
+  emptyInputTool(
+    'list_cluster_nodes',
+    'List all local and paired network PCs running Vexil that can execute subagents in parallel under this main coordinator, including their OS, active worker load, available providers/quotas, and mapped workspaces.',
   ),
   {
     name: 'spawn_subagent',
@@ -59,6 +63,16 @@ const ORCHESTRATION_TOOLS = [
         },
         workspaceMode: { type: 'string', enum: ['shared', 'worktree'], default: 'shared' },
         cwd: { type: 'string', description: 'Optional working directory override' },
+        targetHost: {
+          type: 'string',
+          description:
+            'Optional machine to run this subagent on: "local" (default), "auto" (spread parallel work across least-loaded paired PCs in the Vexil cluster), or a specific remote PC hostname or hostId from list_cluster_nodes.',
+        },
+        targetWorkspaceRoot: {
+          type: 'string',
+          description:
+            'Optional explicit workspace directory path on the target remote machine (when omitted, Vexil auto-matches a mapped or same-named workspace on that PC).',
+        },
         attachments: {
           type: 'array',
           description: 'Optional workspace files, external files, or image paths to forward to the subagent',

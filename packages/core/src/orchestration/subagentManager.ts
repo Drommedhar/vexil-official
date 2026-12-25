@@ -11,6 +11,7 @@ import {
   resolveValidEffort,
   type ApprovalRequest,
   type AttachmentRef,
+  type ClusterNodeInfo,
   type EffortLevel,
   type LiveUpdateMode,
   type LiveUpdateRecord,
@@ -39,6 +40,7 @@ import {
   pickFallbackModel,
 } from './usageCapRecovery.js';
 import type { WorktreeManager } from './worktreeManager.js';
+import type { ClusterExecutor, RemoteClusterRunHandle } from './clusterTypes.js';
 
 export interface McpBridgeConnectionInfo {
   scriptPath: string;
@@ -60,6 +62,7 @@ export interface SubagentManagerOptions {
   memoryManager: SharedMemoryManager;
   worktreeManager: WorktreeManager;
   defaultCwd: string;
+  clusterExecutor?: ClusterExecutor;
   getMcpBridgeInfo?: () => McpBridgeConnectionInfo | undefined;
   getPolicy?: () => OrchestratorPolicy;
   getPresets?: () => SubagentPreset[];
@@ -69,6 +72,7 @@ export interface SubagentManagerOptions {
   onSubagentQuestion?: (question: PendingSubagentQuestion, wokeWaiter: boolean) => void;
   onSubagentTerminal?: (run: SubagentRun) => void;
   onBeforeChildSpawn?: (parentRunId: string) => void;
+  onSubagentQuotaBlocked?: (info: { provider: ProviderId; model: string; reason: string }) => void;
   onNotice?: (message: string) => void;
   quotaPollIntervalMs?: number;
 }
@@ -114,6 +118,7 @@ interface PendingPeerRequestEntry {
 export class SubagentManager {
   private readonly runs = new Map<string, SubagentRun>();
   private readonly handles = new Map<string, LiveRunHandle>();
+  private readonly remoteHandles = new Map<string, RemoteClusterRunHandle>();
   private readonly completionPromises = new Map<string, Promise<SubagentRun>>();
   private readonly pendingApprovals = new Map<string, PendingApprovalEntry>();
   private readonly pendingUserQuestions = new Map<string, PendingUserQuestionEntry>();
@@ -151,6 +156,46 @@ export class SubagentManager {
 
   getRun(runId: string): SubagentRun | undefined {
     return this.runs.get(runId);
+  }
+
+  getClusterNodes(): ClusterNodeInfo[] {
+    return this.options.clusterExecutor?.listNodes() ?? [];
+  }
+
+  getRemoteHandle(runId: string): RemoteClusterRunHandle | undefined {
+    return this.remoteHandles.get(runId);
+  }
+
+  async getWorktreeDiffForRun(runId: string): Promise<{ diff: string; isRemote: boolean; hostname?: string }> {
+    const remote = this.remoteHandles.get(runId);
+    if (remote) {
+      const diff = await remote.getDiff();
+      return { diff, isRemote: true, hostname: remote.hostname };
+    }
+    const run = this.runs.get(runId);
+    if (!run?.worktreePath) {
+      throw new Error('This subagent does not have an isolated worktree.');
+    }
+    const diff = await this.options.worktreeManager.getDiff(run.worktreePath);
+    return { diff, isRemote: false };
+  }
+
+  async applyWorktreeForRun(
+    runId: string,
+    destination: 'local' | 'remote' = 'local',
+  ): Promise<{ appliedFiles: string[]; destination: 'local' | 'remote'; hostname?: string }> {
+    const remote = this.remoteHandles.get(runId);
+    if (remote) {
+      if (destination === 'remote') {
+        const res = await remote.applyOnRemote();
+        return { appliedFiles: res.appliedFiles, destination: 'remote', hostname: remote.hostname };
+      }
+      const bundle = await remote.exportPatchBundle();
+      const res = await this.options.worktreeManager.applyPatchBundle(this.options.defaultCwd, bundle);
+      return { appliedFiles: res.appliedFiles, destination: 'local', hostname: remote.hostname };
+    }
+    const res = await this.options.worktreeManager.applyToMainWorkspace(runId);
+    return { appliedFiles: res.appliedFiles, destination: 'local' };
   }
 
   setRunTurnMessageId(runId: string, turnMessageId: string): void {
@@ -625,7 +670,12 @@ export class SubagentManager {
 
   async spawnSubagent(
     req: SpawnSubagentRequest,
-    extra?: { isOrchestrator?: boolean; resumeSessionId?: string; enforcePolicy?: boolean },
+    extra?: {
+      isOrchestrator?: boolean;
+      resumeSessionId?: string;
+      enforcePolicy?: boolean;
+      existingWorktreePath?: string;
+    },
   ): Promise<SubagentRun> {
     const state = this.options.quotaAggregator.getState();
     const policy = this.options.getPolicy?.() ?? DEFAULT_ORCHESTRATOR_POLICY;
@@ -635,6 +685,17 @@ export class SubagentManager {
       this.options.onBeforeChildSpawn?.(req.parentRunId);
     }
     const parentRun = req.parentRunId ? this.runs.get(req.parentRunId) : undefined;
+
+    // Multi-PC Cluster Routing: if a remote paired node is selected for this subagent,
+    // dispatch execution onto that network PC while keeping full visibility & control under this coordinator.
+    if (!extra?.isOrchestrator && this.options.clusterExecutor) {
+      const localActiveCount = activeWorkers(this.runs.values()).filter((r) => !r.hostId).length;
+      const remoteNode = this.options.clusterExecutor.resolveTargetNode(req, localActiveCount);
+      if (remoteNode && !remoteNode.isLocal) {
+        return this.spawnRemoteClusterSubagent(remoteNode, req, parentRun, policy, extra);
+      }
+    }
+
     const orchestratorTarget = extra?.isOrchestrator
       ? undefined
       : parentRun?.role === 'Orchestrator'
@@ -684,9 +745,15 @@ export class SubagentManager {
           orchestratorTarget,
         });
         if (!fallback) {
-          throw new Error(
-            `Model ${effectiveReq.provider}/${effectiveReq.model} hit usage cap (${capReason}), and no other available provider/model is free for fallback.`,
-          );
+          const msg = `Model ${effectiveReq.provider}/${effectiveReq.model} hit usage cap (${capReason}), and no other available provider/model is free for fallback.`;
+          if (!extra?.isOrchestrator) {
+            this.options.onSubagentQuotaBlocked?.({
+              provider: effectiveReq.provider,
+              model: effectiveReq.model,
+              reason: msg,
+            });
+          }
+          throw new Error(msg);
         }
         const origLabel = `${effectiveReq.provider}/${effectiveReq.model}`;
         if (fallback.model.provider !== effectiveReq.provider) {
@@ -703,9 +770,15 @@ export class SubagentManager {
       } else if (capPolicy.behavior === 'wait_for_reset') {
         preflightWaitForQuota = true;
       } else {
-        throw new Error(
-          `Model ${initialModel?.displayName ?? effectiveReq.model} is currently unavailable: ${capReason}`,
-        );
+        const msg = `Model ${initialModel?.displayName ?? effectiveReq.model} is currently unavailable: ${capReason}`;
+        if (!extra?.isOrchestrator) {
+          this.options.onSubagentQuotaBlocked?.({
+            provider: effectiveReq.provider,
+            model: effectiveReq.model,
+            reason: msg,
+          });
+        }
+        throw new Error(msg);
       }
     }
 
@@ -721,6 +794,17 @@ export class SubagentManager {
         orchestratorTarget,
       });
       if (!check.allowed && !preflightWaitForQuota) {
+        if (
+          !extra?.isOrchestrator &&
+          check.reason &&
+          /quota|exhausted|rate[\s_-]?limit|reserve|below policy floor/i.test(check.reason)
+        ) {
+          this.options.onSubagentQuotaBlocked?.({
+            provider: effectiveReq.provider,
+            model: effectiveReq.model,
+            reason: check.reason,
+          });
+        }
         throw new Error(`Orchestrator policy blocked subagent spawn: ${check.reason}`);
       }
       if (check.enforcedWorkspaceMode && check.enforcedWorkspaceMode !== effectiveReq.workspaceMode) {
@@ -741,7 +825,17 @@ export class SubagentManager {
     let effectiveCwd = baseCwd;
     let worktreePath: string | undefined;
 
-    if (effectiveReq.workspaceMode === 'worktree' && effectiveReq.permissionMode !== 'read-only') {
+    if (extra?.existingWorktreePath) {
+      const reattached = await this.options.worktreeManager.reattachWorktree(
+        runId,
+        extra.existingWorktreePath,
+        baseCwd,
+      );
+      if (reattached) {
+        effectiveCwd = reattached.worktreePath;
+        worktreePath = reattached.worktreePath;
+      }
+    } else if (effectiveReq.workspaceMode === 'worktree' && effectiveReq.permissionMode !== 'read-only') {
       const wt = await this.options.worktreeManager.createWorktree(baseCwd, runId);
       if (wt) {
         effectiveCwd = wt.worktreePath;
@@ -808,6 +902,7 @@ export class SubagentManager {
           effectiveReq.provider,
           this.runs.values(),
           effectiveReq.model,
+          this.getClusterNodes(),
         )
       : undefined;
     const roleHeader = extra?.isOrchestrator
@@ -893,6 +988,200 @@ export class SubagentManager {
 
     this.completionPromises.set(runId, completionPromise);
     return run;
+  }
+
+  private async spawnRemoteClusterSubagent(
+    node: ClusterNodeInfo,
+    req: SpawnSubagentRequest,
+    parentRun: SubagentRun | undefined,
+    policy: OrchestratorPolicy,
+    extra?: { enforcePolicy?: boolean },
+  ): Promise<SubagentRun> {
+    if (extra?.enforcePolicy && !policy.allowSubagents) {
+      throw new Error('Orchestrator policy blocked subagent spawn: subagents are disabled.');
+    }
+    const perm: PermissionMode = req.permissionMode ?? 'read-only';
+    if (extra?.enforcePolicy && !policy.allowedPermissionModes.includes(perm)) {
+      throw new Error(`Orchestrator policy blocked permissionMode "${perm}".`);
+    }
+    const enforcedWorkspaceMode =
+      extra?.enforcePolicy && policy.requireWorktreeForWrites && perm !== 'read-only'
+        ? 'worktree'
+        : (req.workspaceMode ?? 'shared');
+
+    const runId = `run-${Date.now().toString(36)}-${crypto.randomBytes(3).toString('hex')}`;
+    const targetWorkspaceRoot = req.targetWorkspaceRoot || node.mappedWorkspaceRoot;
+
+    const run: SubagentRun = {
+      id: runId,
+      parentRunId: req.parentRunId,
+      conversationId: req.conversationId ?? parentRun?.conversationId,
+      turnMessageId:
+        parentRun?.role === 'Orchestrator'
+          ? (parentRun.turnMessageId ?? req.turnMessageId)
+          : req.turnMessageId,
+      role: req.role,
+      provider: req.provider,
+      model: req.model,
+      effort: req.effort ?? 'default',
+      permissionMode: perm,
+      workspaceMode: enforcedWorkspaceMode,
+      cwd: targetWorkspaceRoot ?? this.options.defaultCwd,
+      hostId: node.hostId,
+      hostname: node.hostname,
+      hostPlatform: node.platform,
+      remoteWorkspaceRoot: targetWorkspaceRoot,
+      status: 'running',
+      prompt: req.prompt,
+      attachments: req.attachments,
+      startedAt: new Date().toISOString(),
+      outputText: '',
+      thoughtsText: '',
+      latestStep: `Dispatching to ${node.hostname}…`,
+      toolCalls: [],
+      updates: [],
+      todos: (req.todos ?? []).map((item, idx) => ({
+        id: item.id || `todo-${idx + 1}`,
+        text: item.text.trim(),
+        status: item.status ?? 'pending',
+      })),
+    };
+
+    this.runs.set(runId, run);
+    this.emit();
+
+    let resolveTerminal!: (r: SubagentRun) => void;
+    let settled = false;
+    const completionPromise = new Promise<SubagentRun>((resolve) => {
+      resolveTerminal = (finalRun) => {
+        if (settled) return;
+        settled = true;
+        resolve(finalRun);
+      };
+    });
+    this.completionPromises.set(runId, completionPromise);
+
+    const effectiveReq: SpawnSubagentRequest = {
+      ...req,
+      permissionMode: perm,
+      workspaceMode: enforcedWorkspaceMode,
+      targetHost: node.hostId,
+      targetWorkspaceRoot,
+    };
+
+    try {
+      const handle = await this.options.clusterExecutor!.spawnRemoteSubagent(
+        node,
+        runId,
+        effectiveReq,
+        {
+          onRunUpdate: (patch) => {
+            if (patch.status !== undefined) run.status = patch.status;
+            if (patch.provider !== undefined) run.provider = patch.provider;
+            if (patch.model !== undefined) run.model = patch.model;
+            if (patch.effort !== undefined) run.effort = patch.effort;
+            if (patch.outputText !== undefined) run.outputText = patch.outputText;
+            if (patch.thoughtsText !== undefined) run.thoughtsText = patch.thoughtsText;
+            if (patch.latestStep !== undefined) run.latestStep = patch.latestStep;
+            if (patch.lastActivityKind !== undefined) run.lastActivityKind = patch.lastActivityKind;
+            if (patch.thoughtsUpdatedAt !== undefined) run.thoughtsUpdatedAt = patch.thoughtsUpdatedAt;
+            if (patch.toolCalls !== undefined) run.toolCalls = patch.toolCalls;
+            if (patch.todos !== undefined) run.todos = patch.todos;
+            if (patch.changedFiles !== undefined) run.changedFiles = patch.changedFiles;
+            if (patch.worktreePath !== undefined) run.worktreePath = patch.worktreePath;
+            if (patch.cwd !== undefined) run.cwd = patch.cwd;
+            if (patch.fallbackNotice !== undefined) run.fallbackNotice = patch.fallbackNotice;
+            if (patch.error !== undefined) run.error = patch.error;
+            this.emit();
+          },
+          onStreamDelta: (kind, delta, latestStep) => {
+            if (kind === 'text') {
+              run.outputText += delta;
+            } else {
+              run.thoughtsText += delta;
+            }
+            if (delta.trim().length > 0) {
+              run.lastActivityKind = kind;
+              if (kind === 'thought') {
+                run.thoughtsUpdatedAt = new Date().toISOString();
+              }
+            }
+            if (latestStep) run.latestStep = latestStep;
+            if (this.options.onStreamDelta) {
+              this.options.onStreamDelta({
+                runId,
+                isOrchestrator: false,
+                kind,
+                delta,
+                latestStep,
+              });
+            } else {
+              this.emit();
+            }
+          },
+          onApprovalRequest: (approval, respond) => {
+            run.status = 'waiting_approval';
+            run.latestStep = `⚠ [${node.hostname}] Waiting approval: ${approval.summary.slice(0, 70)}`;
+            this.pendingApprovals.set(approval.id, {
+              request: { ...approval, runId },
+              respond,
+            });
+            this.emit();
+          },
+          onSubagentQuestion: (question, deliverAnswer) => {
+            void this.askCoordinator({
+              runId,
+              question: `[From ${node.hostname}] ${question.question}`,
+              context: question.context,
+              options: question.options,
+            })
+              .then((res) => deliverAnswer(res.answer, res.answeredBy))
+              .catch(() => {});
+          },
+          onTerminal: (finalPatch) => {
+            if (finalPatch.outputText !== undefined) run.outputText = finalPatch.outputText;
+            if (finalPatch.thoughtsText !== undefined) run.thoughtsText = finalPatch.thoughtsText;
+            if (finalPatch.toolCalls !== undefined) run.toolCalls = finalPatch.toolCalls;
+            if (finalPatch.todos !== undefined) run.todos = finalPatch.todos;
+            if (finalPatch.changedFiles !== undefined) run.changedFiles = finalPatch.changedFiles;
+            if (finalPatch.worktreePath !== undefined) run.worktreePath = finalPatch.worktreePath;
+            if (finalPatch.error !== undefined) run.error = finalPatch.error;
+            run.status = finalPatch.status;
+            run.finishedAt = finalPatch.finishedAt ?? new Date().toISOString();
+            run.latestStep =
+              finalPatch.latestStep ??
+              (run.status === 'completed'
+                ? `Completed on ${node.hostname}`
+                : run.status === 'cancelled'
+                  ? `Cancelled on ${node.hostname}`
+                  : `Failed on ${node.hostname}`);
+            this.markPendingUpdatesAcknowledged(run);
+            this.notifyRunTerminal(run);
+            this.emit();
+            resolveTerminal(run);
+          },
+        },
+      );
+
+      run.remoteRunId = handle.remoteRunId;
+      if (handle.remoteWorkspaceRoot) {
+        run.remoteWorkspaceRoot = handle.remoteWorkspaceRoot;
+        run.cwd = handle.remoteWorkspaceRoot;
+      }
+      this.remoteHandles.set(runId, handle);
+      this.emit();
+      return run;
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : String(err);
+      run.status = 'failed';
+      run.error = `Remote spawn on ${node.hostname} failed: ${message}`;
+      run.latestStep = `✕ ${node.hostname}: ${message.slice(0, 80)}`;
+      run.finishedAt = new Date().toISOString();
+      this.notifyRunTerminal(run);
+      this.emit();
+      resolveTerminal(run);
+      throw err;
+    }
   }
 
   private async executeRunLifecycle(ctx: {
@@ -1143,6 +1432,7 @@ export class SubagentManager {
         run.error = `Timed out waiting ${maxWaitMinutes}m for ${run.provider} quota reset.`;
         run.latestStep = `✕ Timed out waiting for ${run.provider} quota`;
         run.finishedAt = new Date().toISOString();
+        this.notifyRunTerminal(run);
         this.emit();
         return false;
       }
@@ -1274,6 +1564,34 @@ export class SubagentManager {
 
     const attBlock = formatAttachmentsBlock(params.attachments);
     const fullUpdateMessage = attBlock ? `${attBlock}\n\n${params.message}` : params.message;
+
+    // Forward live updates for remote cluster subagents directly to their worker PC
+    const remoteHandle = this.remoteHandles.get(params.runId);
+    if (remoteHandle) {
+      try {
+        const delivery = await remoteHandle.update({
+          message: fullUpdateMessage,
+          mode: params.mode,
+          newProvider: params.newProvider,
+          newModel: params.newModel,
+          newEffort: normalizedNewEffort,
+          attachments: params.attachments,
+        });
+        record.status = delivery;
+        record.deliveredAt = new Date().toISOString();
+        if (params.newProvider) run.provider = params.newProvider;
+        if (params.newModel) run.model = params.newModel;
+        if (normalizedNewEffort) run.effort = normalizedNewEffort;
+        this.emit();
+        return record;
+      } catch (err: unknown) {
+        record.status = 'failed';
+        record.error = err instanceof Error ? err.message : String(err);
+        this.emit();
+        return record;
+      }
+    }
+
     const isCrossProviderSwitch = targetProvider !== run.provider;
 
     // Cross-provider switch while running or waiting_for_quota: swap provider seamlessly in-place.
@@ -1342,8 +1660,10 @@ export class SubagentManager {
     if (run.sessionId || isCrossProviderSwitch) {
       try {
         const prevLabel = `${run.provider}/${run.model}`;
+        this.reportedTerminalRunIds.delete(run.id);
         run.status = 'running';
         run.finishedAt = undefined;
+        run.error = undefined;
         run.provider = targetProvider;
         run.model = targetModel;
         if (normalizedNewEffort) run.effort = normalizedNewEffort;
@@ -1396,25 +1716,53 @@ export class SubagentManager {
         record.deliveredAt = new Date().toISOString();
         this.emit();
 
-        const completionPromise = resumedHandle.waitForCompletion().then(async (res) => {
-          run.status = 'completed';
-          run.finishedAt = new Date().toISOString();
-          if (res.sessionId) run.sessionId = res.sessionId;
-          if (run.worktreePath) {
-            run.changedFiles = await this.options.worktreeManager.getChangedFiles(run.worktreePath);
-          }
-          this.markPendingUpdatesAcknowledged(run);
-          this.handles.delete(run.id);
-          this.notifyRunTerminal(run);
-          this.emit();
-          return run;
-        });
+        const completionPromise = resumedHandle
+          .waitForCompletion()
+          .then(async (res) => {
+            if (run.status === 'cancelled') {
+              this.handles.delete(run.id);
+              return run;
+            }
+            if (res.sessionId) run.sessionId = res.sessionId;
+            if (res.outputText && !run.outputText.endsWith(res.outputText)) {
+              run.outputText = run.outputText
+                ? `${run.outputText}\n${res.outputText}`
+                : res.outputText;
+            }
+            run.status = 'completed';
+            run.latestStep = 'Completed';
+            run.finishedAt = new Date().toISOString();
+            if (run.worktreePath) {
+              run.changedFiles = await this.options.worktreeManager.getChangedFiles(run.worktreePath);
+            }
+            this.markPendingUpdatesAcknowledged(run);
+            this.handles.delete(run.id);
+            this.notifyRunTerminal(run);
+            this.emit();
+            return run;
+          })
+          .catch((err: unknown) => {
+            this.handles.delete(run.id);
+            if (run.status !== 'cancelled') {
+              const errMessage = err instanceof Error ? err.message : String(err);
+              run.status = 'failed';
+              run.error = errMessage;
+              run.latestStep = `✕ ${errMessage.slice(0, 90)}`;
+              run.finishedAt = new Date().toISOString();
+              this.notifyRunTerminal(run);
+              this.emit();
+            }
+            return run;
+          });
         this.completionPromises.set(run.id, completionPromise);
         return record;
       } catch (err: unknown) {
         record.status = 'failed';
         record.error = err instanceof Error ? err.message : String(err);
         run.status = 'failed';
+        run.error = record.error;
+        run.finishedAt = new Date().toISOString();
+        this.notifyRunTerminal(run);
         this.emit();
         return record;
       }
@@ -1510,6 +1858,8 @@ export class SubagentManager {
           provider: r.provider,
           model: r.model,
           effort: r.effort,
+          hostId: r.hostId,
+          hostname: r.hostname,
           status: r.status,
           outputText: r.outputText,
           changedFiles: r.changedFiles,
@@ -1666,20 +2016,31 @@ export class SubagentManager {
         uq.reject(new Error('Run was cancelled'));
       }
     }
+    const shouldMarkCancelled = Boolean(
+      run &&
+        (run.status === 'running' ||
+          run.status === 'waiting_approval' ||
+          run.status === 'waiting_for_quota'),
+    );
+    if (shouldMarkCancelled && run) {
+      run.status = 'cancelled';
+      run.latestStep = 'Cancelled';
+      run.finishedAt = new Date().toISOString();
+    }
     const handle = this.handles.get(runId);
     if (handle) {
       await handle.cancel();
       this.handles.delete(runId);
     }
-    if (
-      run &&
-      (run.status === 'running' ||
-        run.status === 'waiting_approval' ||
-        run.status === 'waiting_for_quota')
-    ) {
-      run.status = 'cancelled';
-      run.latestStep = 'Cancelled';
-      run.finishedAt = new Date().toISOString();
+    const remoteHandle = this.remoteHandles.get(runId);
+    if (remoteHandle) {
+      try {
+        await remoteHandle.cancel();
+      } catch {
+        // Ignore remote cancel network errors during local cancellation.
+      }
+    }
+    if (shouldMarkCancelled && run) {
       this.notifyRunTerminal(run);
       this.emit();
     }
@@ -1826,8 +2187,9 @@ export class SubagentManager {
       });
     }
     this.pendingPeerRequests.clear();
-    const ids = Array.from(this.handles.keys());
+    const ids = Array.from(new Set([...this.handles.keys(), ...this.remoteHandles.keys()]));
     await Promise.all(ids.map((id) => this.cancelSubagent(id)));
+    this.remoteHandles.clear();
     this.pendingApprovals.clear();
   }
 

@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import type { HelperOptions, HelperEvent } from './transport.js';
+import { workspaceHash } from './transport.js';
 import {
   collectWorkspaceFiles,
   filterAndRankWorkspaceFiles,
@@ -16,6 +17,7 @@ import {
   DEFAULT_USAGE_CAP_POLICY,
   LmStudioConfigSchema,
   PROVIDER_DISPLAY_NAMES,
+  formatDurationUntil,
   formatToolCallDisplay,
   resolveValidEffort,
   type AttachmentRef,
@@ -23,8 +25,11 @@ import {
   type ChatConversationMeta,
   type ChatMessage,
   type CliProviderId,
+  type ClusterNodeProviderSummary,
   type EffortLevel,
   type HarnessStateSnapshot,
+  type LiveUpdateMode,
+  type LiveUpdateRecord,
   type LmStudioConfig,
   type LmStudioModelInfo,
   type MemoryEntryMeta,
@@ -34,6 +39,7 @@ import {
   type PermissionMode,
   type ProviderId,
   type QueuedChatMessage,
+  type SpawnSubagentRequest,
   type SubagentPreset,
   type SubagentRun,
   type UsageCapPolicy,
@@ -52,15 +58,24 @@ import {
   QuotaAggregator,
   SharedMemoryManager,
   SubagentManager,
+  VexilSelfUpdater,
   WorktreeManager,
   atomicWriteFile,
   buildOrchestratorReserveWarning,
   buildPriorHistoryContext,
+  delegationOptions,
   isAgyNoEffortModel,
+  isRateLimitErrorMessage,
   refreshConversationMeta,
   type AggregatedProviderState,
+  type PatchBundle,
   type ProviderAdapter,
 } from '@drommedhar/core';
+import { ClusterManager, type InlineClusterAttachment } from './clusterManager.js';
+
+declare const __VEXIL_VERSION__: string | undefined;
+const VEXIL_RUNTIME_VERSION =
+  typeof __VEXIL_VERSION__ === 'string' ? __VEXIL_VERSION__ : '0.1.29';
 
 const PRESETS_STORAGE_KEY = 'vexil.presets.v1';
 const ORCH_CONFIG_STORAGE_KEY = 'vexil.orchestratorConfig.v1';
@@ -108,12 +123,24 @@ export class HarnessSession {
   private readonly lmStudioAdapter: LmStudioAdapter;
   private readonly lmStudioConfigFile: string;
   private readonly cliUpdateManager: CliUpdateManager;
+  private readonly vexilUpdater: VexilSelfUpdater;
   private readonly adapters: Record<ProviderId, ProviderAdapter>;
   private lmStudioCatalog: LmStudioModelInfo[] = [];
   private readonly quotaAggregator: QuotaAggregator;
   private readonly memoryManager: SharedMemoryManager;
   private readonly worktreeManager = new WorktreeManager();
+  private readonly clusterManager: ClusterManager;
   private readonly subagentManager: SubagentManager;
+  private readonly clusterWorkerListeners = new Map<
+    string,
+    {
+      onDelta: (kind: 'text' | 'thought', delta: string, latestStep?: string) => void;
+      onEvent: (event: Record<string, unknown>) => void;
+      seenApprovalIds: Set<string>;
+      seenQuestionIds: Set<string>;
+      terminalEmitted: boolean;
+    }
+  >();
   private readonly controlBridge: ControlBridgeServer;
   private readonly conversationStore: ConversationStore;
 
@@ -170,6 +197,16 @@ export class HarnessSession {
     | undefined;
   private subagentWakeTimer: NodeJS.Timeout | undefined;
   private pendingWakeSubagentIds = new Set<string>();
+  private pendingQuotaRecovery:
+    | {
+        conversationId: string;
+        armedAt: string;
+        reason: string;
+        earliestResetIso?: string;
+        probedAfterResetIso?: string;
+      }
+    | undefined;
+  private quotaRecoveryWakeInFlight = false;
   private cleanStopState: HarnessStateSnapshot['cleanStopState'];
   private cleanStopAborted = false;
   private bridgeConnection: { url: string; token: string } | undefined;
@@ -255,6 +292,17 @@ export class HarnessSession {
       },
     });
 
+    this.vexilUpdater = new VexilSelfUpdater({
+      storageDir,
+      currentVersion: VEXIL_RUNTIME_VERSION,
+      onChange: () => {
+        this.pushState();
+      },
+      onNotice: (level, message) => {
+        this.toast(level, message);
+      },
+    });
+
     this.quotaAggregator = new QuotaAggregator(this.adapters, {
       burnHistoryFilePath: path.join(storageDir, 'quota-burn-history.json'),
       getActiveAgents: () =>
@@ -279,12 +327,34 @@ export class HarnessSession {
     this.showHiddenModels = preferences.showHiddenModels ?? false;
     this.presets = preferences.presets ?? [...DEFAULT_PRESETS];
 
+    this.clusterManager = new ClusterManager({
+      storageDir,
+      workspaceRoot: this.workspaceRoot,
+      disableDiscovery: Boolean(process.env.VITEST),
+      getLocalCapabilities: () => this.getClusterCapabilities(),
+      onChange: () => {
+        this.pushState();
+      },
+    });
+
+    this.vexilUpdater = new VexilSelfUpdater({
+      storageDir,
+      currentVersion: VEXIL_RUNTIME_VERSION,
+      onChange: () => {
+        this.pushState();
+      },
+      onNotice: (level, message) => {
+        this.toast(level, message);
+      },
+    });
+
     this.subagentManager = new SubagentManager({
       adapters: this.adapters,
       quotaAggregator: this.quotaAggregator,
       memoryManager: this.memoryManager,
       worktreeManager: this.worktreeManager,
       defaultCwd: this.workspaceRoot,
+      clusterExecutor: this.clusterManager,
       getPolicy: () => this.orchestratorPolicy,
       getPresets: () => this.presets,
       getUsageCapPolicy: () => this.usageCapPolicy,
@@ -320,6 +390,9 @@ export class HarnessSession {
           }
         }
       },
+      onSubagentQuotaBlocked: ({ reason }) => {
+        this.armQuotaRecovery(reason);
+      },
       onNotice: (message) => {
         this.toast('info', message);
       },
@@ -342,6 +415,9 @@ export class HarnessSession {
       onMemoryChanged: () => {
         void this.reloadMemoryEntries();
       },
+      onNoSubagentModelsAvailable: (reason) => {
+        this.armQuotaRecovery(reason);
+      },
     });
 
     this.orchestratorConfig = preferences.orchestratorConfig ?? {
@@ -354,10 +430,12 @@ export class HarnessSession {
     this.quotaAggregator.onUpdate((state) => {
       this.syncOrchestratorModelFallback();
       this.checkActiveOrchestratorReserve(state);
+      this.checkQuotaRecoveryWake(state);
       this.pushState();
     });
     this.subagentManager.onChange(() => {
       this.syncActiveOrchestratorMessage();
+      this.syncClusterWorkerWatchers();
       this.pushState();
     });
   }
@@ -368,8 +446,14 @@ export class HarnessSession {
       this.memoryManager.ensureInitialized(),
       this.quotaAggregator.initialize(),
       this.cliUpdateManager.initialize(),
+      this.vexilUpdater.initialize(),
     ]);
     this.bridgeConnection = await this.controlBridge.start();
+    if (process.env.VEXIL_DISABLE_NETWORK !== '1' && !process.env.VITEST) {
+      void this.clusterManager.start().catch((err) => {
+        console.warn('[vexil] ClusterManager failed to start:', err);
+      });
+    }
 
     this.conversationList = await this.conversationStore.list();
     const latestMeta = this.conversationList[0];
@@ -384,10 +468,294 @@ export class HarnessSession {
     this.initialQuotaSyncDone = true;
     this.pushState();
     this.cliUpdateManager.startScheduler();
+    this.vexilUpdater.startScheduler();
 
     this.pollTimer = setInterval(() => {
-      void this.quotaAggregator.refreshAll({ allowProbe: false });
+      let allowProbe = false;
+      if (this.pendingQuotaRecovery?.earliestResetIso) {
+        const resetMs = Date.parse(this.pendingQuotaRecovery.earliestResetIso);
+        if (
+          !Number.isNaN(resetMs) &&
+          Date.now() >= resetMs &&
+          this.pendingQuotaRecovery.probedAfterResetIso !== this.pendingQuotaRecovery.earliestResetIso
+        ) {
+          this.pendingQuotaRecovery.probedAfterResetIso = this.pendingQuotaRecovery.earliestResetIso;
+          allowProbe = true;
+        }
+      }
+      void this.quotaAggregator.refreshAll({ allowProbe });
     }, Math.max(15, this.options.usagePollIntervalSeconds) * 1000);
+
+    await this.resumeFromHotUpdateHandoffIfPresent();
+  }
+
+  isWaitingForQuotaRecovery(): boolean {
+    return Boolean(
+      this.pendingQuotaRecovery &&
+        this.pendingQuotaRecovery.conversationId === this.activeConversation.meta.id &&
+        !this.manualStopRequested,
+    );
+  }
+
+  private getHandoffFilePath(): string {
+    return path.join(
+      this.options.storageDir,
+      'helpers',
+      workspaceHash(this.workspaceRoot),
+      'handoff-resume.json',
+    );
+  }
+
+  async prepareForHotUpdateHandoff(): Promise<{
+    workspace: string;
+    activeSubagents: number;
+    orchestratorBusy: boolean;
+    queuedMessages: number;
+  }> {
+    this.manualStopRequested = true;
+    this.clearPendingSubagentWake();
+
+    const activeOrchRun = this.activeOrchestratorRunId
+      ? this.subagentManager.getRun(this.activeOrchestratorRunId)
+      : undefined;
+    if (activeOrchRun?.sessionId) {
+      this.activeConversation.orchestratorSessionByProvider[activeOrchRun.provider] =
+        activeOrchRun.sessionId;
+    }
+
+    const liveSubagents = this.getLiveSubagents().filter(
+      (r) => !r.conversationId || r.conversationId === this.activeConversation.meta.id,
+    );
+
+    const waitingForQuota = Boolean(
+      this.pendingQuotaRecovery &&
+        this.pendingQuotaRecovery.conversationId === this.activeConversation.meta.id,
+    );
+    const quotaReason = this.pendingQuotaRecovery?.reason;
+
+    const handoffPayload: HotUpdateHandoffState = {
+      version: 1,
+      createdAt: new Date().toISOString(),
+      workspaceRoot: this.workspaceRoot,
+      conversationId: this.activeConversation.meta.id,
+      orchestrator:
+        this.startingTurn || Boolean(activeOrchRun)
+          ? {
+              wasBusy: true,
+              provider: activeOrchRun?.provider ?? this.orchestratorConfig.provider,
+              model: activeOrchRun?.model ?? this.orchestratorConfig.model,
+              effort: activeOrchRun?.effort ?? this.orchestratorConfig.effort,
+              permissionMode:
+                activeOrchRun?.permissionMode ?? this.orchestratorConfig.permissionMode,
+              sessionId:
+                activeOrchRun?.sessionId ??
+                this.activeConversation.orchestratorSessionByProvider[
+                  activeOrchRun?.provider ?? this.orchestratorConfig.provider
+                ],
+              partialOutput: activeOrchRun?.outputText.slice(-3000) || undefined,
+              originalPrompt: activeOrchRun?.prompt.slice(0, 2000) || undefined,
+            }
+          : { wasBusy: false },
+      activeSubagents: liveSubagents.map((r) => ({
+        previousRunId: r.id,
+        role: r.role,
+        provider: r.provider,
+        model: r.model,
+        effort: r.effort,
+        permissionMode: r.permissionMode,
+        workspaceMode: r.workspaceMode,
+        cwd: r.cwd,
+        worktreePath: r.worktreePath,
+        sessionId: r.sessionId,
+        prompt: r.prompt,
+        attachments: r.attachments,
+        todos: r.todos,
+        outputTail: r.outputText.trim().slice(-3500) || undefined,
+        hostId: r.hostId,
+        hostname: r.hostname,
+        remoteWorkspaceRoot: r.remoteWorkspaceRoot,
+        conversationId: r.conversationId,
+        turnMessageId: r.turnMessageId,
+      })),
+      queuedMessages: [...this.queuedMessages],
+      waitingForQuotaRecovery: waitingForQuota,
+      quotaRecoveryReason: quotaReason,
+    };
+
+    if (activeOrchRun) {
+      this.closeActiveOrchestratorMessage(activeOrchRun);
+    }
+    await this.persistActiveConversation();
+
+    const handoffPath = this.getHandoffFilePath();
+    await fs.mkdir(path.dirname(handoffPath), { recursive: true, mode: 0o700 });
+    await atomicWriteFile(handoffPath, JSON.stringify(handoffPayload, null, 2), { mode: 0o600 });
+
+    // Stop live child processes cleanly while keeping all Git worktrees and handoff-resume.json intact
+    await this.subagentManager.disposeAll();
+    this.activeOrchestratorRunId = undefined;
+
+    return {
+      workspace: this.workspaceRoot,
+      activeSubagents: handoffPayload.activeSubagents.length,
+      orchestratorBusy: handoffPayload.orchestrator.wasBusy,
+      queuedMessages: handoffPayload.queuedMessages.length,
+    };
+  }
+
+  private async resumeFromHotUpdateHandoffIfPresent(): Promise<void> {
+    const handoffPath = this.getHandoffFilePath();
+    let handoff: HotUpdateHandoffState | undefined;
+    try {
+      const raw = await fs.readFile(handoffPath, 'utf8');
+      handoff = JSON.parse(raw) as HotUpdateHandoffState;
+    } catch {
+      return;
+    } finally {
+      await fs.unlink(handoffPath).catch(() => {});
+    }
+
+    if (!handoff || handoff.version !== 1) return;
+    const ageMs = Date.now() - Date.parse(handoff.createdAt);
+    if (!Number.isFinite(ageMs) || ageMs > 30 * 60_000) return;
+
+    this.manualStopRequested = false;
+
+    if (handoff.conversationId && handoff.conversationId !== this.activeConversation.meta.id) {
+      const loaded = await this.conversationStore.load(handoff.conversationId);
+      if (loaded) {
+        this.activeConversation = loaded;
+      }
+    }
+
+    if (Array.isArray(handoff.queuedMessages) && handoff.queuedMessages.length > 0) {
+      this.queuedMessages = [...handoff.queuedMessages];
+    }
+
+    const resumedRuns: SubagentRun[] = [];
+    for (const saved of handoff.activeSubagents ?? []) {
+      const hasSession = Boolean(saved.sessionId);
+      const todoSummary =
+        saved.todos && saved.todos.length > 0
+          ? `\n\nCurrent checklist:\n${saved.todos.map((t, i) => `${i + 1}. [${t.status}] ${t.text}`).join('\n')}`
+          : '';
+      const resumePrompt = hasSession
+        ? `[VEXIL HOT-UPDATE RESUME]\nVexil just updated in place and handed your session back over. Your worktree (${saved.worktreePath ?? saved.cwd}), files, and checklist are completely intact. Continue seamlessly from where you left off without redoing completed work.${todoSummary}`
+        : `[VEXIL HOT-UPDATE RESUME]\nVexil just updated in place and handed your task back over. Your workspace/worktree (${saved.worktreePath ?? saved.cwd}) and files are intact. Continue from the progress below without redoing completed work.\n\nOriginal task:\n${saved.prompt}${
+            saved.outputTail ? `\n\nProgress produced before update:\n${saved.outputTail}` : ''
+          }${todoSummary}`;
+
+      try {
+        const run = await this.subagentManager.spawnSubagent(
+          {
+            role: saved.role,
+            provider: saved.provider,
+            model: saved.model,
+            effort: saved.effort,
+            prompt: resumePrompt,
+            permissionMode: saved.permissionMode,
+            workspaceMode: saved.workspaceMode,
+            cwd: saved.worktreePath ? this.workspaceRoot : saved.cwd,
+            targetHost: saved.hostId,
+            targetWorkspaceRoot: saved.remoteWorkspaceRoot,
+            conversationId: saved.conversationId ?? this.activeConversation.meta.id,
+            turnMessageId: saved.turnMessageId,
+            attachments: saved.attachments,
+            todos: saved.todos,
+          },
+          {
+            resumeSessionId: saved.sessionId,
+            existingWorktreePath: saved.worktreePath,
+            enforcePolicy: false,
+          },
+        );
+        resumedRuns.push(run);
+      } catch (err) {
+        console.warn(`[vexil-handoff] Could not resume subagent ${saved.role}:`, err);
+      }
+    }
+
+    const totalResumed = resumedRuns.length + (handoff.orchestrator?.wasBusy ? 1 : 0);
+    if (totalResumed > 0 || this.queuedMessages.length > 0) {
+      this.toast(
+        'info',
+        `Vexil updated — resumed ${resumedRuns.length} subagent(s)${
+          handoff.orchestrator?.wasBusy ? ' + Orchestrator' : ''
+        } with worktrees & queues intact.`,
+      );
+    }
+
+    if (handoff.orchestrator?.wasBusy) {
+      const orch = handoff.orchestrator;
+      if (orch.sessionId && orch.provider) {
+        this.activeConversation.orchestratorSessionByProvider[orch.provider] = orch.sessionId;
+      }
+      const resumedList =
+        resumedRuns.length > 0
+          ? `\n\nActive subagents resumed automatically in their preserved worktrees:\n${resumedRuns
+              .map(
+                (r) =>
+                  `- ${r.role} (new runId=${r.id}, ${r.provider}/${r.model}${
+                    r.worktreePath ? `, worktree=${r.worktreePath}` : ''
+                  })`,
+              )
+              .join('\n')}`
+          : '';
+      const orchResumePrompt = [
+        '[VEXIL HOT-UPDATE RESUME]',
+        'Vexil just updated to the latest version and handed this session back over to you. Your conversation history, shared memory, worktrees, and queues are intact.',
+        orch.partialOutput
+          ? `Your partial output right before the update:\n${orch.partialOutput}`
+          : '',
+        resumedList,
+        resumedRuns.length > 0
+          ? 'The subagents above are already running again. Acknowledge briefly and yield cleanly (Vexil will ping you as each subagent stops) unless immediate coordination is needed.'
+          : 'Continue seamlessly from where you left off before the update.',
+      ]
+        .filter(Boolean)
+        .join('\n\n');
+
+      const provider = orch.provider ?? this.orchestratorConfig.provider;
+      const model = orch.model ?? this.orchestratorConfig.model;
+      const effort = orch.effort ?? this.orchestratorConfig.effort;
+      const permissionMode = orch.permissionMode ?? this.orchestratorConfig.permissionMode;
+
+      void this.executeOrchestratorTurn({
+        promptText: orchResumePrompt,
+        provider,
+        model,
+        effort,
+        permissionMode,
+        recordUserMessage: false,
+      }).then((outcome) => {
+        this.drainAfterOrchestratorTurn(outcome.convIdAtStart);
+      });
+      this.pushState();
+      return;
+    }
+
+    if (handoff.waitingForQuotaRecovery) {
+      this.armQuotaRecovery(
+        handoff.quotaRecoveryReason ?? 'Restored quota-reset watcher after Vexil hot update.',
+      );
+    }
+
+    this.pushState();
+    if (resumedRuns.length === 0 && this.queuedMessages.length > 0) {
+      const next = this.queuedMessages.shift();
+      if (next) {
+        this.pushState();
+        void this.handleSendChat({
+          type: 'send_chat',
+          text: next.text,
+          provider: next.provider,
+          model: next.model,
+          effort: next.effort,
+          permissionMode: next.permissionMode,
+          attachments: next.attachments,
+        });
+      }
+    }
   }
 
   health() {
@@ -524,6 +892,34 @@ export class HarnessSession {
           );
           return;
 
+        case 'update_vexil_update_config':
+          await this.vexilUpdater.updateConfig({
+            mode: msg.mode,
+            repo: msg.repo,
+            checkIntervalMinutes: msg.checkIntervalMinutes,
+            githubToken: msg.githubToken,
+          });
+          this.pushState();
+          if (msg.githubToken) {
+            this.toast('info', 'Saved GitHub PAT for Vexil updates. Checking latest release…');
+            void this.vexilUpdater.checkForUpdate({ allowAutoInstall: false });
+          } else if (msg.githubToken === null) {
+            this.toast('info', 'Cleared saved GitHub PAT.');
+          }
+          return;
+
+        case 'check_vexil_update':
+          void this.vexilUpdater.checkForUpdate({ allowAutoInstall: false });
+          return;
+
+        case 'install_vexil_update':
+          void this.vexilUpdater.downloadAndInstall(msg.strategy ?? 'handoff');
+          return;
+
+        case 'dismiss_vexil_update':
+          await this.vexilUpdater.dismissVersion(msg.version);
+          return;
+
         case 'check_cli_updates': {
           if (msg.provider) {
             const res = await this.cliUpdateManager.checkAndUpdateProvider(msg.provider, {
@@ -607,6 +1003,7 @@ export class HarnessSession {
         case 'stop_orchestrator':
           this.manualStopRequested = true;
           this.pendingForcedSwitch = undefined;
+          this.pendingQuotaRecovery = undefined;
           this.clearPendingSubagentWake();
           if (this.cleanStopState?.active) {
             this.cleanStopAborted = true;
@@ -737,13 +1134,35 @@ export class HarnessSession {
           return;
 
         case 'apply_worktree': {
-          const { appliedFiles } = await this.worktreeManager.applyToMainWorkspace(msg.runId);
+          const res = await this.subagentManager.applyWorktreeForRun(
+            msg.runId,
+            msg.destination ?? 'local',
+          );
+          const loc =
+            res.destination === 'remote' && res.hostname
+              ? `on ${res.hostname}`
+              : res.hostname
+                ? `from ${res.hostname} to local workspace`
+                : 'to workspace';
           this.toast(
             'info',
-            appliedFiles.length > 0
-              ? `Applied ${appliedFiles.length} file(s) from worktree to workspace.`
+            res.appliedFiles.length > 0
+              ? `Applied ${res.appliedFiles.length} file(s) ${loc}.`
               : 'No file changes in worktree to apply.',
           );
+          return;
+        }
+
+        case 'update_cluster_config': {
+          await this.clusterManager.updateConfig(msg.config);
+          this.pushState();
+          this.toast('info', 'Updated multi-PC cluster configuration.');
+          return;
+        }
+
+        case 'refresh_cluster_nodes': {
+          await this.clusterManager.refreshNodes();
+          this.pushState();
           return;
         }
 
@@ -1475,6 +1894,7 @@ export class HarnessSession {
       }
     } finally {
       this.cleanStopState = undefined;
+      this.pendingQuotaRecovery = undefined;
       this.clearPendingSubagentWake();
       this.pushState();
     }
@@ -1482,31 +1902,32 @@ export class HarnessSession {
 
   private handleSubagentTerminalEvent(finishedRun: SubagentRun): void {
     if (this.manualStopRequested || this.cleanStopState?.active) return;
-    if (finishedRun.status !== 'completed' && finishedRun.status !== 'failed') return;
-    if (finishedRun.conversationId !== this.activeConversation.meta.id) return;
-    if (!finishedRun.parentRunId) return;
-    const parent = this.subagentManager.getRun(finishedRun.parentRunId);
-    if (!parent || parent.role !== 'Orchestrator') return;
+    if (finishedRun.role === 'Orchestrator') return;
+    if (
+      finishedRun.status !== 'completed' &&
+      finishedRun.status !== 'failed' &&
+      finishedRun.status !== 'cancelled'
+    ) {
+      return;
+    }
+    if (finishedRun.conversationId && finishedRun.conversationId !== this.activeConversation.meta.id) {
+      return;
+    }
     if (this.subagentManager.isRunReported(finishedRun.id)) return;
 
     this.pendingWakeSubagentIds.add(finishedRun.id);
 
-    // If the orchestrator is currently busy (e.g. inside wait_for_subagents), wait until it finishes
-    // or receives the result directly; drainAfterOrchestratorTurn will check any remaining unreported runs.
+    // If the orchestrator is currently busy (e.g. inside wait_for_subagents or finishing a turn),
+    // drainAfterOrchestratorTurn will immediately ping it with any unreported stopped subagents
+    // as soon as the turn ends.
     if (this.activeOrchestratorRunId || this.startingTurn) return;
-
-    const stillActiveOrchestratorChildren = this.getLiveSubagents().filter(
-      (r) => r.conversationId === this.activeConversation.meta.id && Boolean(r.parentRunId),
-    );
-    const shouldWakeNow =
-      finishedRun.status === 'failed' || stillActiveOrchestratorChildren.length === 0;
-    if (!shouldWakeNow) return;
 
     if (this.subagentWakeTimer) {
       clearTimeout(this.subagentWakeTimer);
     }
-    // Short 2s batch window so closely timed subagent completions trigger a single Orchestrator turn.
-    const delayMs = this.options.usagePollIntervalSeconds > 3000 ? 150 : 2000;
+    // Always ping the idle Orchestrator whenever any subagent stops (completed, failed, or cancelled)
+    // after a short coalescing window so simultaneous stops batch cleanly into a single ping.
+    const delayMs = this.options.usagePollIntervalSeconds > 3000 ? 120 : 1200;
     this.subagentWakeTimer = setTimeout(() => {
       this.subagentWakeTimer = undefined;
       void this.flushSubagentEventWake();
@@ -1521,8 +1942,9 @@ export class HarnessSession {
       this.pendingWakeSubagentIds.delete(id);
       if (this.subagentManager.isRunReported(id)) continue;
       const run = this.subagentManager.getRun(id);
-      if (!run || run.conversationId !== this.activeConversation.meta.id) continue;
-      if (run.status === 'completed' || run.status === 'failed') {
+      if (!run || run.role === 'Orchestrator') continue;
+      if (run.conversationId && run.conversationId !== this.activeConversation.meta.id) continue;
+      if (run.status === 'completed' || run.status === 'failed' || run.status === 'cancelled') {
         this.subagentManager.markRunReported(run.id);
         runsToReport.push(run);
       }
@@ -1530,7 +1952,7 @@ export class HarnessSession {
     if (runsToReport.length === 0) return;
 
     const stillActive = this.getLiveSubagents().filter(
-      (r) => r.conversationId === this.activeConversation.meta.id,
+      (r) => !r.conversationId || r.conversationId === this.activeConversation.meta.id,
     );
     const cfg = this.orchestratorConfig;
     const outcome = await this.executeOrchestratorTurn({
@@ -1806,6 +2228,7 @@ export class HarnessSession {
       if (params.provider !== 'lmstudio') {
         this.cliUpdateManager.onProviderIdle(params.provider);
       }
+      this.evaluatePostTurnQuotaBlock(convIdAtStart, finalRun?.error);
       return {
         completed: finalRun?.status === 'completed' && !finalRun.error,
         switched: wasForcedSwitch,
@@ -1835,6 +2258,7 @@ export class HarnessSession {
       if (params.provider !== 'lmstudio') {
         this.cliUpdateManager.onProviderIdle(params.provider);
       }
+      this.evaluatePostTurnQuotaBlock(convIdAtStart, error);
       return { completed: false, switched: wasForcedSwitch, error, convIdAtStart };
     }
   }
@@ -1883,17 +2307,19 @@ export class HarnessSession {
       this.activeConversation.meta.id === convIdAtStart &&
       this.pendingWakeSubagentIds.size > 0
     ) {
-      const stillActiveOrchestratorChildren = this.getLiveSubagents().filter(
-        (r) => r.conversationId === this.activeConversation.meta.id && Boolean(r.parentRunId),
-      );
-      const hasPendingFailure = Array.from(this.pendingWakeSubagentIds).some((id) => {
+      const hasUnreportedStop = Array.from(this.pendingWakeSubagentIds).some((id) => {
+        if (this.subagentManager.isRunReported(id)) return false;
         const r = this.subagentManager.getRun(id);
-        return r?.status === 'failed' && !this.subagentManager.isRunReported(id);
+        return Boolean(
+          r &&
+            (r.status === 'completed' || r.status === 'failed' || r.status === 'cancelled'),
+        );
       });
-      if (hasPendingFailure || stillActiveOrchestratorChildren.length === 0) {
+      if (hasUnreportedStop) {
         void this.flushSubagentEventWake();
         return;
       }
+      this.pendingWakeSubagentIds.clear();
     }
 
     if (
@@ -1919,6 +2345,7 @@ export class HarnessSession {
   private async resetConversationBeforeSwitch(): Promise<void> {
     this.manualStopRequested = true;
     this.pendingForcedSwitch = undefined;
+    this.pendingQuotaRecovery = undefined;
     this.clearPendingSubagentWake();
     this.queuedMessages = [];
     if (this.activeOrchestratorRunId) {
@@ -2034,6 +2461,11 @@ export class HarnessSession {
       return;
     }
 
+    const workerWatcher = this.clusterWorkerListeners.get(delta.runId);
+    if (workerWatcher) {
+      workerWatcher.onDelta(delta.kind, delta.delta, delta.latestStep);
+    }
+
     this.publish({
       type: 'stream_delta',
       target: 'subagent',
@@ -2047,6 +2479,22 @@ export class HarnessSession {
 
   private computeOrchestratorActivity(): OrchestratorActivity {
     if (!this.activeOrchestratorRunId) {
+      if (
+        this.pendingQuotaRecovery &&
+        this.pendingQuotaRecovery.conversationId === this.activeConversation.meta.id &&
+        !this.manualStopRequested
+      ) {
+        const countdown = formatDurationUntil(this.pendingQuotaRecovery.earliestResetIso);
+        return {
+          phase: 'waiting_for_quota',
+          label: 'Waiting for subagent quota reset…',
+          detail: countdown
+            ? `Earliest reset in ${countdown} — will auto-resume Orchestrator`
+            : 'Monitoring usage — will auto-resume Orchestrator once a model is available',
+          latestStep: countdown ? `⏳ Next quota reset in ~${countdown}` : '⏳ Waiting for usage reset…',
+          startedAt: this.pendingQuotaRecovery.armedAt,
+        };
+      }
       return { phase: 'idle', label: 'Idle' };
     }
     const orchRun = this.subagentManager.getRun(this.activeOrchestratorRunId);
@@ -2344,6 +2792,184 @@ export class HarnessSession {
       run.status === 'waiting_for_quota';
   }
 
+  private findEarliestQuotaResetIso(state: AggregatedProviderState): string | undefined {
+    const allowed = new Set(this.orchestratorPolicy.allowedProviders);
+    const resets: string[] = [];
+    for (const snap of Object.values(state.quotas)) {
+      if (!allowed.has(snap.provider)) continue;
+      for (const bucket of snap.buckets) {
+        if (bucket.status === 'exhausted' || snap.availability === 'rate_limited') {
+          if (bucket.window5h?.resetsAt) resets.push(bucket.window5h.resetsAt);
+          if (bucket.windowWeekly?.resetsAt) resets.push(bucket.windowWeekly.resetsAt);
+        }
+      }
+    }
+    resets.sort((a, b) => Date.parse(a) - Date.parse(b));
+    return resets[0];
+  }
+
+  private hasQuotaExhaustedAllowedProvider(state: AggregatedProviderState): boolean {
+    for (const provider of this.orchestratorPolicy.allowedProviders) {
+      const snap = state.quotas[provider];
+      if (!snap) continue;
+      if (snap.availability === 'rate_limited') return true;
+      if (snap.buckets.some((b) => b.status === 'exhausted')) return true;
+      if (
+        this.orchestratorPolicy.minRemainingQuotaPercent > 0 &&
+        snap.buckets.some(
+          (b) =>
+            (b.window5h !== undefined &&
+              b.window5h.remainingPercent < this.orchestratorPolicy.minRemainingQuotaPercent) ||
+            (b.windowWeekly !== undefined &&
+              b.windowWeekly.remainingPercent < this.orchestratorPolicy.minRemainingQuotaPercent),
+        )
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private armQuotaRecovery(reason: string): void {
+    if (this.manualStopRequested || this.cleanStopState?.active) return;
+    if (!this.orchestratorPolicy.allowSubagents) return;
+    const state = this.quotaAggregator.getState();
+    const earliestResetIso = this.findEarliestQuotaResetIso(state);
+    const alreadyArmed =
+      this.pendingQuotaRecovery?.conversationId === this.activeConversation.meta.id;
+    this.pendingQuotaRecovery = {
+      conversationId: this.activeConversation.meta.id,
+      armedAt: alreadyArmed ? this.pendingQuotaRecovery!.armedAt : new Date().toISOString(),
+      reason,
+      earliestResetIso,
+      probedAfterResetIso: alreadyArmed ? this.pendingQuotaRecovery!.probedAfterResetIso : undefined,
+    };
+    if (!alreadyArmed) {
+      const countdown = formatDurationUntil(earliestResetIso);
+      this.toast(
+        'warning',
+        countdown
+          ? `No subagent models available due to quota limits — Vexil will wake the Orchestrator automatically when usage resets (~${countdown}).`
+          : 'No subagent models available due to quota limits — Vexil will wake the Orchestrator automatically once usage resets.',
+      );
+      this.pushState();
+    }
+  }
+
+  private evaluatePostTurnQuotaBlock(convIdAtStart: string, turnError?: string): void {
+    if (this.manualStopRequested || this.cleanStopState?.active) return;
+    if (this.activeConversation.meta.id !== convIdAtStart) return;
+
+    if (turnError && isRateLimitErrorMessage(turnError)) {
+      this.armQuotaRecovery(`Orchestrator hit usage cap: ${turnError}`);
+      return;
+    }
+
+    if (!this.orchestratorPolicy.allowSubagents) return;
+    const state = this.quotaAggregator.getState();
+    const delegation = delegationOptions(
+      this.orchestratorPolicy,
+      state,
+      this.presets,
+      this.orchestratorConfig.provider,
+      this.subagentManager.getRuns(),
+      this.orchestratorConfig.model,
+    );
+    if (
+      delegation.slots > 0 &&
+      delegation.candidates.length === 0 &&
+      this.hasQuotaExhaustedAllowedProvider(state)
+    ) {
+      this.armQuotaRecovery('All eligible subagent models were exhausted when Orchestrator paused.');
+    }
+  }
+
+  private checkQuotaRecoveryWake(state: AggregatedProviderState): void {
+    const pending = this.pendingQuotaRecovery;
+    if (!pending || this.quotaRecoveryWakeInFlight) return;
+    if (this.manualStopRequested || this.cleanStopState?.active) {
+      this.pendingQuotaRecovery = undefined;
+      return;
+    }
+    if (pending.conversationId !== this.activeConversation.meta.id) {
+      this.pendingQuotaRecovery = undefined;
+      return;
+    }
+
+    // Keep earliestResetIso fresh while waiting
+    pending.earliestResetIso = this.findEarliestQuotaResetIso(state);
+
+    const delegation = delegationOptions(
+      this.orchestratorPolicy,
+      state,
+      this.presets,
+      this.orchestratorConfig.provider,
+      this.subagentManager.getRuns(),
+      this.orchestratorConfig.model,
+    );
+    if (delegation.candidates.length === 0) return;
+
+    // Ensure the Orchestrator itself has an available model to run on
+    const orchModel =
+      state.models.find(
+        (m) =>
+          m.provider === this.orchestratorConfig.provider &&
+          m.id === this.orchestratorConfig.model &&
+          m.isAvailable,
+      ) ?? state.models.find((m) => m.isAvailable && !m.isHidden);
+    if (!orchModel) return;
+
+    const wakePrompt = formatQuotaResetEventPrompt(pending.reason, delegation.candidates);
+    this.pendingQuotaRecovery = undefined;
+
+    if (this.activeOrchestratorRunId && !this.startingTurn) {
+      const activeRunId = this.activeOrchestratorRunId;
+      this.toast(
+        'info',
+        `Quota restored (${delegation.candidates.length} subagent model(s) available) — notifying Orchestrator.`,
+      );
+      void this.subagentManager
+        .updateSubagent({
+          runId: activeRunId,
+          message: wakePrompt,
+          mode: 'steer',
+          source: 'orchestrator',
+        })
+        .catch(() => {});
+      return;
+    }
+
+    if (this.startingTurn) return;
+
+    this.quotaRecoveryWakeInFlight = true;
+    const provider = orchModel.provider;
+    const model = orchModel.id;
+    const effort =
+      provider === this.orchestratorConfig.provider && model === this.orchestratorConfig.model
+        ? this.orchestratorConfig.effort
+        : orchModel.defaultEffort;
+
+    this.toast(
+      'info',
+      `Subagent quota restored (${delegation.candidates.length} model(s) available) — waking Orchestrator to resume.`,
+    );
+    void this.executeOrchestratorTurn({
+      promptText: wakePrompt,
+      provider,
+      model,
+      effort,
+      permissionMode: this.orchestratorConfig.permissionMode,
+      recordUserMessage: false,
+    })
+      .then((outcome) => {
+        this.quotaRecoveryWakeInFlight = false;
+        this.drainAfterOrchestratorTurn(outcome.convIdAtStart);
+      })
+      .catch(() => {
+        this.quotaRecoveryWakeInFlight = false;
+      });
+  }
+
   private checkActiveOrchestratorReserve(state: AggregatedProviderState): void {
     const runId = this.activeOrchestratorRunId;
     if (!runId || this.reserveWarnedRunIds.has(runId)) return;
@@ -2411,13 +3037,227 @@ export class HarnessSession {
   }
 
   private async handleOpenWorktreeDiff(runId: string, reply: (event: HelperEvent) => void): Promise<void> {
-    const wt = this.worktreeManager.getWorktree(runId);
-    if (!wt) {
-      this.toast('warning', 'No isolated worktree exists for this subagent.');
-      return;
+    try {
+      const { diff, isRemote, hostname } = await this.subagentManager.getWorktreeDiffForRun(runId);
+      const content = diff || '# No changes detected in worktree.\n';
+      reply({ type: 'diff', content });
+      const run = this.subagentManager.getRun(runId);
+      reply({
+        type: 'diff_content',
+        runId,
+        title: run ? `${run.role}${hostname ? ` @ ${hostname}` : ''}` : runId,
+        content,
+        isRemote,
+        hostname,
+      });
+    } catch (err) {
+      this.toast('warning', err instanceof Error ? err.message : 'No isolated worktree exists for this subagent.');
     }
-    const diff = await this.worktreeManager.getDiff(wt.worktreePath);
-    reply({ type: 'diff', content: diff || '# No changes detected in worktree.\n' });
+  }
+
+  getClusterCapabilities(): {
+    providers: ClusterNodeProviderSummary[];
+    activeSubagents: number;
+    maxConcurrentSubagents: number;
+  } {
+    const agg = this.quotaAggregator.getState();
+    const providers: ClusterNodeProviderSummary[] = Object.values(agg.quotas).map((q) => {
+      const availableModels = agg.models
+        .filter((m) => m.provider === q.provider && m.isAvailable && !m.isHidden)
+        .map((m) => m.id);
+      let minRem: number | undefined;
+      for (const b of q.buckets) {
+        if (b.window5h) {
+          minRem = minRem === undefined ? b.window5h.remainingPercent : Math.min(minRem, b.window5h.remainingPercent);
+        }
+        if (b.windowWeekly) {
+          minRem = minRem === undefined ? b.windowWeekly.remainingPercent : Math.min(minRem, b.windowWeekly.remainingPercent);
+        }
+      }
+      return {
+        provider: q.provider,
+        availability: q.availability,
+        availableModels,
+        minRemainingPercent: q.provider === 'lmstudio' ? 100 : minRem,
+      };
+    });
+    const activeSubagents = this.subagentManager
+      ? this.subagentManager
+          .getRuns()
+          .filter(
+            (r) =>
+              r.role !== 'Orchestrator' &&
+              !r.hostId &&
+              (r.status === 'running' ||
+                r.status === 'queued' ||
+                r.status === 'waiting_approval' ||
+                r.status === 'waiting_for_quota'),
+          ).length
+      : 0;
+    return {
+      providers,
+      activeSubagents,
+      maxConcurrentSubagents: this.orchestratorPolicy.maxConcurrentSubagents,
+    };
+  }
+
+  async getGitRemoteUrl(): Promise<string | undefined> {
+    return this.worktreeManager.getGitRemoteUrl(this.workspaceRoot);
+  }
+
+  async spawnClusterWorkerSubagent(
+    req: SpawnSubagentRequest,
+    inlineAttachments: InlineClusterAttachment[] | undefined,
+    onEvent: (event: Record<string, unknown>) => void,
+  ): Promise<{ run: SubagentRun; detach: () => void }> {
+    const attachments = await this.materializeInlineAttachments(inlineAttachments);
+    const localReq: SpawnSubagentRequest = {
+      ...req,
+      targetHost: 'local',
+      targetWorkspaceRoot: undefined,
+      cwd: this.workspaceRoot,
+      attachments: attachments ?? req.attachments,
+    };
+    const run = await this.subagentManager.spawnSubagent(localReq, { enforcePolicy: false });
+    const watcher = {
+      onDelta: (kind: 'text' | 'thought', delta: string, latestStep?: string) => {
+        onEvent({ eventKind: 'delta', kind, delta, latestStep });
+      },
+      onEvent,
+      seenApprovalIds: new Set<string>(),
+      seenQuestionIds: new Set<string>(),
+      terminalEmitted: false,
+    };
+    this.clusterWorkerListeners.set(run.id, watcher);
+    void this.subagentManager.waitForCompletion(run.id).then(() => {
+      const finalRun = this.subagentManager.getRun(run.id);
+      if (finalRun && !watcher.terminalEmitted) {
+        watcher.terminalEmitted = true;
+        onEvent({ eventKind: 'terminal', run: finalRun });
+      }
+    });
+    return {
+      run,
+      detach: () => {
+        this.clusterWorkerListeners.delete(run.id);
+      },
+    };
+  }
+
+  async updateClusterWorkerSubagent(params: {
+    remoteRunId: string;
+    message: string;
+    mode: LiveUpdateMode;
+    newProvider?: ProviderId;
+    newModel?: string;
+    newEffort?: EffortLevel;
+    inlineAttachments?: InlineClusterAttachment[];
+  }): Promise<LiveUpdateRecord['status']> {
+    const attachments = await this.materializeInlineAttachments(params.inlineAttachments);
+    const rec = await this.subagentManager.updateSubagent({
+      runId: params.remoteRunId,
+      message: params.message,
+      mode: params.mode,
+      source: 'orchestrator',
+      newProvider: params.newProvider,
+      newModel: params.newModel,
+      newEffort: params.newEffort,
+      attachments,
+    });
+    return rec.status;
+  }
+
+  async cancelClusterWorkerSubagent(remoteRunId: string): Promise<void> {
+    await this.subagentManager.cancelSubagent(remoteRunId);
+  }
+
+  async respondClusterWorkerApproval(approvalId: string, approved: boolean): Promise<void> {
+    await this.subagentManager.respondApproval(approvalId, approved);
+  }
+
+  answerClusterWorkerQuestion(
+    questionId: string,
+    answer: string,
+    answeredBy: 'coordinator' | 'user' = 'coordinator',
+  ): boolean {
+    return this.subagentManager.answerSubagentQuestion(questionId, answer, answeredBy);
+  }
+
+  async getClusterWorkerDiff(remoteRunId: string): Promise<string> {
+    const res = await this.subagentManager.getWorktreeDiffForRun(remoteRunId);
+    return res.diff;
+  }
+
+  async exportClusterWorkerPatchBundle(remoteRunId: string): Promise<PatchBundle> {
+    return this.worktreeManager.exportPatchBundle(remoteRunId);
+  }
+
+  async applyClusterWorkerWorktree(remoteRunId: string): Promise<{ appliedFiles: string[] }> {
+    return this.worktreeManager.applyToMainWorkspace(remoteRunId);
+  }
+
+  private async materializeInlineAttachments(
+    inline?: InlineClusterAttachment[],
+  ): Promise<AttachmentRef[] | undefined> {
+    if (!inline || inline.length === 0) return undefined;
+    const baseDir = path.join(this.options.storageDir, 'cluster-attachments');
+    await fs.mkdir(baseDir, { recursive: true });
+    const out: AttachmentRef[] = [];
+    for (const item of inline) {
+      const safeName = item.name.replace(/[^a-zA-Z0-9._-]/g, '_') || 'attachment';
+      const unique = `${Date.now().toString(36)}-${crypto.randomBytes(3).toString('hex')}-${safeName}`;
+      const fullPath = path.join(baseDir, unique);
+      const buf = Buffer.from(item.dataBase64, 'base64');
+      await fs.writeFile(fullPath, buf);
+      out.push({
+        id: `att-${crypto.randomBytes(4).toString('hex')}`,
+        kind: item.kind,
+        label: item.name,
+        path: fullPath,
+        mimeType: item.mimeType,
+        sizeBytes: buf.length,
+      });
+    }
+    return out;
+  }
+
+  private syncClusterWorkerWatchers(): void {
+    if (this.clusterWorkerListeners.size === 0) return;
+    const approvals = this.subagentManager.getPendingApprovals();
+    const questions = this.subagentManager.getPendingSubagentQuestions();
+
+    for (const [runId, watcher] of this.clusterWorkerListeners.entries()) {
+      const run = this.subagentManager.getRun(runId);
+      if (!run) continue;
+
+      for (const approval of approvals) {
+        if (approval.runId === runId && !watcher.seenApprovalIds.has(approval.id)) {
+          watcher.seenApprovalIds.add(approval.id);
+          watcher.onEvent({ eventKind: 'approval', approval });
+        }
+      }
+      for (const question of questions) {
+        if (
+          question.runId === runId &&
+          question.status === 'waiting_coordinator' &&
+          !watcher.seenQuestionIds.has(question.id)
+        ) {
+          watcher.seenQuestionIds.add(question.id);
+          watcher.onEvent({ eventKind: 'question', question });
+        }
+      }
+
+      const isTerminal =
+        run.status === 'completed' || run.status === 'failed' || run.status === 'cancelled';
+      if (isTerminal) {
+        if (!watcher.terminalEmitted) {
+          watcher.terminalEmitted = true;
+          watcher.onEvent({ eventKind: 'terminal', run });
+        }
+      } else {
+        watcher.onEvent({ eventKind: 'state', run });
+      }
+    }
   }
 
   private async loadPersistedLmStudioConfig(): Promise<void> {
@@ -2463,6 +3303,8 @@ export class HarnessSession {
       lmStudioCatalog: this.lmStudioCatalog.map((m) => ({ ...m })),
       cliUpdateConfig: this.cliUpdateManager.getConfig(),
       cliUpdates: this.cliUpdateManager.getStatuses(),
+      vexilUpdateConfig: this.vexilUpdater.getConfig(),
+      vexilUpdateStatus: this.vexilUpdater.getStatus(),
       activeConversationId: this.activeConversation.meta.id,
       conversations: [...this.conversationList],
       messages: [...this.activeConversation.messages],
@@ -2481,6 +3323,8 @@ export class HarnessSession {
       orchestratorConfig: { ...this.orchestratorConfig },
       orchestratorPolicy: { ...this.orchestratorPolicy },
       usageCapPolicy: { ...this.usageCapPolicy },
+      clusterConfig: this.clusterManager.getConfig(),
+      clusterNodes: this.clusterManager.listNodes(),
       showHiddenModels: this.showHiddenModels,
       isOrchestratorBusy: this.startingTurn || Boolean(this.activeOrchestratorRunId),
       activeOrchestratorRun: activeOrch
@@ -2539,18 +3383,64 @@ export class HarnessSession {
 
   dispose(): void {
     this.cliUpdateManager.stopScheduler();
+    this.vexilUpdater.stopScheduler();
     this.clearPendingSubagentWake();
     if (this.pollTimer) {
       clearInterval(this.pollTimer);
       this.pollTimer = undefined;
     }
     this.subagentQuestionAttempts.clear();
+    this.clusterWorkerListeners.clear();
+    this.clusterManager.dispose();
     void this.subagentManager.disposeAll();
     this.quotaAggregator.dispose();
     void this.controlBridge.stop();
     void Promise.all(Object.values(this.adapters).map((a) => a.dispose()));
     void this.registry.disposeAll();
   }
+}
+
+interface HotUpdateHandoffSubagent {
+  previousRunId: string;
+  role: string;
+  provider: ProviderId;
+  model: string;
+  effort: EffortLevel;
+  permissionMode: PermissionMode;
+  workspaceMode: 'shared' | 'worktree';
+  cwd: string;
+  worktreePath?: string;
+  sessionId?: string;
+  prompt: string;
+  attachments?: AttachmentRef[];
+  todos?: SubagentRun['todos'];
+  outputTail?: string;
+  hostId?: string;
+  hostname?: string;
+  remoteWorkspaceRoot?: string;
+  conversationId?: string;
+  turnMessageId?: string;
+}
+
+interface HotUpdateHandoffState {
+  version: 1;
+  createdAt: string;
+  workspaceRoot: string;
+  conversationId: string;
+  orchestrator: {
+    wasBusy: boolean;
+    provider?: ProviderId;
+    model?: string;
+    effort?: EffortLevel;
+    permissionMode?: PermissionMode;
+    sessionId?: string;
+    partialOutput?: string;
+    originalPrompt?: string;
+  };
+  activeSubagents: HotUpdateHandoffSubagent[];
+  queuedMessages: QueuedChatMessage[];
+  waitingForQuotaRecovery: boolean;
+  quotaRecoveryReason?: string;
 }
 
 function formatSubagentQuestionTriagePrompt(
@@ -2594,12 +3484,13 @@ function formatSubagentCompletionEventPrompt(
   stillRunning: readonly SubagentRun[],
 ): string {
   const sections: string[] = [
-    `[SUBAGENT COMPLETION EVENT] ${finishedRuns.length} subagent${finishedRuns.length > 1 ? 's' : ''} finished and triggered an event-driven wakeup:`,
+    `[SUBAGENT STOPPED EVENT] ${finishedRuns.length} subagent${finishedRuns.length > 1 ? 's' : ''} stopped and triggered an event-driven ping:`,
   ];
 
   for (const run of finishedRuns) {
+    const hostTag = run.hostname ? `, host=${run.hostname}` : '';
     const lines = [
-      `- ${run.role} (runId=${run.id}, ${run.provider}/${run.model}, status=${run.status})`,
+      `- ${run.role} (runId=${run.id}, ${run.provider}/${run.model}${hostTag}, status=${run.status})`,
     ];
     if (run.todos.length > 0) {
       const done = run.todos.filter((t) => t.status === 'completed').length;
@@ -2613,21 +3504,56 @@ function formatSubagentCompletionEventPrompt(
     }
     if (run.outputText.trim()) {
       lines.push(`  outputTail:\n${run.outputText.trim().slice(-1200)}`);
+    } else {
+      lines.push(
+        '  output: (none — this subagent stopped without producing text output; check changed files/memory or decide whether to retry/reassign)',
+      );
     }
     sections.push(lines.join('\n'));
   }
 
   if (stillRunning.length > 0) {
     const runningLines = stillRunning.map(
-      (r) => `- ${r.role} (runId=${r.id}, ${r.provider}/${r.model}, status=${r.status}${r.latestStep ? `, step="${r.latestStep}"` : ''})`,
+      (r) => `- ${r.role} (runId=${r.id}, ${r.provider}/${r.model}${r.hostname ? `, host=${r.hostname}` : ''}, status=${r.status}${r.latestStep ? `, step="${r.latestStep}"` : ''})`,
     );
     sections.push(`Still running:\n${runningLines.join('\n')}`);
   }
 
   sections.push(
-    'Review the results above, take the next coordination step (spawn a subagent for any merge, fix, build/test verification, or follow-up; steer active workers; or report to the user — do NOT run merges, builds, tests, or edits yourself), and simply end/yield your turn cleanly if further subagents are still running — Vexil will automatically wake you when they finish, fail, or ask a question (do NOT poll with sleeps, shell loops, or repeated status checks).',
+    'Check whether you want to act on the stopped subagent(s) above (e.g. inspect/merge results, retry or reassign if one failed, was cancelled, or returned no output, steer remaining workers, or spawn follow-up work — do NOT run merges, builds, tests, or edits yourself). If other subagents are still running and no action is needed yet, reply briefly and yield cleanly — Vexil will ping you again whenever another subagent stops or asks a question.',
   );
   return sections.join('\n\n');
+}
+
+function formatQuotaResetEventPrompt(
+  previousReason: string,
+  candidates: ReturnType<typeof delegationOptions>['candidates'],
+): string {
+  const lines: string[] = [
+    '[QUOTA RESET / SUBAGENT MODELS AVAILABLE EVENT]',
+    'Usage quota has reset and subagent models are available again.',
+    `Previous pause reason: ${previousReason}`,
+    '',
+    'Newly available subagent models:',
+  ];
+
+  for (const c of candidates.slice(0, 12)) {
+    const parts: string[] = [];
+    if (c.isLocal) {
+      parts.push('local · unlimited');
+    } else {
+      if (c.remaining5hPercent !== undefined) parts.push(`5h: ${Math.round(c.remaining5hPercent)}%`);
+      if (c.remainingWeeklyPercent !== undefined) parts.push(`7d: ${Math.round(c.remainingWeeklyPercent)}%`);
+    }
+    const meta = parts.length > 0 ? ` (${parts.join(', ')})` : '';
+    lines.push(`- ${c.provider}/${c.model}${meta}`);
+  }
+
+  lines.push(
+    '',
+    'Review the paused job / shared memory handoffs and resume delegating work to subagents via `spawn_subagent` (or report to the user if nothing further is needed).',
+  );
+  return lines.join('\n');
 }
 
 function buildCleanStopOrchestratorPrompt(

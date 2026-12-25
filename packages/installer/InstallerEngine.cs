@@ -18,6 +18,7 @@ namespace Vexil.Installer
     internal enum BusyResolutionStrategy
     {
         Abort,
+        HotHandoff,
         WaitUntilIdle,
         Force,
     }
@@ -141,6 +142,8 @@ namespace Vexil.Installer
 
             var busySessions = sessions.Where(s => s.Busy).ToList();
             var forceMode = false;
+            var handoffMode = false;
+            var wasDesktopAppRunning = SessionInspector.IsDesktopAppRunning();
 
             if (busySessions.Count > 0)
             {
@@ -157,7 +160,11 @@ namespace Vexil.Installer
                     return new InstallResult { Succeeded = false, Cancelled = true, Summary = "Cancelled while workspaces were busy." };
                 }
 
-                if (strategy == BusyResolutionStrategy.Force)
+                if (strategy == BusyResolutionStrategy.HotHandoff)
+                {
+                    handoffMode = true;
+                }
+                else if (strategy == BusyResolutionStrategy.Force)
                 {
                     forceMode = true;
                 }
@@ -204,15 +211,47 @@ namespace Vexil.Installer
                 }
             }
 
-            // Stop running helper/tray cleanly (or force-kill if requested)
+            // Stop running helper/tray/desktop app cleanly (with hot handoff if selected)
             var runningProcs = SessionInspector.FindRunningVexilProcesses();
             if (sessions.Count > 0 || runningProcs.Count > 0)
             {
-                Report(22, forceMode ? "Force-stopping running Vexil service & tray…" : "Stopping idle Vexil service & tray…");
+                Report(
+                    22,
+                    handoffMode
+                        ? "Checkpointing active agent sessions for live handoff…"
+                        : forceMode
+                            ? "Force-stopping running Vexil service & tray…"
+                            : "Stopping idle Vexil service & tray…");
                 var pids = new List<int>(sessions.Select(s => s.Pid));
                 pids.AddRange(runningProcs.Select(p => p.Pid));
 
-                if (!forceMode)
+                if (handoffMode)
+                {
+                    foreach (var s in sessions)
+                    {
+                        log($"Taking over & checkpointing session for {s.Workspace}…");
+                        var res = await SessionInspector.RequestHandoffAsync(s, ct).ConfigureAwait(false);
+                        if (res.Ready)
+                        {
+                            log($"  ✓ Checkpointed {res.ActiveSubagents} subagent(s), orchestratorBusy={res.OrchestratorBusy}, queued={res.QueuedMessages}");
+                        }
+                        else
+                        {
+                            var warn = $"Handoff checkpoint fallback for {s.Workspace}: {res.Error}";
+                            warnings.Add(warn);
+                            log("  WARN: " + warn);
+                            await SessionInspector.RequestGracefulShutdownAsync(s, ct).ConfigureAwait(false);
+                        }
+                    }
+                    await SessionInspector.WaitForProcessesToExitAsync(pids, 8000, ct).ConfigureAwait(false);
+
+                    if (SessionInspector.FindRunningVexilProcesses().Count > 0)
+                    {
+                        SessionInspector.ForceKillVexilProcesses(log);
+                        await Task.Delay(400, ct).ConfigureAwait(false);
+                    }
+                }
+                else if (!forceMode)
                 {
                     foreach (var s in sessions)
                     {
@@ -270,18 +309,30 @@ namespace Vexil.Installer
                     preferredVexilJs = Path.Combine(InstallDir, "vexil.js");
                     log($"Installed Vexil Service & Tray v{PayloadMeta.Version} to {InstallDir}");
 
+                    var appExe = Path.Combine(InstallDir, "Vexil.exe");
                     var trayExe = Path.Combine(InstallDir, "VexilTray.exe");
-                    if (plan.CreateStartMenuShortcut && File.Exists(trayExe))
+                    if (plan.CreateStartMenuShortcut)
                     {
-                        var startMenu = Path.Combine(
-                            Environment.GetFolderPath(Environment.SpecialFolder.Programs),
-                            "Vexil Tray.lnk");
-                        CreateShortcut(startMenu, trayExe, InstallDir, "Vexil Background Service & Tray");
-                        log($"Created Start Menu shortcut: {startMenu}");
+                        if (File.Exists(appExe))
+                        {
+                            var appMenu = Path.Combine(
+                                Environment.GetFolderPath(Environment.SpecialFolder.Programs),
+                                "Vexil.lnk");
+                            CreateShortcut(appMenu, appExe, InstallDir, "Vexil — Standalone Multi-Provider AI Agent Harness");
+                            log($"Created Start Menu shortcut: {appMenu}");
+                        }
+                        if (File.Exists(trayExe))
+                        {
+                            var startMenu = Path.Combine(
+                                Environment.GetFolderPath(Environment.SpecialFolder.Programs),
+                                "Vexil Tray.lnk");
+                            CreateShortcut(startMenu, trayExe, InstallDir, "Vexil Background Service & Tray");
+                            log($"Created Start Menu shortcut: {startMenu}");
+                        }
                     }
 
                     ConfigureAutoStart(plan.StartOnSignIn, trayExe, log);
-                    installedComponents.Add("Service & Tray");
+                    installedComponents.Add(File.Exists(appExe) ? "Standalone App, Service & Tray" : "Service & Tray");
                 }
 
                 // 2. VS Code Extension
@@ -376,13 +427,19 @@ namespace Vexil.Installer
                         ct).ConfigureAwait(false);
                 }
 
-                // 5. Restart previously active workspaces on the updated service
+                // 5. Restart previously active workspaces on the updated service (handing over any checkpointed sessions)
                 if (workspacesToRestart.Count > 0 && preferredVexilJs != null && env.NodePath != null)
                 {
-                    Report(92, $"Restarting {workspacesToRestart.Count} Vexil workspace session(s)…");
+                    Report(
+                        92,
+                        handoffMode
+                            ? $"Handing over & resuming {workspacesToRestart.Count} Vexil workspace session(s)…"
+                            : $"Restarting {workspacesToRestart.Count} Vexil workspace session(s)…");
                     foreach (var ws in workspacesToRestart)
                     {
-                        log($"Restarting workspace helper: {ws}");
+                        log(handoffMode
+                            ? $"Resuming checkpointed workspace helper: {ws}"
+                            : $"Restarting workspace helper: {ws}");
                         var res = await RunProcessAsync(
                             env.NodePath,
                             $"\"{preferredVexilJs}\" start \"{ws}\" \"{StorageDir}\"",
@@ -406,6 +463,21 @@ namespace Vexil.Installer
                         Process.Start(new ProcessStartInfo
                         {
                             FileName = trayExe,
+                            WorkingDirectory = InstallDir,
+                            UseShellExecute = true,
+                        });
+                    }
+                }
+
+                if (wasDesktopAppRunning && plan.InstallService)
+                {
+                    var appExe = Path.Combine(InstallDir, "Vexil.exe");
+                    if (File.Exists(appExe))
+                    {
+                        log("Relaunching updated Vexil Desktop App…");
+                        Process.Start(new ProcessStartInfo
+                        {
+                            FileName = appExe,
                             WorkingDirectory = InstallDir,
                             UseShellExecute = true,
                         });

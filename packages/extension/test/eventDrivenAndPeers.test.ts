@@ -232,7 +232,7 @@ describe('Event-driven waits, direct peer messaging, and subagent todo lists', (
     }
   });
 
-  it('auto-wakes an idle Orchestrator once all its yielded subagents finish (batched into 1 turn)', async () => {
+  it('pings an idle Orchestrator whenever any subagent stops (including empty output or cancel while siblings still run)', async () => {
     const events: HelperEvent[] = [];
     const startedRuns: Array<{ provider: ProviderId; opts: StartRunOptions }> = [];
     const resolvers = new Map<string, (out: { outputText: string; sessionId?: string }) => void>();
@@ -343,22 +343,36 @@ describe('Event-driven waits, direct peer messaging, and subagent todo lists', (
       await initialTurn;
       expect(startedRuns).toHaveLength(3);
 
-      // 2. Worker A finishes -> Worker B is still running, so Orchestrator must NOT wake yet!
-      resolvers.get(w1.id)?.({ outputText: 'Result from Worker A' });
-      await new Promise((r) => setTimeout(r, 250));
-      expect(startedRuns).toHaveLength(3);
-
-      // 3. Worker B finishes -> BOTH completed, so Orchestrator wakes ONCE with both results batched!
-      resolvers.get(w2.id)?.({ outputText: 'Result from Worker B' });
+      // 2. Worker A stops with EMPTY output while Worker B is STILL running -> Orchestrator MUST be pinged immediately!
+      resolvers.get(w1.id)?.({ outputText: '' });
       await waitFor(() => startedRuns.length === 4);
 
-      const wakeRun = startedRuns[3]!;
-      expect(wakeRun.provider).toBe('claude');
-      expect(wakeRun.opts.prompt).toContain('[SUBAGENT COMPLETION EVENT]');
-      expect(wakeRun.opts.prompt).toContain('Worker A');
-      expect(wakeRun.opts.prompt).toContain('Worker B');
+      const firstPing = startedRuns[3]!;
+      expect(firstPing.provider).toBe('claude');
+      expect(firstPing.opts.prompt).toContain('[SUBAGENT STOPPED EVENT]');
+      expect(firstPing.opts.prompt).toContain('Worker A');
+      expect(firstPing.opts.prompt).toContain('without producing text output');
+      expect(firstPing.opts.prompt).toContain('Still running:');
+      expect(firstPing.opts.prompt).toContain('Worker B');
 
-      resolvers.get(wakeRun.opts.runId)?.({ outputText: 'All done!' });
+      // Orchestrator checks Worker A and yields again
+      resolvers.get(firstPing.opts.runId)?.({ outputText: 'Noted Worker A empty exit; waiting on Worker B.' });
+      await waitFor(() => {
+        const last = [...events].reverse().find((e) => e.type === 'state_snapshot');
+        return last?.type === 'state_snapshot' && !last.state.isOrchestratorBusy;
+      });
+
+      // 3. Worker B is cancelled -> Orchestrator MUST be pinged again so it can decide whether to act!
+      await mgr.cancelSubagent(w2.id);
+      await waitFor(() => startedRuns.length === 5);
+
+      const secondPing = startedRuns[4]!;
+      expect(secondPing.provider).toBe('claude');
+      expect(secondPing.opts.prompt).toContain('[SUBAGENT STOPPED EVENT]');
+      expect(secondPing.opts.prompt).toContain('Worker B');
+      expect(secondPing.opts.prompt).toContain('status=cancelled');
+
+      resolvers.get(secondPing.opts.runId)?.({ outputText: 'Handled Worker B cancellation.' });
     } finally {
       session.dispose();
     }

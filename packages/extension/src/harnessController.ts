@@ -733,7 +733,8 @@ export class HarnessController {
     }
 
     this.pushRemoteState();
-    this.toast('info', `Paired with ${res.hostname}! Select a workspace to connect.`);
+    this.client.send({ type: 'refresh_cluster_nodes' });
+    this.toast('info', `Paired with ${res.hostname}! Available for remote control and multi-PC cluster work.`);
   }
 
   private async handleManualConnect(address: string, port: number): Promise<void> {
@@ -1229,7 +1230,7 @@ export class HarnessController {
   }
 
   private async handleRemotePickAttachments(
-    source: 'workspace' | 'external' | 'active_editor',
+    source: 'workspace' | 'external' | 'active_editor' | 'images',
     target: 'composer' | 'dispatch',
   ): Promise<void> {
     if (!this.remoteClient) return;
@@ -1298,7 +1299,7 @@ export class HarnessController {
   }
 
   private async handlePickAttachments(
-    source: 'workspace' | 'external' | 'active_editor',
+    source: 'workspace' | 'external' | 'active_editor' | 'images',
     target: 'composer' | 'dispatch',
   ): Promise<void> {
     const attachments: AttachmentRef[] = [];

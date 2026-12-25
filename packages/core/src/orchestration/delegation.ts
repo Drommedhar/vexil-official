@@ -4,6 +4,7 @@ import {
   formatDurationUntil,
   getModelRemainingQuota,
   isEffortAllowedByPolicy,
+  type ClusterNodeInfo,
   type OrchestratorPolicy,
   type ProviderId,
   type SubagentPreset,
@@ -204,6 +205,7 @@ export function formatPolicyForPrompt(
   coordinator: ProviderId,
   runs: Iterable<SubagentRun>,
   coordinatorModel?: string,
+  clusterNodes?: readonly ClusterNodeInfo[],
 ): string {
   const { candidates, slots } = delegationOptions(
     policy,
@@ -269,8 +271,8 @@ export function formatPolicyForPrompt(
         slots === 0
           ? 'All concurrent worker slots are currently occupied. Do NOT start doing the work yourself — steer an existing worker, ask the user, or yield your turn and wait for a slot to free up.'
           : strictDelegation
-            ? 'No eligible worker models are currently available. Inform the user (or wait for quota/provider availability) instead of executing long work directly.'
-            : 'No eligible workers now. Continue directly while capacity is unavailable.',
+            ? 'No eligible worker models are currently available (quota exhausted or providers unavailable). Save any needed handoff state via `memory_write`, inform the user briefly, and end/yield your turn — Vexil continuously monitors usage and will AUTOMATICALLY ping and wake you as soon as quota resets and subagent models become available again.'
+            : 'No eligible workers now. Continue directly or yield — Vexil monitors usage and will automatically notify you once subagent quota resets.',
       );
     }
   } else {
@@ -279,6 +281,33 @@ export function formatPolicyForPrompt(
 
   if (policy.blockedModelKeys.length > 0) {
     lines.push(`blockedModels: ${policy.blockedModelKeys.join(', ')}`);
+  }
+
+  const remoteNodes = (clusterNodes ?? []).filter(
+    (n) => !n.isLocal && n.online && n.paired && n.enabledForCluster,
+  );
+  if (policy.allowSubagents && remoteNodes.length > 0) {
+    lines.push(
+      '',
+      'MULTI-PC CLUSTER WORKER NODES (ONE MAIN COORDINATOR):',
+      'You are the single main coordinator and can natively spread parallel subagents across paired LAN machines using `spawn_subagent` with `targetHost` ("auto", "local", or a node hostname/hostId). Call `list_cluster_nodes` for fresh node capabilities.',
+      'Use `targetHost: "auto"` to spread parallel work across least-loaded machines (or target a specific machine by hostname for OS-specific builds/tests, another PC\'s GPU LM Studio, or separate provider capacity).',
+    );
+    for (const node of remoteNodes) {
+      const availProviders = node.providers
+        .filter((p) => p.availability === 'available' || p.availability === 'partially_available')
+        .map((p) =>
+          p.minRemainingPercent !== undefined && p.provider !== 'lmstudio'
+            ? `${p.provider}(${Math.round(p.minRemainingPercent)}%)`
+            : p.provider,
+        );
+      const wsInfo = node.mappedWorkspaceRoot
+        ? `workspace: ${node.mappedWorkspaceRoot}`
+        : `workspaces: ${node.workspaces.map((w) => w.name).join(', ') || 'none'}`;
+      lines.push(
+        `- ${node.hostname} [hostId=${node.hostId}, os=${node.platform}, load=${node.activeSubagents}/${node.maxConcurrentSubagents}, providers=${availProviders.join(', ') || 'unknown'}, ${wsInfo}]`,
+      );
+    }
   }
   lines.push('</orchestrator_policy>');
 

@@ -116,6 +116,7 @@ export class LmStudioAdapter implements ProviderAdapter {
   private config: LmStudioConfig;
   private catalog: LmStudioModelInfo[] = [];
   private modelLoadQueue: Promise<void> = Promise.resolve();
+  private inferenceQueue: Promise<void> = Promise.resolve();
   private readonly activeAbortControllers = new Set<AbortController>();
   private readonly onCatalogUpdated?: (catalog: LmStudioModelInfo[]) => void;
 
@@ -320,6 +321,9 @@ export class LmStudioAdapter implements ProviderAdapter {
 
         const maxTurns = this.config.maxToolTurns ?? 24;
         let finalOutput = '';
+        let accumulatedThoughts = '';
+        let executedToolCount = 0;
+        let endedOnToolCalls = false;
 
         for (let step = 0; step < maxTurns && !cancelled; step++) {
           if (pendingSteers.length > 0) {
@@ -332,14 +336,16 @@ export class LmStudioAdapter implements ProviderAdapter {
 
           let turnResult: { result: StreamedChatResult; toolsStillEnabled: boolean } | undefined;
           try {
-            turnResult = await this.streamTurnWithFallback({
-              model: activeModel,
-              messages,
-              tools: useTools ? tools : undefined,
-              signal: activeStreamAbort.signal,
-              isCancelled: () => cancelled,
-              onEvent: options.onEvent,
-            });
+            turnResult = await this.enqueueInference(activeStreamAbort.signal, () =>
+              this.streamTurnWithFallback({
+                model: activeModel,
+                messages,
+                tools: useTools ? tools : undefined,
+                signal: activeStreamAbort!.signal,
+                isCancelled: () => cancelled,
+                onEvent: options.onEvent,
+              }),
+            );
             useTools = turnResult.toolsStillEnabled;
           } catch (err) {
             if (!cancelled && pendingSteers.length > 0) continue;
@@ -350,22 +356,87 @@ export class LmStudioAdapter implements ProviderAdapter {
           }
 
           const { result } = turnResult;
+          if (result.thoughts) {
+            accumulatedThoughts = accumulatedThoughts
+              ? `${accumulatedThoughts}\n${result.thoughts}`
+              : result.thoughts;
+          }
           if (result.content) {
             finalOutput = finalOutput ? `${finalOutput}\n${result.content}` : result.content;
           }
 
           if (result.toolCalls.length === 0) {
+            endedOnToolCalls = false;
             messages.push({ role: 'assistant', content: result.content || '' });
             if (pendingSteers.length > 0 && !cancelled) continue;
             break;
           }
 
+          endedOnToolCalls = true;
+          executedToolCount += result.toolCalls.length;
           messages.push({
             role: 'assistant',
             content: result.content || null,
             tool_calls: result.toolCalls,
           });
           await this.runToolBatch(result.toolCalls, toolCtx, messages, () => cancelled, options.onEvent);
+        }
+
+        // If the run exhausted maxToolTurns while calling tools, or returned empty visible content
+        // (e.g. thought-only output / truncated <think>), request one concise plain-text final summary
+        // with tools disabled so the orchestrator ALWAYS receives a concrete result.
+        if (!cancelled && (endedOnToolCalls || !finalOutput.trim())) {
+          messages.push({
+            role: 'user',
+            content: endedOnToolCalls
+              ? 'You have reached the tool call limit. Do not call any more tools. Provide a clear, concise final summary of everything you completed, found, and any remaining work.'
+              : 'Your previous response produced no final visible text output. Provide your final answer clearly in plain text now (without tool calls).',
+          });
+          activeStreamAbort = new AbortController();
+          const onRootAbort = () => activeStreamAbort?.abort();
+          rootAbort.signal.addEventListener('abort', onRootAbort, { once: true });
+          try {
+            const synth = await this.enqueueInference(activeStreamAbort.signal, () =>
+              this.streamTurnWithFallback({
+                model: activeModel,
+                messages,
+                tools: undefined,
+                signal: activeStreamAbort!.signal,
+                isCancelled: () => cancelled,
+                onEvent: options.onEvent,
+              }),
+            );
+            if (synth.result.thoughts) {
+              accumulatedThoughts = accumulatedThoughts
+                ? `${accumulatedThoughts}\n${synth.result.thoughts}`
+                : synth.result.thoughts;
+            }
+            if (synth.result.content.trim()) {
+              finalOutput = finalOutput
+                ? `${finalOutput}\n${synth.result.content}`
+                : synth.result.content;
+            }
+          } catch {
+            // If synthesis also fails, fall through to fallback/error check below.
+          } finally {
+            rootAbort.signal.removeEventListener('abort', onRootAbort);
+            activeStreamAbort = undefined;
+          }
+        }
+
+        if (!cancelled && !finalOutput.trim()) {
+          if (accumulatedThoughts.trim()) {
+            const recovered = accumulatedThoughts.trim().slice(-3000);
+            finalOutput = `[Recovered from model reasoning — no final answer text was emitted]\n\n${recovered}`;
+            options.onEvent({ type: 'text_delta', text: finalOutput });
+          } else if (executedToolCount === 0) {
+            throw new Error(
+              `LM Studio model "${activeModel}" returned an empty response with no output, thoughts, or tool calls.`,
+            );
+          } else {
+            finalOutput = `Completed ${executedToolCount} tool call(s) on ${activeModel}, but the model produced no final summary text.`;
+            options.onEvent({ type: 'text_delta', text: finalOutput });
+          }
         }
 
         if (!cancelled) {
@@ -508,6 +579,28 @@ export class LmStudioAdapter implements ProviderAdapter {
         });
       }
     }
+  }
+
+  private enqueueInference<T>(signal: AbortSignal | undefined, fn: () => Promise<T>): Promise<T> {
+    if (!this.config.singleLoadedModel) {
+      return fn();
+    }
+    const prev = this.inferenceQueue;
+    let release!: () => void;
+    this.inferenceQueue = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    return prev
+      .catch(() => {})
+      .then(async () => {
+        if (signal?.aborted) {
+          throw new Error('LM Studio run cancelled');
+        }
+        return fn();
+      })
+      .finally(() => {
+        release();
+      });
   }
 
   private enqueueModelLoad(

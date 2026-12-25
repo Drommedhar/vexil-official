@@ -126,3 +126,47 @@ export const ModelDescriptorSchema = z.object({
   unavailableReason: z.string().optional(),
 });
 export type ModelDescriptor = z.infer<typeof ModelDescriptorSchema>;
+
+export const VexilUpdateModeSchema = z.enum(['notify', 'auto_install', 'disabled']);
+export type VexilUpdateMode = z.infer<typeof VexilUpdateModeSchema>;
+
+export const VexilUpdateConfigSchema = z.object({
+  mode: VexilUpdateModeSchema.default('notify'),
+  repo: z.string().min(1).default('Drommedhar/Vexil'),
+  checkIntervalMinutes: z.number().int().min(15).max(10080).default(60),
+  hasGithubToken: z.boolean().default(false),
+});
+export type VexilUpdateConfig = z.infer<typeof VexilUpdateConfigSchema>;
+
+export const DEFAULT_VEXIL_UPDATE_CONFIG: VexilUpdateConfig = {
+  mode: 'notify',
+  repo: 'Drommedhar/Vexil',
+  checkIntervalMinutes: 60,
+  hasGithubToken: false,
+};
+
+export const VexilUpdateStateSchema = z.enum([
+  'idle',
+  'checking',
+  'up_to_date',
+  'update_available',
+  'downloading',
+  'installing',
+  'error',
+]);
+export type VexilUpdateState = z.infer<typeof VexilUpdateStateSchema>;
+
+export const VexilUpdateStatusSchema = z.object({
+  state: VexilUpdateStateSchema.default('idle'),
+  currentVersion: z.string(),
+  latestVersion: z.string().optional(),
+  releaseUrl: z.string().optional(),
+  releaseNotes: z.string().optional(),
+  assetName: z.string().optional(),
+  assetSizeBytes: z.number().nonnegative().optional(),
+  downloadProgressPercent: z.number().min(0).max(100).optional(),
+  lastCheckedAt: z.string().optional(),
+  error: z.string().optional(),
+  dismissedVersion: z.string().optional(),
+});
+export type VexilUpdateStatus = z.infer<typeof VexilUpdateStatusSchema>;

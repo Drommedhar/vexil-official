@@ -8,6 +8,8 @@ import {
   type CliProviderId,
   type CliProviderUpdateStatus,
   type CliUpdateConfig,
+  type ClusterConfig,
+  type ClusterNodeInfo,
   type EffortLevel,
   type HostNetworkStatus,
   type LmStudioConfig,
@@ -21,6 +23,8 @@ import {
   type UsageCapBehavior,
   type UsageCapPolicy,
   type UsageDisplayMode,
+  type VexilUpdateConfig,
+  type VexilUpdateStatus,
   type WorkspaceMode,
 } from '@drommedhar/shared';
 import { postToHost } from '../vscodeApi.js';
@@ -28,6 +32,8 @@ import { UnifiedModelPicker } from './UnifiedModelPicker.js';
 import { LmStudioSettingsCard } from './LmStudioSettingsCard.js';
 import { CliUpdatesCard } from './CliUpdatesCard.js';
 import { NetworkSettingsCard } from './NetworkSettingsCard.js';
+import { ClusterSettingsCard } from './ClusterSettingsCard.js';
+import { VexilUpdateCard } from './VexilUpdateCard.js';
 import { GaugeIcon, ProviderIcon, RefreshIcon, ShieldIcon, SettingsIcon } from './Icons.js';
 
 interface SettingsViewProps {
@@ -43,6 +49,10 @@ interface SettingsViewProps {
   usageDisplayMode: UsageDisplayMode;
   showHiddenModels: boolean;
   localNetwork?: HostNetworkStatus;
+  clusterConfig?: ClusterConfig;
+  clusterNodes?: ClusterNodeInfo[];
+  vexilUpdateConfig?: VexilUpdateConfig;
+  vexilUpdateStatus?: VexilUpdateStatus;
 }
 
 const ALL_PERMISSIONS: PermissionMode[] = ['read-only', 'accept-edits', 'ask-in-chat', 'full-auto'];
@@ -61,6 +71,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   usageDisplayMode,
   showHiddenModels,
   localNetwork,
+  clusterConfig,
+  clusterNodes,
+  vexilUpdateConfig,
+  vexilUpdateStatus,
 }) => {
   const firstModel = models.find((m) => m.isAvailable) ?? models[0];
   const [fallbackPickProvider, setFallbackPickProvider] = useState<ProviderId>(
@@ -189,6 +203,12 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   return (
     <div className="dh-page-scroll">
       <div className="dh-settings-grid">
+        {/* Vexil GitHub Auto-Updates */}
+        <VexilUpdateCard config={vexilUpdateConfig} status={vexilUpdateStatus} />
+
+        {/* Multi-PC Parallel Worker Cluster */}
+        <ClusterSettingsCard clusterConfig={clusterConfig} clusterNodes={clusterNodes} />
+
         {/* Remote LAN Access & Auto-Discovery */}
         <NetworkSettingsCard network={localNetwork} />
 

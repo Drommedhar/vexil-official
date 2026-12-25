@@ -31,6 +31,7 @@ export interface ControlBridgeDeps {
   getPolicy?: () => OrchestratorPolicy;
   getPresets?: () => SubagentPreset[];
   onMemoryChanged?: () => void;
+  onNoSubagentModelsAvailable?: (reason: string) => void;
 }
 
 export class ControlBridgeServer {
@@ -118,20 +119,34 @@ export class ControlBridgeServer {
     caller?: { runId?: string; provider?: ProviderId; model?: string },
   ): Promise<unknown> {
     switch (tool) {
+      case 'list_cluster_nodes': {
+        return {
+          nodes: this.deps.subagentManager.getClusterNodes(),
+        };
+      }
+
       case 'list_available_models': {
         const state = this.deps.quotaAggregator.getState();
         const policy = this.deps.getPolicy?.() ?? DEFAULT_ORCHESTRATOR_POLICY;
         const presets = this.deps.getPresets?.() ?? [];
+        const clusterNodes = this.deps.subagentManager.getClusterNodes();
+        const delegation = delegationOptions(
+          policy,
+          state,
+          presets,
+          caller?.provider,
+          this.deps.subagentManager.getRuns(),
+          caller?.model,
+        );
+        if (delegation.slots > 0 && delegation.candidates.length === 0) {
+          this.deps.onNoSubagentModelsAvailable?.(
+            'list_available_models returned 0 eligible subagent models (quota exhausted or unavailable).',
+          );
+        }
         return {
           orchestratorPolicy: policy,
-          delegation: delegationOptions(
-            policy,
-            state,
-            presets,
-            caller?.provider,
-            this.deps.subagentManager.getRuns(),
-            caller?.model,
-          ),
+          clusterNodes,
+          delegation,
           providers: Object.values(state.quotas).map((q) => {
             const availableBuckets = q.buckets
               .filter((b) => b.status !== 'exhausted')
@@ -201,6 +216,9 @@ export class ControlBridgeServer {
             permissionMode: (args.permissionMode as PermissionMode | undefined) ?? 'read-only',
             workspaceMode: (args.workspaceMode as WorkspaceMode | undefined) ?? 'shared',
             cwd: typeof args.cwd === 'string' ? args.cwd : undefined,
+            targetHost: typeof args.targetHost === 'string' ? args.targetHost : undefined,
+            targetWorkspaceRoot:
+              typeof args.targetWorkspaceRoot === 'string' ? args.targetWorkspaceRoot : undefined,
             parentRunId: caller?.runId,
             conversationId: parentRun?.conversationId,
             turnMessageId: parentRun?.turnMessageId,
@@ -215,6 +233,8 @@ export class ControlBridgeServer {
           provider: run.provider,
           model: run.model,
           effort: run.effort,
+          hostId: run.hostId,
+          hostname: run.hostname ?? 'local',
           worktreePath: run.worktreePath,
         };
       }
@@ -397,9 +417,19 @@ export class ControlBridgeServer {
       }
 
       case 'memory_write': {
+        const validCategories = new Set<MemoryCategory>([
+          'project',
+          'decisions',
+          'preferences',
+          'handoffs',
+          'entries',
+        ]);
+        const rawCategory =
+          typeof args.category === 'string' ? (args.category.trim().toLowerCase() as MemoryCategory) : 'entries';
+        const category: MemoryCategory = validCategories.has(rawCategory) ? rawCategory : 'entries';
         const meta = await this.deps.memoryManager.writeEntry({
           title: String(args.title),
-          category: (args.category as MemoryCategory | undefined) ?? 'entries',
+          category,
           content: String(args.content),
           tags: Array.isArray(args.tags) ? args.tags.map(String) : [],
           scope: (args.scope as MemoryScope | undefined) ?? 'workspace',

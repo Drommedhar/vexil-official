@@ -3,6 +3,7 @@ import {
   EFFORT_LABELS,
   modelSupportsEffort,
   type AttachmentRef,
+  type ClusterNodeInfo,
   type EffortLevel,
   type ModelDescriptor,
   type PermissionMode,
@@ -21,6 +22,7 @@ interface ManualDispatchModalProps {
   models: ModelDescriptor[];
   quotas: Record<ProviderId, ProviderQuotaSnapshot>;
   presets: SubagentPreset[];
+  clusterNodes?: ClusterNodeInfo[];
   attachments: AttachmentRef[];
   onRemoveAttachment: (id: string) => void;
   onClearAttachments: () => void;
@@ -35,6 +37,7 @@ interface DraftAgentRow {
   effort: EffortLevel;
   permissionMode: PermissionMode;
   workspaceMode: WorkspaceMode;
+  targetHost: string;
 }
 
 function defaultModelFor(models: ModelDescriptor[], provider: ProviderId): ModelDescriptor | undefined {
@@ -49,11 +52,15 @@ export const ManualDispatchModal: React.FC<ManualDispatchModalProps> = ({
   models,
   quotas,
   presets,
+  clusterNodes = [],
   attachments,
   onRemoveAttachment,
   onClearAttachments,
   onClose,
 }) => {
+  const remoteClusterNodes = clusterNodes.filter(
+    (n) => !n.isLocal && n.online && n.paired && n.enabledForCluster,
+  );
   const [prompt, setPrompt] = useState('');
   const [rows, setRows] = useState<DraftAgentRow[]>(() => {
     const first = defaultModelFor(models, 'antigravity') ?? models[0];
@@ -66,6 +73,7 @@ export const ManualDispatchModal: React.FC<ManualDispatchModalProps> = ({
         effort: first?.defaultEffort ?? 'high',
         permissionMode: 'read-only',
         workspaceMode: 'shared',
+        targetHost: 'local',
       },
     ];
   });
@@ -87,6 +95,7 @@ export const ManualDispatchModal: React.FC<ManualDispatchModalProps> = ({
         effort: preset?.effort ?? m?.defaultEffort ?? 'high',
         permissionMode: preset?.permissionMode ?? 'read-only',
         workspaceMode: preset?.workspaceMode ?? 'shared',
+        targetHost: remoteClusterNodes.length > 0 ? 'auto' : 'local',
       },
     ]);
   };
@@ -111,6 +120,7 @@ export const ManualDispatchModal: React.FC<ManualDispatchModalProps> = ({
       prompt: trimmed,
       permissionMode: r.permissionMode,
       workspaceMode: r.workspaceMode,
+      targetHost: r.targetHost || undefined,
       attachments: attachments.length > 0 ? [...attachments] : undefined,
     }));
 
@@ -232,6 +242,23 @@ export const ManualDispatchModal: React.FC<ManualDispatchModalProps> = ({
                 <option value="accept-edits|shared">Write (shared)</option>
                 <option value="full-auto|worktree">Full-auto (worktree)</option>
               </select>
+
+              {remoteClusterNodes.length > 0 && (
+                <select
+                  className="dh-select"
+                  value={row.targetHost}
+                  onChange={(e) => updateRow(row.key, { targetHost: e.target.value })}
+                  title="Choose which PC executes this subagent"
+                >
+                  <option value="local">PC: Local</option>
+                  <option value="auto">PC: Auto (Spread)</option>
+                  {remoteClusterNodes.map((n) => (
+                    <option key={n.hostId} value={n.hostId}>
+                      PC: {n.hostname} ({n.activeSubagents}/{n.maxConcurrentSubagents})
+                    </option>
+                  ))}
+                </select>
+              )}
             </div>
           </div>
         );

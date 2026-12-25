@@ -124,6 +124,21 @@ function openWorkspace(
         reply?.(health());
         return;
       }
+      if (msg.type === 'prepare_handoff') {
+        void ready
+          .then(() => session.prepareForHotUpdateHandoff())
+          .then((summary) => {
+            reply?.({ type: 'handoff_ready', ...summary });
+            setTimeout(() => shutdown(true), 50);
+          })
+          .catch((err) => {
+            reply?.({
+              type: 'handoff_error',
+              error: err instanceof Error ? err.message : String(err),
+            });
+          });
+        return;
+      }
       if (msg.type === 'subscribe') {
         if (localSocket) {
           clients.set(localSocket, msg.enabled === true);
@@ -168,8 +183,11 @@ function openWorkspace(
     dispatch(frame, (event) => sendFrame(socket, event), socket);
   });
   const idle = setInterval(() => {
-    if (clients.size || remoteSubscribers.size || health().busy) lastActive = Date.now();
-    else if (Date.now() - lastActive >= 600_000) shutdown();
+    if (clients.size || remoteSubscribers.size || health().busy || session.isWaitingForQuotaRecovery()) {
+      lastActive = Date.now();
+    } else if (Date.now() - lastActive >= 600_000) {
+      shutdown();
+    }
   }, 15_000);
   function failed(error: unknown) {
     console.error(options.workspaceRoot, error);
@@ -212,6 +230,40 @@ function openWorkspace(
     shutdown,
     tray: options.tray,
     ready,
+    cluster: {
+      getCapabilities: () => session.getClusterCapabilities(),
+      getGitRemoteUrl: () => session.getGitRemoteUrl(),
+      spawnWorkerSubagent: async (req, inlineAttachments, onEvent) => {
+        await ready;
+        return session.spawnClusterWorkerSubagent(req, inlineAttachments, onEvent);
+      },
+      updateWorkerSubagent: async (params) => {
+        await ready;
+        return session.updateClusterWorkerSubagent(params);
+      },
+      cancelWorkerSubagent: async (remoteRunId) => {
+        await ready;
+        await session.cancelClusterWorkerSubagent(remoteRunId);
+      },
+      respondWorkerApproval: async (approvalId, approved) => {
+        await ready;
+        await session.respondClusterWorkerApproval(approvalId, approved);
+      },
+      answerWorkerQuestion: (questionId, answer, answeredBy) =>
+        session.answerClusterWorkerQuestion(questionId, answer, answeredBy),
+      getWorkerDiff: async (remoteRunId) => {
+        await ready;
+        return session.getClusterWorkerDiff(remoteRunId);
+      },
+      exportWorkerPatchBundle: async (remoteRunId) => {
+        await ready;
+        return session.exportClusterWorkerPatchBundle(remoteRunId);
+      },
+      applyWorkerWorktree: async (remoteRunId) => {
+        await ready;
+        return session.applyClusterWorkerWorktree(remoteRunId);
+      },
+    },
   };
 }
 
@@ -345,6 +397,74 @@ async function start(
         if (!target) return { stopped: true };
         if (target.health().busy) return { stopped: false, busy: true };
         return { stopped: target.shutdown() };
+      },
+      getClusterCapabilities: async () => {
+        let totalActive = 0;
+        let primaryProviders: import('@drommedhar/shared').ClusterNodeProviderSummary[] = [];
+        for (const s of sessions.values()) {
+          const caps = s.cluster?.getCapabilities();
+          if (!caps) continue;
+          totalActive += caps.activeSubagents;
+          if (primaryProviders.length === 0 && caps.providers.length > 0) {
+            primaryProviders = caps.providers;
+          }
+        }
+        return {
+          providers: primaryProviders,
+          activeSubagents: totalActive,
+        };
+      },
+      resolveClusterWorkspace: async ({ workspaceRoot, workspaceName, gitRemoteUrl }) => {
+        const normGit = (u?: string) =>
+          u?.trim().toLowerCase().replace(/^git@([^:]+):/, 'https://$1/').replace(/\.git$/, '').replace(/\/+$/, '');
+        if (workspaceRoot) {
+          const existing = findSession(workspaceRoot);
+          if (existing) return existing;
+          try {
+            const stat = await fs.stat(workspaceRoot);
+            if (stat.isDirectory()) {
+              const opts = await defaultOptionsForWorkspace(storageDir, path.resolve(workspaceRoot));
+              const opened = await register(opts.workspaceRoot, opts);
+              if (opened) return opened;
+            }
+          } catch {
+            // Fall through to workspace matching if explicit path doesn't exist on this PC.
+          }
+        }
+        const allWs = await listAllWorkspaces();
+        if (gitRemoteUrl) {
+          const wanted = normGit(gitRemoteUrl);
+          for (const s of sessions.values()) {
+            const url = await s.cluster?.getGitRemoteUrl().catch(() => undefined);
+            if (url && normGit(url) === wanted) return s;
+          }
+        }
+        if (workspaceName) {
+          const lowerName = workspaceName.toLowerCase();
+          const matchRunning = [...sessions.values()].find((s) => s.name.toLowerCase() === lowerName);
+          if (matchRunning) return matchRunning;
+          const matchKnown = allWs.find((w) => w.name.toLowerCase() === lowerName);
+          if (matchKnown) {
+            const opts = await defaultOptionsForWorkspace(storageDir, path.resolve(matchKnown.workspaceRoot));
+            const opened = await register(opts.workspaceRoot, opts);
+            if (opened) return opened;
+          }
+        }
+        const firstRunning = sessions.values().next().value;
+        if (firstRunning) return firstRunning;
+        const firstKnown = allWs[0];
+        if (firstKnown) {
+          const opts = await defaultOptionsForWorkspace(storageDir, path.resolve(firstKnown.workspaceRoot));
+          const opened = await register(opts.workspaceRoot, opts);
+          if (opened) return opened;
+        }
+        // Fallback: dedicated cluster scratch directory on this worker machine
+        const scratchDir = path.join(storageDir, 'cluster-scratch');
+        await fs.mkdir(scratchDir, { recursive: true });
+        const opts = await defaultOptionsForWorkspace(storageDir, scratchDir);
+        const opened = await register(opts.workspaceRoot, opts);
+        if (!opened) throw new Error('Could not initialize cluster worker session.');
+        return opened;
       },
     },
     initialOptions?.network,

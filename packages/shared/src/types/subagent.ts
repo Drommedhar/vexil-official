@@ -6,6 +6,7 @@ import {
   WorkspaceModeSchema,
 } from './provider.js';
 import { AttachmentRefSchema } from './attachment.js';
+import { RemotePlatformSchema } from './network.js';
 
 export const SubagentStatusSchema = z.enum([
   'queued',
@@ -94,6 +95,8 @@ export const SpawnSubagentRequestSchema = z.object({
   permissionMode: PermissionModeSchema.default('read-only'),
   workspaceMode: WorkspaceModeSchema.default('shared'),
   cwd: z.string().optional(),
+  targetHost: z.string().optional(),
+  targetWorkspaceRoot: z.string().optional(),
   parentRunId: z.string().optional(),
   conversationId: z.string().optional(),
   turnMessageId: z.string().optional(),
@@ -114,6 +117,11 @@ export const SubagentRunSchema = z.object({
   permissionMode: PermissionModeSchema,
   workspaceMode: WorkspaceModeSchema,
   cwd: z.string(),
+  hostId: z.string().optional(),
+  hostname: z.string().optional(),
+  hostPlatform: RemotePlatformSchema.optional(),
+  remoteRunId: z.string().optional(),
+  remoteWorkspaceRoot: z.string().optional(),
   worktreePath: z.string().optional(),
   sessionId: z.string().optional(),
   status: SubagentStatusSchema,

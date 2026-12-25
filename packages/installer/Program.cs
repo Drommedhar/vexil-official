@@ -42,6 +42,7 @@ namespace Vexil.Installer
                 Console.WriteLine("Usage: VexilSetup.exe [options]");
                 Console.WriteLine("  --check            Inspect installed versions and active sessions without modifying anything");
                 Console.WriteLine("  --quiet            Run headless installation without GUI");
+                Console.WriteLine("  --handoff          Checkpoint & take over active agent sessions, update Vexil, and seamlessly resume them");
                 Console.WriteLine("  --wait             Wait until all running Vexil sessions are idle before updating");
                 Console.WriteLine("  --force            Force-stop running Vexil sessions and update immediately");
                 Console.WriteLine("  --no-service       Skip installing standalone Vexil service & tray");
@@ -88,11 +89,13 @@ namespace Vexil.Installer
 
             try
             {
-                BusyResolutionStrategy strategy = opts.Force
-                    ? BusyResolutionStrategy.Force
-                    : opts.Wait
-                        ? BusyResolutionStrategy.WaitUntilIdle
-                        : BusyResolutionStrategy.Abort;
+                BusyResolutionStrategy strategy = opts.Handoff
+                    ? BusyResolutionStrategy.HotHandoff
+                    : opts.Force
+                        ? BusyResolutionStrategy.Force
+                        : opts.Wait
+                            ? BusyResolutionStrategy.WaitUntilIdle
+                            : BusyResolutionStrategy.Abort;
 
                 var result = engine.ExecuteAsync(
                     plan,
@@ -104,7 +107,7 @@ namespace Vexil.Installer
                         {
                             Console.Error.WriteLine($"  - {s.Workspace}: {s.FormatSummary()}");
                         }
-                        Console.Error.WriteLine("Re-run with --wait to wait until idle, or --force to stop active runs immediately.");
+                        Console.Error.WriteLine("Re-run with --handoff to hot-update and resume agents, --wait to wait until idle, or --force to stop active runs immediately.");
                         return Task.FromResult(BusyResolutionStrategy.Abort);
                     },
                     line => Console.WriteLine(line),
@@ -126,6 +129,7 @@ namespace Vexil.Installer
         public bool ShowHelp { get; set; }
         public bool CheckOnly { get; set; }
         public bool Quiet { get; set; }
+        public bool Handoff { get; set; }
         public bool Wait { get; set; }
         public bool Force { get; set; }
         public bool InstallService { get; set; } = true;
@@ -157,6 +161,10 @@ namespace Vexil.Installer
                     case "--quiet":
                     case "/quiet":
                         opts.Quiet = true;
+                        break;
+                    case "--handoff":
+                    case "--hot-update":
+                        opts.Handoff = true;
                         break;
                     case "--wait":
                         opts.Wait = true;

@@ -452,6 +452,9 @@ export function streamLmStudioChat(
         let thoughts = '';
         let finishReason: string | undefined;
         let lineBuf = '';
+        let rawBodyPreview = '';
+        let sawSseEvent = false;
+        let streamError: string | undefined;
         const toolCallMap = new Map<number, OpenAiToolCall>();
         const splitter = new ThinkTagSplitter();
 
@@ -467,12 +470,24 @@ export function streamLmStudioChat(
         const processLine = (rawLine: string) => {
           const line = rawLine.trim();
           if (!line.startsWith('data:')) return;
+          sawSseEvent = true;
           const dataStr = line.slice(5).trim();
           if (!dataStr || dataStr === '[DONE]') return;
 
           let parsed: {
+            error?: string | { message?: string };
             choices?: Array<{
               finish_reason?: string | null;
+              message?: {
+                content?: string | null;
+                reasoning_content?: string | null;
+                reasoning?: string | null;
+                tool_calls?: Array<{
+                  index?: number;
+                  id?: string;
+                  function?: { name?: string; arguments?: string };
+                }>;
+              };
               delta?: {
                 content?: string | null;
                 reasoning_content?: string | null;
@@ -491,13 +506,21 @@ export function streamLmStudioChat(
             return;
           }
 
+          if (parsed.error) {
+            streamError =
+              typeof parsed.error === 'string'
+                ? parsed.error
+                : parsed.error.message || JSON.stringify(parsed.error);
+            return;
+          }
+
           const choice = parsed.choices?.[0];
           if (!choice) return;
           if (choice.finish_reason) {
             finishReason = choice.finish_reason;
           }
 
-          const delta = choice.delta;
+          const delta = choice.delta ?? choice.message;
           if (!delta) return;
 
           const reasoning = delta.reasoning_content ?? delta.reasoning;
@@ -526,6 +549,9 @@ export function streamLmStudioChat(
 
         res.setEncoding('utf8');
         res.on('data', (chunk: string) => {
+          if (rawBodyPreview.length < 4096) {
+            rawBodyPreview += chunk.slice(0, 4096 - rawBodyPreview.length);
+          }
           lineBuf += chunk;
           const lines = lineBuf.split(/\r?\n/);
           lineBuf = lines.pop() ?? '';
@@ -535,12 +561,23 @@ export function streamLmStudioChat(
         });
         res.on('end', () => {
           if (lineBuf.trim()) processLine(lineBuf);
+          // Handle non-SSE JSON payloads (e.g. error object or non-streaming completion)
+          if (!sawSseEvent && rawBodyPreview.trim().startsWith('{')) {
+            processLine(`data: ${rawBodyPreview.trim()}`);
+          }
           splitter.flush(emitText, emitThought);
+          if (streamError) {
+            reject(new LmStudioHttpError(status || 500, `LM Studio stream error: ${streamError}`));
+            return;
+          }
           const toolCalls = Array.from(toolCallMap.entries())
             .sort((a, b) => a[0] - b[0])
             .map(([, call]) => call)
             .filter((call) => call.function.name.trim().length > 0);
           resolve({ content, thoughts, toolCalls, finishReason });
+        });
+        res.on('aborted', () => {
+          reject(new Error('LM Studio stream was aborted prematurely before completing.'));
         });
         res.on('error', reject);
       },

@@ -9,6 +9,9 @@ import {
   ModelDescriptorSchema,
   PermissionModeSchema,
   ProviderIdSchema,
+  VexilUpdateConfigSchema,
+  VexilUpdateModeSchema,
+  VexilUpdateStatusSchema,
   WorkspaceModeSchema,
 } from './types/provider.js';
 import { ProviderQuotaSnapshotSchema, UsageDisplayModeSchema } from './types/quota.js';
@@ -30,7 +33,12 @@ import {
   QueuedChatMessageSchema,
 } from './types/chat.js';
 import { OrchestratorPolicySchema, UsageCapPolicySchema } from './types/policy.js';
-import { RemoteStateSnapshotSchema } from './types/network.js';
+import {
+  ClusterConfigSchema,
+  ClusterNodeInfoSchema,
+  RemoteStateSnapshotSchema,
+  StandaloneWorkspaceStateSchema,
+} from './types/network.js';
 
 export const HarnessStateSnapshotSchema = z.object({
   quotas: z.object({
@@ -48,6 +56,8 @@ export const HarnessStateSnapshotSchema = z.object({
     claude: CliProviderUpdateStatusSchema,
     antigravity: CliProviderUpdateStatusSchema,
   }),
+  vexilUpdateConfig: VexilUpdateConfigSchema.optional(),
+  vexilUpdateStatus: VexilUpdateStatusSchema.optional(),
   activeConversationId: z.string(),
   conversations: z.array(ChatConversationMetaSchema),
   messages: z.array(ChatMessageSchema),
@@ -71,6 +81,8 @@ export const HarnessStateSnapshotSchema = z.object({
   }),
   orchestratorPolicy: OrchestratorPolicySchema,
   usageCapPolicy: UsageCapPolicySchema,
+  clusterConfig: ClusterConfigSchema.optional(),
+  clusterNodes: z.array(ClusterNodeInfoSchema).optional(),
   showHiddenModels: z.boolean(),
   isOrchestratorBusy: z.boolean(),
   activeOrchestratorRun: z
@@ -211,6 +223,7 @@ export const WebviewToHostMessageSchema = z.discriminatedUnion('type', [
   z.object({
     type: z.literal('apply_worktree'),
     runId: z.string().min(1),
+    destination: z.enum(['local', 'remote']).optional(),
   }),
   z.object({
     type: z.literal('save_preset'),
@@ -277,13 +290,43 @@ export const WebviewToHostMessageSchema = z.discriminatedUnion('type', [
     provider: CliProviderIdSchema.optional(),
   }),
   z.object({
+    type: z.literal('update_vexil_update_config'),
+    mode: VexilUpdateModeSchema.optional(),
+    repo: z.string().min(1).optional(),
+    checkIntervalMinutes: z.number().int().min(15).max(10080).optional(),
+    githubToken: z.union([z.string(), z.null()]).optional(),
+  }),
+  z.object({
+    type: z.literal('check_vexil_update'),
+  }),
+  z.object({
+    type: z.literal('install_vexil_update'),
+    strategy: z.enum(['handoff', 'wait', 'gui']).optional(),
+  }),
+  z.object({
+    type: z.literal('dismiss_vexil_update'),
+    version: z.string().min(1),
+  }),
+  z.object({
     type: z.literal('set_show_hidden_models'),
     showHidden: z.boolean(),
   }),
   z.object({
     type: z.literal('pick_attachments'),
-    source: z.enum(['workspace', 'external', 'active_editor']),
+    source: z.enum(['workspace', 'external', 'active_editor', 'images']),
     target: z.enum(['composer', 'dispatch']),
+  }),
+  z.object({
+    type: z.literal('upload_attachments'),
+    target: z.enum(['composer', 'dispatch']),
+    files: z.array(
+      z.object({
+        name: z.string().min(1),
+        mimeType: z.string().optional(),
+        dataUrl: z.string().optional(),
+        path: z.string().optional(),
+      }),
+    ),
   }),
   z.object({
     type: z.literal('save_pasted_image'),
@@ -361,6 +404,34 @@ export const WebviewToHostMessageSchema = z.discriminatedUnion('type', [
     type: z.literal('network_revoke_client'),
     clientId: z.string().min(1),
   }),
+  z.object({
+    type: z.literal('update_cluster_config'),
+    config: ClusterConfigSchema,
+  }),
+  z.object({
+    type: z.literal('refresh_cluster_nodes'),
+  }),
+  z.object({
+    type: z.literal('standalone_pick_workspace_folder'),
+    mode: z.enum(['switch', 'add']),
+  }),
+  z.object({
+    type: z.literal('standalone_set_workspace'),
+    workspaceRoot: z.string().min(1),
+    extraFolders: z.array(z.string()).optional(),
+  }),
+  z.object({
+    type: z.literal('standalone_add_workspace_folder'),
+    folderPath: z.string().min(1),
+  }),
+  z.object({
+    type: z.literal('standalone_remove_workspace_folder'),
+    folderPath: z.string().min(1),
+  }),
+  z.object({
+    type: z.literal('standalone_remove_recent_workspace'),
+    workspaceRoot: z.string().min(1),
+  }),
 ]);
 export type WebviewToHostMessage = z.infer<typeof WebviewToHostMessageSchema>;
 
@@ -404,6 +475,18 @@ export const HostToWebviewMessageSchema = z.discriminatedUnion('type', [
   z.object({
     type: z.literal('remote_state'),
     remote: RemoteStateSnapshotSchema,
+  }),
+  z.object({
+    type: z.literal('standalone_workspace_state'),
+    workspace: StandaloneWorkspaceStateSchema,
+  }),
+  z.object({
+    type: z.literal('diff_content'),
+    runId: z.string().optional(),
+    title: z.string().optional(),
+    content: z.string(),
+    isRemote: z.boolean().optional(),
+    hostname: z.string().optional(),
   }),
 ]);
 export type HostToWebviewMessage = z.infer<typeof HostToWebviewMessageSchema>;

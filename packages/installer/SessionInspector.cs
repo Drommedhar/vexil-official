@@ -139,6 +139,42 @@ namespace Vexil.Installer
             return string.Equals(type, "stopping", StringComparison.Ordinal);
         }
 
+        public static async Task<(bool Ready, int ActiveSubagents, bool OrchestratorBusy, int QueuedMessages, string Error)> RequestHandoffAsync(
+            WorkspaceSessionInfo session,
+            CancellationToken ct)
+        {
+            var resp = await SendCommandAsync(session.Port, session.Key, "prepare_handoff", 15000, ct).ConfigureAwait(false);
+            if (resp == null)
+            {
+                return (false, 0, false, 0, "Helper did not respond to prepare_handoff (older version).");
+            }
+            var type = resp.TryGetValue("type", out var t) ? t as string : null;
+            if (string.Equals(type, "handoff_ready", StringComparison.Ordinal))
+            {
+                var sub = resp.TryGetValue("activeSubagents", out var sObj) ? Convert.ToInt32(sObj) : 0;
+                var orch = resp.TryGetValue("orchestratorBusy", out var oObj) && Convert.ToBoolean(oObj);
+                var queued = resp.TryGetValue("queuedMessages", out var qObj) ? Convert.ToInt32(qObj) : 0;
+                return (true, sub, orch, queued, null);
+            }
+            var err = resp.TryGetValue("error", out var eObj) ? eObj as string : "Unexpected handoff response.";
+            return (false, 0, false, 0, err);
+        }
+
+        public static bool IsDesktopAppRunning()
+        {
+            try
+            {
+                var procs = Process.GetProcessesByName("Vexil");
+                var any = procs.Length > 0;
+                foreach (var p in procs) p.Dispose();
+                return any;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
         public static async Task WaitForProcessesToExitAsync(IEnumerable<int> pids, int timeoutMs, CancellationToken ct)
         {
             var unique = pids.Where(p => p > 0).Distinct().ToList();
@@ -168,7 +204,7 @@ namespace Vexil.Installer
             try
             {
                 using (var searcher = new ManagementObjectSearcher(
-                    "SELECT ProcessId, Name, CommandLine FROM Win32_Process WHERE Name = 'VexilTray.exe' OR Name = 'node.exe'"))
+                    "SELECT ProcessId, Name, CommandLine FROM Win32_Process WHERE Name = 'VexilTray.exe' OR Name = 'Vexil.exe' OR Name = 'node.exe'"))
                 using (var results = searcher.Get())
                 {
                     foreach (ManagementObject obj in results)
@@ -176,11 +212,13 @@ namespace Vexil.Installer
                         var pid = Convert.ToInt32(obj["ProcessId"]);
                         var name = obj["Name"]?.ToString() ?? "";
                         var cmd = obj["CommandLine"]?.ToString() ?? "";
-                        if (string.Equals(name, "VexilTray.exe", StringComparison.OrdinalIgnoreCase))
+                        if (string.Equals(name, "VexilTray.exe", StringComparison.OrdinalIgnoreCase) ||
+                            string.Equals(name, "Vexil.exe", StringComparison.OrdinalIgnoreCase))
                         {
                             found.Add((pid, name, cmd));
                         }
-                        else if (cmd.IndexOf("helper.js", StringComparison.OrdinalIgnoreCase) >= 0 &&
+                        else if ((cmd.IndexOf("helper.js", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                                  cmd.IndexOf("vexil-app.js", StringComparison.OrdinalIgnoreCase) >= 0) &&
                                  (cmd.IndexOf("vexil", StringComparison.OrdinalIgnoreCase) >= 0 ||
                                   cmd.IndexOf("drommedhar", StringComparison.OrdinalIgnoreCase) >= 0))
                         {

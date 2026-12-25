@@ -155,21 +155,29 @@ const VEXIL_BRIDGE_TOOLS: OpenAiToolDefinition[] = [
   {
     type: 'function',
     function: {
-      name: 'memory_list',
-      description: 'List shared Vexil memory notes (decisions, handoffs, architecture).',
-      parameters: { type: 'object', properties: {} },
+      name: 'memory_search',
+      description: 'Search or list shared Vexil memory notes (project, decisions, preferences, handoffs, entries).',
+      parameters: {
+        type: 'object',
+        properties: {
+          query: { type: 'string', description: 'Optional keyword search query' },
+          tags: { type: 'array', items: { type: 'string' } },
+          scope: { type: 'string', enum: ['workspace', 'global'] },
+        },
+      },
     },
   },
   {
     type: 'function',
     function: {
       name: 'memory_read',
-      description: 'Read a shared Vexil memory note by relativePath or id.',
+      description: 'Read a shared Vexil memory note by relative path (e.g. "handoffs/my-note.md").',
       parameters: {
         type: 'object',
+        required: ['path'],
         properties: {
-          id: { type: 'string' },
-          relativePath: { type: 'string' },
+          path: { type: 'string', description: 'Relative path from memory_search (e.g. "decisions/auth.md")' },
+          scope: { type: 'string', enum: ['workspace', 'global'], default: 'workspace' },
         },
       },
     },
@@ -178,15 +186,39 @@ const VEXIL_BRIDGE_TOOLS: OpenAiToolDefinition[] = [
     type: 'function',
     function: {
       name: 'memory_write',
-      description: 'Write a shared memory/handoff note visible to the Orchestrator and other agents.',
+      description:
+        'Write a shared memory/handoff note visible to the Orchestrator and all other agents. Works even in read-only mode.',
       parameters: {
         type: 'object',
-        required: ['title', 'category', 'content'],
+        required: ['title', 'content'],
         properties: {
-          title: { type: 'string' },
-          category: { type: 'string', enum: ['decisions', 'architecture', 'handoffs', 'findings', 'notes'] },
-          content: { type: 'string' },
+          title: { type: 'string', description: 'Short descriptive title for the memory note' },
+          category: {
+            type: 'string',
+            enum: ['project', 'decisions', 'preferences', 'handoffs', 'entries'],
+            default: 'entries',
+            description: 'Memory folder category',
+          },
+          content: { type: 'string', description: 'Markdown content to store in shared memory' },
           tags: { type: 'array', items: { type: 'string' } },
+          scope: { type: 'string', enum: ['workspace', 'global'], default: 'workspace' },
+          filename: { type: 'string', description: 'Optional explicit filename (without path)' },
+        },
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'web_fetch',
+      description: 'Fetch a public http(s) web page, docs URL, or JSON API and return readable text.',
+      parameters: {
+        type: 'object',
+        required: ['url'],
+        properties: {
+          url: { type: 'string' },
+          raw: { type: 'boolean' },
+          maxChars: { type: 'integer' },
         },
       },
     },
@@ -248,10 +280,10 @@ const VEXIL_BRIDGE_TOOLS: OpenAiToolDefinition[] = [
       description: 'Reply to a pending direct message from a sibling subagent.',
       parameters: {
         type: 'object',
-        required: ['messageId', 'answer'],
+        required: ['requestId', 'reply'],
         properties: {
-          messageId: { type: 'string' },
-          answer: { type: 'string' },
+          requestId: { type: 'string', description: 'The peer requestId from [PEER QUESTION]' },
+          reply: { type: 'string', description: 'Direct answer for the waiting peer subagent' },
         },
       },
     },
@@ -273,15 +305,145 @@ const VEXIL_BRIDGE_TOOLS: OpenAiToolDefinition[] = [
   },
 ];
 
-const VEXIL_BRIDGE_TOOL_NAMES = new Set(VEXIL_BRIDGE_TOOLS.map((t) => t.function.name));
+const VEXIL_ORCHESTRATOR_BRIDGE_TOOLS: OpenAiToolDefinition[] = [
+  {
+    type: 'function',
+    function: {
+      name: 'list_available_models',
+      description: 'List available providers, models, quotas, and cluster nodes.',
+      parameters: { type: 'object', properties: {} },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'list_cluster_nodes',
+      description: 'List local and paired LAN PCs available for parallel subagent execution.',
+      parameters: { type: 'object', properties: {} },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'spawn_subagent',
+      description: 'Spawn a subagent on a chosen provider/model (and optional targetHost in cluster).',
+      parameters: {
+        type: 'object',
+        required: ['role', 'provider', 'model', 'prompt'],
+        properties: {
+          role: { type: 'string' },
+          provider: { type: 'string', enum: ['codex', 'claude', 'antigravity', 'lmstudio'] },
+          model: { type: 'string' },
+          effort: { type: 'string' },
+          prompt: { type: 'string' },
+          permissionMode: { type: 'string', enum: ['read-only', 'accept-edits', 'ask-in-chat', 'full-auto'] },
+          workspaceMode: { type: 'string', enum: ['shared', 'worktree'] },
+          targetHost: { type: 'string' },
+        },
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'wait_for_subagents',
+      description: 'Event-driven wait for spawned subagents to finish, fail, or ask a question.',
+      parameters: {
+        type: 'object',
+        required: ['runIds'],
+        properties: {
+          runIds: { type: 'array', items: { type: 'string' } },
+          waitMode: { type: 'string', enum: ['all', 'any'] },
+        },
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'update_subagent',
+      description: 'Steer or resume a subagent with new instructions.',
+      parameters: {
+        type: 'object',
+        required: ['runId', 'message'],
+        properties: {
+          runId: { type: 'string' },
+          message: { type: 'string' },
+          mode: { type: 'string', enum: ['steer', 'interrupt_now', 'queue'] },
+        },
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'cancel_subagent',
+      description: 'Cancel a running subagent.',
+      parameters: {
+        type: 'object',
+        required: ['runId'],
+        properties: { runId: { type: 'string' } },
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'answer_subagent_question',
+      description: 'Answer a pending subagent question.',
+      parameters: {
+        type: 'object',
+        required: ['questionId', 'answer'],
+        properties: {
+          questionId: { type: 'string' },
+          answer: { type: 'string' },
+        },
+      },
+    },
+  },
+];
+
+const VEXIL_BRIDGE_TOOL_NAMES = new Set([
+  ...VEXIL_BRIDGE_TOOLS.map((t) => t.function.name),
+  ...VEXIL_ORCHESTRATOR_BRIDGE_TOOLS.map((t) => t.function.name),
+  'memory_list',
+]);
+
+function resolveBridgeEnv(env?: Record<string, string>): {
+  url: string;
+  token: string;
+  runId?: string;
+  provider?: string;
+  model?: string;
+  isOrchestrator: boolean;
+  allowOrchestration: boolean;
+} | undefined {
+  if (!env) return undefined;
+  const url = env.DROMMEDHAR_CONTROL_URL || env.VEXIL_CONTROL_URL;
+  const token = env.DROMMEDHAR_CONTROL_TOKEN || env.VEXIL_CONTROL_TOKEN;
+  if (!url || !token) return undefined;
+  return {
+    url,
+    token,
+    runId: env.DROMMEDHAR_RUN_ID || env.VEXIL_CALLER_RUN_ID,
+    provider: env.DROMMEDHAR_PROVIDER || 'lmstudio',
+    model: env.DROMMEDHAR_MODEL,
+    isOrchestrator: env.DROMMEDHAR_IS_ORCHESTRATOR === '1',
+    allowOrchestration: env.DROMMEDHAR_ALLOW_ORCHESTRATION === '1',
+  };
+}
 
 export function buildLocalToolsForContext(ctx: LocalToolExecutionContext): OpenAiToolDefinition[] {
   const tools: OpenAiToolDefinition[] = [...READ_TOOLS];
   if (ctx.permissionMode !== 'read-only') {
     tools.push(...WRITE_TOOLS);
   }
-  if (ctx.mcpServerEnv?.VEXIL_CONTROL_URL && ctx.mcpServerEnv?.VEXIL_CONTROL_TOKEN) {
+  const bridge = resolveBridgeEnv(ctx.mcpServerEnv);
+  if (bridge) {
     tools.push(...VEXIL_BRIDGE_TOOLS);
+    if (bridge.isOrchestrator && bridge.allowOrchestration) {
+      tools.push(...VEXIL_ORCHESTRATOR_BRIDGE_TOOLS);
+    }
   }
   return tools;
 }
@@ -336,19 +498,72 @@ async function walkWorkspaceFiles(
   return results;
 }
 
+const VALID_MEMORY_CATEGORIES = new Set([
+  'project',
+  'decisions',
+  'preferences',
+  'handoffs',
+  'entries',
+]);
+
+function normalizeBridgeCall(
+  rawTool: string,
+  rawArgs: Record<string, unknown>,
+): { tool: string; args: Record<string, unknown> } {
+  if (rawTool === 'memory_list') {
+    return { tool: 'memory_search', args: rawArgs };
+  }
+  if (rawTool === 'memory_read') {
+    const pathVal =
+      typeof rawArgs.path === 'string' && rawArgs.path.trim()
+        ? rawArgs.path
+        : typeof rawArgs.relativePath === 'string' && rawArgs.relativePath.trim()
+          ? rawArgs.relativePath
+          : typeof rawArgs.id === 'string'
+            ? rawArgs.id
+            : '';
+    return { tool: 'memory_read', args: { ...rawArgs, path: pathVal } };
+  }
+  if (rawTool === 'memory_write') {
+    const rawCat = typeof rawArgs.category === 'string' ? rawArgs.category.trim().toLowerCase() : '';
+    const category = VALID_MEMORY_CATEGORIES.has(rawCat) ? rawCat : 'entries';
+    return {
+      tool: 'memory_write',
+      args: {
+        ...rawArgs,
+        category,
+        tags: Array.isArray(rawArgs.tags) ? rawArgs.tags : [],
+        scope: rawArgs.scope === 'global' ? 'global' : 'workspace',
+      },
+    };
+  }
+  if (rawTool === 'reply_to_peer') {
+    return {
+      tool: 'reply_to_peer',
+      args: {
+        requestId: rawArgs.requestId ?? rawArgs.messageId,
+        reply: rawArgs.reply ?? rawArgs.answer,
+      },
+    };
+  }
+  return { tool: rawTool, args: rawArgs };
+}
+
 function callControlBridgeRpc(
-  env: Record<string, string>,
-  method: string,
-  args: Record<string, unknown>,
+  bridge: NonNullable<ReturnType<typeof resolveBridgeEnv>>,
+  rawTool: string,
+  rawArgs: Record<string, unknown>,
 ): Promise<string> {
+  const { tool, args } = normalizeBridgeCall(rawTool, rawArgs);
   return new Promise((resolve, reject) => {
-    const url = new URL('/rpc', env.VEXIL_CONTROL_URL);
+    const url = new URL('/rpc', bridge.url);
     const body = JSON.stringify({
-      method,
+      tool,
       args,
       caller: {
-        runId: env.VEXIL_CALLER_RUN_ID,
-        role: env.VEXIL_CALLER_ROLE,
+        runId: bridge.runId,
+        provider: bridge.provider,
+        model: bridge.model,
       },
     });
     const req = http.request(
@@ -359,7 +574,7 @@ function callControlBridgeRpc(
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          Authorization: `Bearer ${env.VEXIL_CONTROL_TOKEN}`,
+          Authorization: `Bearer ${bridge.token}`,
         },
         timeout: 0,
       },
@@ -373,6 +588,19 @@ function callControlBridgeRpc(
           if ((res.statusCode ?? 0) >= 400) {
             reject(new Error(text || `Control bridge HTTP ${res.statusCode}`));
             return;
+          }
+          try {
+            const parsed = JSON.parse(text) as { ok?: boolean; result?: unknown; error?: string };
+            if (parsed && typeof parsed === 'object' && 'ok' in parsed) {
+              if (!parsed.ok) {
+                reject(new Error(parsed.error || `Tool ${tool} failed`));
+                return;
+              }
+              resolve(JSON.stringify(parsed.result ?? { ok: true }, null, 2));
+              return;
+            }
+          } catch {
+            // Fall back to raw text response.
           }
           resolve(text);
         });
@@ -388,11 +616,18 @@ function runShellCommand(command: string, cwd: string, timeoutSec: number): Prom
   return new Promise((resolve) => {
     const isWin = process.platform === 'win32';
     const shell = isWin ? 'powershell.exe' : '/bin/sh';
-    const shellArgs = isWin ? ['-NoProfile', '-Command', command] : ['-c', command];
+    const shellArgs = isWin
+      ? ['-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-Command', command]
+      : ['-c', command];
     execFile(
       shell,
       shellArgs,
-      { cwd, timeout: Math.max(5, Math.min(300, timeoutSec)) * 1000, maxBuffer: 2 * 1024 * 1024 },
+      {
+        cwd,
+        timeout: Math.max(5, Math.min(300, timeoutSec)) * 1000,
+        maxBuffer: 2 * 1024 * 1024,
+        windowsHide: true,
+      },
       (err, stdout, stderr) => {
         const combined = [
           stdout?.trim() ? `STDOUT:\n${stdout.trim()}` : '',
@@ -416,8 +651,9 @@ export async function executeLocalTool(
   args: Record<string, unknown>,
   ctx: LocalToolExecutionContext,
 ): Promise<string> {
-  if (VEXIL_BRIDGE_TOOL_NAMES.has(name) && ctx.mcpServerEnv?.VEXIL_CONTROL_URL) {
-    return callControlBridgeRpc(ctx.mcpServerEnv, name, args);
+  const bridge = resolveBridgeEnv(ctx.mcpServerEnv);
+  if (VEXIL_BRIDGE_TOOL_NAMES.has(name) && bridge) {
+    return callControlBridgeRpc(bridge, name, args);
   }
 
   switch (name) {
@@ -511,7 +747,9 @@ export async function executeLocalTool(
 
     case 'write_file': {
       if (ctx.permissionMode === 'read-only') {
-        throw new Error('write_file is disabled in read-only mode.');
+        throw new Error(
+          'write_file is disabled in read-only mode. To save notes to shared memory, call the memory_write tool instead.',
+        );
       }
       const relPath = String(args.path ?? '');
       const target = resolveSandboxedPath(relPath, ctx.cwd, true);

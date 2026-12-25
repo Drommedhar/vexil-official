@@ -54,15 +54,32 @@ try {
 
     New-Item -ItemType Directory -Force -Path $outDir | Out-Null
 
-    # 1. Package VS Code VSIX & standalone helper zip if missing or rebuilding
+    # 1. Package VS Code VSIX & standalone desktop app + helper zip if missing or rebuilding
     $vscodeVsix = Join-Path $outDir "vexil-harness-$Version.vsix"
     $helperZip = Join-Path $outDir "vexil-helper-win-$Version.zip"
+    $desktopDist = Join-Path $root 'packages/desktop/dist'
     if (-not $SkipNodeBuild -or -not (Test-Path $vscodeVsix) -or -not (Test-Path $helperZip)) {
         Push-Location $extension
         try {
             node node_modules/@vscode/vsce/vsce package $Version --no-update-package-json --no-dependencies --allow-missing-repository --skip-license --out $vscodeVsix | Out-Host
-            $files = 'helper.js','vexil.js','VexilTray.exe','mcp-server.js','claude-statusline.js' | ForEach-Object { Join-Path $bundle $_ }
-            Compress-Archive -LiteralPath ($files + "$extension/HELPER.md") -DestinationPath $helperZip -Force
+            $stageDir = Join-Path ([IO.Path]::GetTempPath()) ("vexil-stage-" + [Guid]::NewGuid().ToString('N'))
+            New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
+            try {
+                if (Test-Path $desktopDist) {
+                    Copy-Item -Path (Join-Path $desktopDist '*') -Destination $stageDir -Recurse -Force
+                    Get-ChildItem -Path $stageDir -Include *.xml,*.pdb,*.map -File -Recurse | Remove-Item -Force -ErrorAction SilentlyContinue
+                } else {
+                    foreach ($f in @('helper.js','vexil.js','VexilTray.exe','mcp-server.js','claude-statusline.js')) {
+                        Copy-Item -LiteralPath (Join-Path $bundle $f) -Destination $stageDir -Force
+                    }
+                }
+                Copy-Item -LiteralPath (Join-Path $extension 'HELPER.md') -Destination $stageDir -Force
+                if (Test-Path $helperZip) { Remove-Item -LiteralPath $helperZip -Force }
+                Add-Type -AssemblyName System.IO.Compression.FileSystem
+                [System.IO.Compression.ZipFile]::CreateFromDirectory($stageDir, $helperZip, [System.IO.Compression.CompressionLevel]::Optimal, $false)
+            } finally {
+                Remove-Item -LiteralPath $stageDir -Recurse -Force -ErrorAction SilentlyContinue
+            }
         } finally {
             Pop-Location
         }

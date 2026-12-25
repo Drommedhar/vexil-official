@@ -177,6 +177,11 @@ function SubagentCard({
             )}
           </span>
           <strong className="vx-subagent-role">{run.role}</strong>
+          {run.hostname && (
+            <span className="dh-pill vx-host-badge" title={`Running on remote PC ${run.hostname}`}>
+              {run.hostname}
+            </span>
+          )}
           <span className="dh-pill vx-pill-icon vx-compact-model">
             <span>{run.model}</span>
             {run.effort !== 'default' && (
@@ -226,6 +231,14 @@ function SubagentCard({
             )}
           </span>
           <strong className="vx-subagent-role">{run.role}</strong>
+          {run.hostname && (
+            <span
+              className="dh-pill vx-host-badge"
+              title={`Executed on remote PC ${run.hostname}${run.remoteWorkspaceRoot ? ` (${run.remoteWorkspaceRoot})` : ''}`}
+            >
+              PC: {run.hostname}
+            </span>
+          )}
           <span className="dh-pill vx-pill-icon">
             <ProviderIcon provider={run.provider} size={11} />
             <span>{run.model}</span>
@@ -432,7 +445,7 @@ function SubagentCard({
         );
       })()}
 
-      {run.worktreePath && (
+      {(run.worktreePath || (run.hostId && run.workspaceMode === 'worktree')) && (
         <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
           <span style={{ fontSize: 11, color: 'var(--dh-muted)' }}>
             Changed files: {run.changedFiles?.length ?? 0}
@@ -447,10 +460,23 @@ function SubagentCard({
           <button
             type="button"
             className="dh-btn dh-btn-primary"
-            onClick={() => postToHost({ type: 'apply_worktree', runId: run.id })}
+            onClick={() =>
+              postToHost({ type: 'apply_worktree', runId: run.id, destination: 'local' })
+            }
           >
-            Apply to Workspace
+            {run.hostname ? 'Apply to Local Workspace' : 'Apply to Workspace'}
           </button>
+          {run.hostname && (
+            <button
+              type="button"
+              className="dh-btn"
+              onClick={() =>
+                postToHost({ type: 'apply_worktree', runId: run.id, destination: 'remote' })
+              }
+            >
+              Apply on {run.hostname}
+            </button>
+          )}
         </div>
       )}
 

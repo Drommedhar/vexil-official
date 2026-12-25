@@ -9,7 +9,12 @@ interface VsCodeApi {
 declare global {
   interface Window {
     acquireVsCodeApi?: () => VsCodeApi;
+    __VEXIL_STANDALONE__?: boolean;
   }
+}
+
+export function isStandaloneMode(): boolean {
+  return typeof window !== 'undefined' && window.__VEXIL_STANDALONE__ === true;
 }
 
 let cachedApi: VsCodeApi | undefined;
