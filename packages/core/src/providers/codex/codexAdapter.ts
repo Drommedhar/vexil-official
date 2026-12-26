@@ -269,6 +269,10 @@ export class CodexAdapter implements ProviderAdapter {
         '-c',
         'mcp_servers.vexil.startup_timeout_sec=30',
       );
+      // With approvalPolicy=never, Codex rejects prompts before our elicitation handler runs.
+      for (const tool of ['list_available_models', 'list_cluster_nodes', 'spawn_subagent', 'wait_for_subagents']) {
+        args.push('-c', `mcp_servers.vexil.tools.${tool}.approval_mode="approve"`);
+      }
       for (const [k, v] of Object.entries(mergedEnv)) {
         args.push('-c', `mcp_servers.vexil.env.${k}=${JSON.stringify(v)}`);
       }

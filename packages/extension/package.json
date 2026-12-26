@@ -3,7 +3,7 @@
   "displayName": "Vexil",
   "icon": "media/vexil.png",
   "description": "Multi-provider AI agent harness orchestrating Codex, Claude Code, and Antigravity with per-model 5h/weekly usage tracking, quota-cap recovery, live subagent steering, and shared memory.",
-  "version": "0.1.31",
+  "version": "0.1.32",
   "publisher": "vexil",
   "engines": {
     "vscode": "^1.95.0"
