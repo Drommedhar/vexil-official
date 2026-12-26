@@ -205,43 +205,32 @@ async function findNewestCodexBinary(explicitPath?: string): Promise<string | un
 export class CodexAdapter implements ProviderAdapter {
   readonly provider = 'codex' as const;
   private rpc: JsonRpcStdioClient | undefined;
-  private rpcMcpKey = '';
   private resolvedCliPath: string | undefined;
   private cliVersion: string | undefined;
   private cachedModels: ModelDescriptor[] = [];
   private accountLabel: string | undefined;
   private readonly threads = new Map<string, ActiveThreadState>();
+  private readonly pendingRuns = new Set<Promise<unknown>>();
   private readonly unsubByClient = new WeakMap<JsonRpcStdioClient, () => void>();
 
   constructor(private readonly options: CodexAdapterOptions = {}) {}
 
-  private async ensureClient(mcp?: {
-    scriptPath: string;
-    env?: Record<string, string>;
-  }): Promise<JsonRpcStdioClient> {
-    if (!this.resolvedCliPath) {
-      this.resolvedCliPath = await findNewestCodexBinary(this.options.explicitCliPath);
-    }
-    if (!this.resolvedCliPath) {
-      throw new Error('Codex CLI not found in PATH');
-    }
+  private async ensureClient(run?: StartRunOptions): Promise<JsonRpcStdioClient> {
+    this.resolvedCliPath ??= await findNewestCodexBinary(this.options.explicitCliPath);
+    if (!this.resolvedCliPath) throw new Error('Codex CLI not found in PATH');
 
-    const desiredKey = mcp ? `${mcp.scriptPath}|${JSON.stringify(mcp.env ?? {})}` : '';
-    if (this.rpc?.isRunning && (desiredKey === '' || this.rpcMcpKey === desiredKey)) {
-      return this.rpc;
-    }
-
-    // If we already have a running client with active threads and no MCP mismatch, reuse it.
-    if (this.rpc?.isRunning && this.threads.size > 0 && desiredKey !== this.rpcMcpKey) {
-      // Spawn a dedicated app-server with MCP configured for this run rather than killing active ones.
+    // Codex holds the thread writer after turn/completed. Only discovery can share a server.
+    if (run) {
+      const mcp = run.mcpServerScriptPath
+        ? { scriptPath: run.mcpServerScriptPath, env: run.mcpServerEnv }
+        : undefined;
       return this.createAndInitClient(this.resolvedCliPath, mcp);
     }
-
-    await this.disposeRpc();
-    const client = await this.createAndInitClient(this.resolvedCliPath, mcp);
-    this.rpc = client;
-    this.rpcMcpKey = desiredKey;
-    return client;
+    if (!this.rpc?.isRunning) {
+      await this.disposeRpc();
+      this.rpc = await this.createAndInitClient(this.resolvedCliPath);
+    }
+    return this.rpc;
   }
 
   private async createAndInitClient(
@@ -280,8 +269,13 @@ export class CodexAdapter implements ProviderAdapter {
 
     const client = new JsonRpcStdioClient(cliPath, args, this.options.registry, this.options.accountEnv);
     this.attachHandlers(client);
-    await client.ensureStarted({ name: 'vexil', version: '0.1.0' });
-    return client;
+    try {
+      await client.ensureStarted({ name: 'vexil', version: '0.1.0' });
+      return client;
+    } catch (error) {
+      await client.dispose();
+      throw error;
+    }
   }
 
   private attachHandlers(client: JsonRpcStdioClient): void {
@@ -462,12 +456,16 @@ export class CodexAdapter implements ProviderAdapter {
   }
 
   async startRun(options: StartRunOptions): Promise<LiveRunHandle> {
-    const client = await this.ensureClient(
-      options.mcpServerScriptPath
-        ? { scriptPath: options.mcpServerScriptPath, env: options.mcpServerEnv }
-        : undefined,
-    );
-    const dedicatedClient = client !== this.rpc;
+    const client = await this.ensureClient(options);
+    try {
+      return await this.startThread(client, options);
+    } catch (error) {
+      await client.dispose();
+      throw error;
+    }
+  }
+
+  private async startThread(client: JsonRpcStdioClient, options: StartRunOptions): Promise<LiveRunHandle> {
     const effectivePermissionMode: PermissionMode = options.restrictToCoordination
       ? 'read-only'
       : options.permissionMode;
@@ -543,17 +541,19 @@ export class CodexAdapter implements ProviderAdapter {
       await startTurn(options.prompt, undefined, undefined, options.attachments);
     } catch (err: unknown) {
       this.threads.delete(threadId);
-      if (dedicatedClient) await client.dispose();
       throw err;
     }
 
-    const cleanupDedicated = async (): Promise<void> => {
-      if (dedicatedClient) {
-        this.unsubByClient.get(client)?.();
-        this.unsubByClient.delete(client);
+    const finished = completionPromise.finally(async () => {
+      this.unsubByClient.get(client)?.();
+      this.unsubByClient.delete(client);
+      try {
         await client.dispose();
+      } finally {
+        this.pendingRuns.delete(finished);
       }
-    };
+    });
+    this.pendingRuns.add(finished);
 
     return {
       provider: 'codex',
@@ -607,6 +607,10 @@ export class CodexAdapter implements ProviderAdapter {
         return 'delivered_next_turn';
       },
       cancel: async () => {
+        if (state.completed) {
+          await finished;
+          return;
+        }
         const turnId = state.activeTurnId;
         state.completed = true;
         state.activeTurnId = undefined;
@@ -619,15 +623,9 @@ export class CodexAdapter implements ProviderAdapter {
         }
         this.threads.delete(state.threadId);
         state.resolveCompletion({ outputText: state.output.text, sessionId: state.threadId });
-        await cleanupDedicated();
+        await finished;
       },
-      waitForCompletion: async () => {
-        try {
-          return await completionPromise;
-        } finally {
-          await cleanupDedicated();
-        }
-      },
+      waitForCompletion: () => finished,
     };
   }
 
@@ -760,7 +758,10 @@ export class CodexAdapter implements ProviderAdapter {
           })
           .catch((err: unknown) => {
             const msg = err instanceof Error ? err.message : String(err);
+            state.completed = true;
+            this.threads.delete(threadId);
             state.onEvent({ type: 'error', message: msg });
+            state.rejectCompletion(new Error(msg));
           });
         return;
       }
@@ -788,7 +789,6 @@ export class CodexAdapter implements ProviderAdapter {
       this.unsubByClient.delete(this.rpc);
       await this.rpc.dispose();
       this.rpc = undefined;
-      this.rpcMcpKey = '';
     }
   }
 
@@ -812,6 +812,7 @@ export class CodexAdapter implements ProviderAdapter {
       }
     }
     this.threads.clear();
+    await Promise.allSettled(this.pendingRuns);
     await this.disposeRpc();
   }
 }
