@@ -165,7 +165,7 @@ describe('Codex quota and multi-bucket split detection', () => {
             limitName: 'GPT-5.2 Mini',
             normalModelSlug: 'gpt-5.2-mini',
             planType: 'pro',
-            primary: { usedPercent: 12, windowDurationMins: 300, resetsAt: 1797100000 },
+            primary: { usedPercent: 12.34, windowDurationMins: 300, resetsAt: 1797100000 },
             secondary: { usedPercent: 10, windowDurationMins: 10080, resetsAt: 1797600000 },
           },
         },
@@ -174,6 +174,9 @@ describe('Codex quota and multi-bucket split detection', () => {
     );
 
     expect(snapshot.availability).toBe('partially_available');
+    expect(snapshot.buckets.map(b => b.window5h)).toContainEqual(
+      expect.objectContaining({ usedPercent: 12.34, remainingPercent: 87.66 }),
+    );
     const bound = bindModelsToBuckets(snapshot, models);
     expect(bound.find((m) => m.id === 'gpt-5.2-codex')?.isAvailable).toBe(false);
     expect(bound.find((m) => m.id === 'gpt-5.2-mini')?.isAvailable).toBe(true);

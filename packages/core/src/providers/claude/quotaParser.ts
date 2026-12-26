@@ -241,14 +241,14 @@ function normalizeUsedPercent(raw: ClaudeRateLimitWindowRaw): number | undefined
     const pct = raw.utilization_precise <= 1 && raw.utilization_precise > 0 && (raw.utilization ?? 0) <= 1
       ? raw.utilization_precise * 100
       : raw.utilization_precise;
-    return Math.max(0, Math.min(100, Math.round(pct * 10) / 10));
+    return Math.max(0, Math.min(100, Math.round(pct * 100) / 100));
   }
   if (typeof raw.used_percentage === 'number' && !Number.isNaN(raw.used_percentage)) {
-    return Math.max(0, Math.min(100, Math.round(raw.used_percentage * 10) / 10));
+    return Math.max(0, Math.min(100, Math.round(raw.used_percentage * 100) / 100));
   }
   if (typeof raw.utilization === 'number' && !Number.isNaN(raw.utilization)) {
     const pct = raw.utilization <= 1 && raw.utilization > 0 ? raw.utilization * 100 : raw.utilization;
-    return Math.max(0, Math.min(100, Math.round(pct * 10) / 10));
+    return Math.max(0, Math.min(100, Math.round(pct * 100) / 100));
   }
   return undefined;
 }
@@ -259,7 +259,7 @@ function toWindow(raw: ClaudeRateLimitWindowRaw | null | undefined, windowMins: 
   if (usedPercent === undefined) return undefined;
   return {
     usedPercent,
-    remainingPercent: Math.round((100 - usedPercent) * 10) / 10,
+    remainingPercent: Math.round((100 - usedPercent) * 100) / 100,
     resetsAt: normalizeResetIso(raw.resets_at ?? raw.resetsAt),
     windowMins,
   };
@@ -389,10 +389,10 @@ export function parseClaudeGetUsageResponse(
           ? entry.percent
           : undefined;
     if (used === undefined) continue;
-    const rounded = Math.max(0, Math.min(100, Math.round(used * 10) / 10));
+    const rounded = Math.max(0, Math.min(100, Math.round(used * 100) / 100));
     const win: QuotaWindow = {
       usedPercent: rounded,
-      remainingPercent: Math.round((100 - rounded) * 10) / 10,
+      remainingPercent: Math.round((100 - rounded) * 100) / 100,
       resetsAt: normalizeResetIso(entry.resets_at),
       windowMins: entry.group === 'session' ? 300 : 10080,
     };
@@ -569,7 +569,7 @@ export function mergeClaudeRateLimitEvent(
   let usedPercent: number | undefined;
   if (typeof info.utilization === 'number' && !Number.isNaN(info.utilization)) {
     const pct = info.utilization <= 1 ? info.utilization * 100 : info.utilization;
-    usedPercent = Math.max(0, Math.min(100, Math.round(pct * 10) / 10));
+    usedPercent = Math.max(0, Math.min(100, Math.round(pct * 100) / 100));
   } else if (isRejected) {
     usedPercent = 100;
   }
@@ -606,7 +606,7 @@ export function mergeClaudeRateLimitEvent(
   if (usedPercent !== undefined) {
     const updatedWindow: QuotaWindow = {
       usedPercent,
-      remainingPercent: Math.round((100 - usedPercent) * 10) / 10,
+      remainingPercent: Math.round((100 - usedPercent) * 100) / 100,
       resetsAt,
       windowMins: isFiveHour ? 300 : 10080,
     };

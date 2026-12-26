@@ -120,7 +120,8 @@ namespace Vexil.Installer
             Action<string> log,
             Action<InstallProgress> progress,
             CancellationToken ct,
-            Func<bool> isForceRequested = null)
+            Func<bool> isForceRequested = null,
+            bool handoffMode = false)
         {
             var warnings = new List<string>();
             var env = DetectEnvironment();
@@ -142,7 +143,6 @@ namespace Vexil.Installer
 
             var busySessions = sessions.Where(s => s.Busy).ToList();
             var forceMode = false;
-            var handoffMode = false;
             var wasDesktopAppRunning = SessionInspector.IsDesktopAppRunning();
 
             if (busySessions.Count > 0)
@@ -237,10 +237,7 @@ namespace Vexil.Installer
                         }
                         else
                         {
-                            var warn = $"Handoff checkpoint fallback for {s.Workspace}: {res.Error}";
-                            warnings.Add(warn);
-                            log("  WARN: " + warn);
-                            await SessionInspector.RequestGracefulShutdownAsync(s, ct).ConfigureAwait(false);
+                            throw new InvalidOperationException($"Could not checkpoint {s.Workspace}: {res.Error}");
                         }
                     }
                     await SessionInspector.WaitForProcessesToExitAsync(pids, 8000, ct).ConfigureAwait(false);

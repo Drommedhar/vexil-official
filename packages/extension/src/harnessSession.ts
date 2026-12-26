@@ -79,7 +79,7 @@ import { ClusterManager, type InlineClusterAttachment } from './clusterManager.j
 
 declare const __VEXIL_VERSION__: string | undefined;
 const VEXIL_RUNTIME_VERSION =
-  typeof __VEXIL_VERSION__ === 'string' ? __VEXIL_VERSION__ : '0.1.30';
+  typeof __VEXIL_VERSION__ === 'string' ? __VEXIL_VERSION__ : '0.1.31';
 
 const PRESETS_STORAGE_KEY = 'vexil.presets.v1';
 const ORCH_CONFIG_STORAGE_KEY = 'vexil.orchestratorConfig.v1';
@@ -540,9 +540,7 @@ export class HarnessSession {
         activeOrchRun.sessionId;
     }
 
-    const liveSubagents = this.getLiveSubagents().filter(
-      (r) => !r.conversationId || r.conversationId === this.activeConversation.meta.id,
-    );
+    const liveSubagents = this.getLiveSubagents();
 
     const waitingForQuota = Boolean(
       this.pendingQuotaRecovery &&
@@ -626,10 +624,11 @@ export class HarnessSession {
     try {
       const raw = await fs.readFile(handoffPath, 'utf8');
       handoff = JSON.parse(raw) as HotUpdateHandoffState;
-    } catch {
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+        console.warn('[vexil-handoff] Cannot read checkpoint:', error);
+      }
       return;
-    } finally {
-      await fs.unlink(handoffPath).catch(() => {});
     }
 
     if (!handoff || handoff.version !== 1) return;
@@ -650,6 +649,7 @@ export class HarnessSession {
     }
 
     const resumedRuns: SubagentRun[] = [];
+    const failed: HotUpdateHandoffSubagent[] = [];
     for (const saved of handoff.activeSubagents ?? []) {
       const hasSession = Boolean(saved.sessionId);
       const todoSummary =
@@ -686,23 +686,34 @@ export class HarnessSession {
             enforcePolicy: false,
           },
         );
+        if (run.status === 'failed') throw new Error(run.error ?? 'Worker failed to start');
         resumedRuns.push(run);
       } catch (err) {
+        failed.push(saved);
         console.warn(`[vexil-handoff] Could not resume subagent ${saved.role}:`, err);
       }
     }
 
-    const totalResumed = resumedRuns.length + (handoff.orchestrator?.wasBusy ? 1 : 0);
-    if (totalResumed > 0 || this.queuedMessages.length > 0) {
-      this.toast(
-        'info',
-        `Vexil updated — resumed ${resumedRuns.length} subagent(s)${
-          handoff.orchestrator?.wasBusy ? ' + Orchestrator' : ''
-        } with worktrees & queues intact.`,
-      );
+    const currentFailures = failed.filter(
+      worker => !worker.conversationId || worker.conversationId === this.activeConversation.meta.id,
+    );
+    const restartOrchestrator = handoff.orchestrator.wasBusy ||
+      (currentFailures.length > 0 && !handoff.waitingForQuotaRecovery);
+    const recoveryPath = handoffPath + '.recovery-' + crypto.randomUUID();
+    if (failed.length || restartOrchestrator) {
+      await fs.rename(handoffPath, recoveryPath);
+      if (failed.length) {
+        this.toast('warning', `Could not restart ${failed.length} worker(s). Checkpoint saved at ${recoveryPath}`);
+      }
+    } else {
+      await fs.unlink(handoffPath);
     }
 
-    if (handoff.orchestrator?.wasBusy) {
+    if (resumedRuns.length) {
+      this.toast('info', `Vexil updated — resumed ${resumedRuns.length} subagent(s).`);
+    }
+
+    if (restartOrchestrator) {
       const orch = handoff.orchestrator;
       if (orch.sessionId && orch.provider) {
         this.activeConversation.orchestratorSessionByProvider[orch.provider] = orch.sessionId;
@@ -725,7 +736,10 @@ export class HarnessSession {
           ? `Your partial output right before the update:\n${orch.partialOutput}`
           : '',
         resumedList,
-        resumedRuns.length > 0
+        ...currentFailures.map(worker =>
+          `Failed to restart ${worker.role} in ${worker.worktreePath ?? worker.cwd}. Review the existing work and take over or reassign this task:\n${worker.prompt}\n${worker.outputTail ?? ''}`,
+        ),
+        resumedRuns.length > 0 && !failed.length
           ? 'The subagents above are already running again. Acknowledge briefly and yield cleanly (Vexil will ping you as each subagent stops) unless immediate coordination is needed.'
           : 'Continue seamlessly from where you left off before the update.',
       ]
@@ -745,6 +759,11 @@ export class HarnessSession {
         permissionMode,
         recordUserMessage: false,
       }).then((outcome) => {
+        if (outcome.completed && !failed.length) {
+          void fs.unlink(recoveryPath).catch(error => console.warn('[vexil-handoff] Cleanup failed:', error));
+        } else if (!outcome.completed) {
+          this.toast('warning', `Orchestrator did not finish. Checkpoint saved at ${recoveryPath}`);
+        }
         this.drainAfterOrchestratorTurn(outcome.convIdAtStart);
       });
       this.pushState();
@@ -3418,6 +3437,8 @@ export class HarnessSession {
   }
 
   dispose(): void {
+    this.manualStopRequested = true;
+    this.pendingForcedSwitch = undefined;
     this.cliUpdateManager.stopScheduler();
     this.vexilUpdater.stopScheduler();
     this.clearPendingSubagentWake();

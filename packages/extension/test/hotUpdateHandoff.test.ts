@@ -40,7 +40,9 @@ afterEach(async () => {
 });
 
 describe('Hot-Update Session Handoff and Resume', () => {
-  it('checkpoints running orchestrator, active subagent, todos, and queue, then seamlessly hands them over to a restarted HarnessSession', async () => {
+  it.each(['running', 'unavailable', 'absent'])('restores a session with worker %s', async (workerState) => {
+    const hasWorker = workerState !== 'absent';
+    const failWorker = workerState === 'unavailable';
     const startedRuns: Array<{ provider: ProviderId; opts: StartRunOptions }> = [];
     const resolvers = new Map<string, (out: { outputText: string; sessionId?: string }) => void>();
 
@@ -132,22 +134,24 @@ describe('Hot-Update Session Handoff and Resume', () => {
       const mgr1 = (session1 as unknown as { subagentManager: SubagentManager }).subagentManager;
       origOrchSessionId = mgr1.getRun(orchRunId)!.sessionId!;
 
-      const worker = await mgr1.spawnSubagent({
-        role: 'Backend Worker',
-        provider: 'codex',
-        model: 'codex-m',
-        effort: 'high',
-        prompt: 'Implement streaming parser',
-        permissionMode: 'accept-edits',
-        workspaceMode: 'shared',
-        parentRunId: orchRunId,
-        todos: [
-          { id: 't1', text: 'Parse headers', status: 'completed' },
-          { id: 't2', text: 'Handle reconnects', status: 'in_progress' },
-        ],
-      });
-      await waitFor(() => startedRuns.length === 2);
-      origWorkerSessionId = mgr1.getRun(worker.id)!.sessionId!;
+      if (hasWorker) {
+        const worker = await mgr1.spawnSubagent({
+          role: 'Backend Worker',
+          provider: 'codex',
+          model: 'codex-m',
+          effort: 'high',
+          prompt: 'Implement streaming parser',
+          permissionMode: 'accept-edits',
+          workspaceMode: 'shared',
+          parentRunId: orchRunId,
+          todos: [
+            { id: 't1', text: 'Parse headers', status: 'completed' },
+            { id: 't2', text: 'Handle reconnects', status: 'in_progress' },
+          ],
+        });
+        await waitFor(() => startedRuns.length === 2);
+        origWorkerSessionId = mgr1.getRun(worker.id)!.sessionId!;
+      }
 
       // Queue a follow-up message while busy
       await session1.handleWebviewMessage({
@@ -162,7 +166,7 @@ describe('Hot-Update Session Handoff and Resume', () => {
 
       // 2. Installer requests live hot-update handoff
       const summary = await session1.prepareForHotUpdateHandoff();
-      expect(summary.activeSubagents).toBe(1);
+      expect(summary.activeSubagents).toBe(hasWorker ? 1 : 0);
       expect(summary.orchestratorBusy).toBe(true);
       expect(summary.queuedMessages).toBe(1);
 
@@ -171,25 +175,34 @@ describe('Hot-Update Session Handoff and Resume', () => {
       session1.dispose();
     }
 
-    // 3. New version starts a fresh HarnessSession -> must automatically resume BOTH subagent & orchestrator!
     const events2: HelperEvent[] = [];
     const session2 = new HarnessSession(baseOpts, (ev) => events2.push(ev));
+    if (failWorker) {
+      const manager = (session2 as unknown as { subagentManager: SubagentManager }).subagentManager;
+      vi.spyOn(manager, 'spawnSubagent').mockRejectedValueOnce(new Error('Worker unavailable'));
+    }
     await session2.initialize();
 
     try {
-      await waitFor(() => startedRuns.length === 4);
-
-      const resumedWorker = startedRuns[2]!;
-      expect(resumedWorker.provider).toBe('codex');
-      expect(resumedWorker.opts.resumeSessionId).toBe(origWorkerSessionId);
-      expect(resumedWorker.opts.prompt).toContain('[VEXIL HOT-UPDATE RESUME]');
-      expect(resumedWorker.opts.prompt).toContain('Handle reconnects');
-
-      const resumedOrch = startedRuns[3]!;
+      const expectedRuns = 2 + Number(hasWorker) + Number(workerState === 'running');
+      await waitFor(() => startedRuns.length === expectedRuns);
+      const resumedOrch = startedRuns[expectedRuns - 1]!;
       expect(resumedOrch.provider).toBe('claude');
       expect(resumedOrch.opts.resumeSessionId).toBe(origOrchSessionId);
       expect(resumedOrch.opts.prompt).toContain('[VEXIL HOT-UPDATE RESUME]');
-      expect(resumedOrch.opts.prompt).toContain('Backend Worker');
+      if (hasWorker) expect(resumedOrch.opts.prompt).toContain('Backend Worker');
+
+      if (failWorker) {
+        expect(resumedOrch.opts.prompt).toContain('Implement streaming parser');
+        const files = await fs.readdir(path.join(storageDir, 'helpers'), { recursive: true });
+        expect(files.some(file => file.includes('handoff-resume.json.recovery-'))).toBe(true);
+      } else if (hasWorker) {
+        const resumedWorker = startedRuns[2]!;
+        expect(resumedWorker.provider).toBe('codex');
+        expect(resumedWorker.opts.resumeSessionId).toBe(origWorkerSessionId);
+        expect(resumedWorker.opts.prompt).toContain('[VEXIL HOT-UPDATE RESUME]');
+        expect(resumedWorker.opts.prompt).toContain('Handle reconnects');
+      }
 
       // Queued message should still be preserved in the new session!
       const lastSnap = [...events2].reverse().find((e) => e.type === 'state_snapshot');
@@ -200,7 +213,6 @@ describe('Hot-Update Session Handoff and Resume', () => {
         );
       }
 
-      resolvers.get(resumedWorker.opts.runId)?.({ outputText: 'Finished after hot update!' });
       resolvers.get(resumedOrch.opts.runId)?.({ outputText: 'All resumed cleanly.' });
     } finally {
       session2.dispose();

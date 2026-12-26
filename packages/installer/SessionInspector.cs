@@ -94,7 +94,7 @@ namespace Vexil.Installer
 
             var port = ComputePort(key);
             var health = await SendCommandAsync(port, key, "health", 2500, ct).ConfigureAwait(false);
-            if (health == null) return null;
+            if (health == null || !health.TryGetValue("type", out var type) || !Equals(type, "health")) return null;
 
             var workspace = (health.TryGetValue("workspace", out var w) ? w as string : null) ?? fallbackWorkspace ?? helperDir;
             var pid = health.TryGetValue("pid", out var pObj) ? Convert.ToInt32(pObj) : 0;
@@ -318,9 +318,18 @@ namespace Vexil.Installer
 
                         await writer.WriteLineAsync(Json.Serialize(new { type = commandType })).ConfigureAwait(false);
 
-                        var replyLine = await ReadLineWithTimeoutAsync(reader, timeoutMs, ct).ConfigureAwait(false);
-                        if (string.IsNullOrWhiteSpace(replyLine)) return null;
-                        return Json.DeserializeObject(replyLine) as Dictionary<string, object>;
+                        // Helpers broadcast status changes while stopping agents for a handoff.
+                        var timer = Stopwatch.StartNew();
+                        while (timer.ElapsedMilliseconds < timeoutMs)
+                        {
+                            var remaining = timeoutMs - (int)timer.ElapsedMilliseconds;
+                            var line = await ReadLineWithTimeoutAsync(reader, Math.Max(1, remaining), ct).ConfigureAwait(false);
+                            if (string.IsNullOrWhiteSpace(line)) return null;
+                            var reply = Json.DeserializeObject(line) as Dictionary<string, object>;
+                            if (reply == null || !reply.TryGetValue("type", out var type)) return null;
+                            if (!Equals(type, "status") && !Equals(type, "preference")) return reply;
+                        }
+                        return null;
                     }
                 }
             }

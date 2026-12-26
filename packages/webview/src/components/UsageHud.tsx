@@ -72,22 +72,16 @@ function formatBucketInlineMetrics(
 ): { windows: InlineWindowMetric[]; severity: 'ok' | 'warn' | 'err' } {
   const windows: InlineWindowMetric[] = [];
   if (bucket.window5h) {
-    const val = Math.round(
-      mode === 'remaining' ? bucket.window5h.remainingPercent : bucket.window5h.usedPercent,
-    );
     windows.push({
       label: windowLabel(bucket.window5h, '5h'),
-      pct: val,
+      pct: bucket.window5h[mode === 'remaining' ? 'remainingPercent' : 'usedPercent'],
       resetText: formatDurationUntil(bucket.window5h.resetsAt, nowMs, true),
     });
   }
   if (bucket.windowWeekly) {
-    const val = Math.round(
-      mode === 'remaining' ? bucket.windowWeekly.remainingPercent : bucket.windowWeekly.usedPercent,
-    );
     windows.push({
       label: windowLabel(bucket.windowWeekly, '7d'),
-      pct: val,
+      pct: bucket.windowWeekly[mode === 'remaining' ? 'remainingPercent' : 'usedPercent'],
       resetText: formatDurationUntil(bucket.windowWeekly.resetsAt, nowMs, true),
     });
   }
@@ -99,7 +93,7 @@ function formatBucketInlineMetrics(
 }
 
 function formatResetTooltip(win: QuotaWindow, resetStr: string | undefined): string {
-  const parts: string[] = [win.description ?? `${win.remainingPercent}% remaining`];
+  const parts: string[] = [win.description ?? `${win.remainingPercent.toFixed(2)}% remaining`];
   if (resetStr && win.resetsAt) {
     const parsed = Date.parse(win.resetsAt);
     if (Number.isNaN(parsed)) {
@@ -202,7 +196,7 @@ function WindowBar({
     <div className="dh-bar-wrap" title={formatResetTooltip(win, resetStr)}>
       <div className="dh-bar-label">
         <span>
-          {windowLabel(win, label)}: <strong>{Math.round(pct)}%</strong>{' '}
+          {windowLabel(win, label)}: <strong>{pct.toFixed(2)}%</strong>{' '}
           {mode === 'remaining' ? 'left' : 'used'}
         </span>
         {resetStr && <span className="dh-bar-reset">↻ {resetStr}</span>}
@@ -337,7 +331,7 @@ export const UsageHud: React.FC<UsageHudProps> = ({ quotas, displayMode }) => {
                         {windows.map((w) => (
                           <span key={w.label} className="dh-hud-win">
                             <span>
-                              {w.label}:{w.pct}%
+                              {w.label}:{w.pct.toFixed(2)}%
                             </span>
                             {w.resetText && (
                               <span

@@ -102,8 +102,8 @@ export function parseCodexModels(
 
 function toQuotaWindow(raw: CodexRateLimitWindowRaw | null | undefined, fallbackMins: number): QuotaWindow | undefined {
   if (!raw || typeof raw.usedPercent !== 'number') return undefined;
-  const usedPercent = Math.max(0, Math.min(100, Math.round(raw.usedPercent * 10) / 10));
-  const remainingPercent = Math.round((100 - usedPercent) * 10) / 10;
+  const usedPercent = Math.max(0, Math.min(100, Math.round(raw.usedPercent * 100) / 100));
+  const remainingPercent = Math.round((100 - usedPercent) * 100) / 100;
   const resetsAt =
     typeof raw.resetsAt === 'number' && raw.resetsAt > 0
       ? new Date(raw.resetsAt * 1000).toISOString()

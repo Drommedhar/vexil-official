@@ -19,7 +19,7 @@ function Limits({ buckets }: { buckets: QuotaBucket[] }) {
         <span>{bucket.label}</span>
         {windows.map(([label, window]) => window && (
           <span key={label} title={window.resetsAt ? 'Resets ' + new Date(window.resetsAt).toLocaleString() : undefined}>
-            {label} · {Math.round(window.remainingPercent)}% left
+            {label} · {window.remainingPercent.toFixed(2)}% left
           </span>
         ))}
         {!bucket.window5h && !bucket.windowWeekly && <span>{bucket.status}</span>}

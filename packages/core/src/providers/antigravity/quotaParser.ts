@@ -180,8 +180,8 @@ function toQuotaWindow(raw: AgyUsageBucketRaw, defaultWindowMins: number): Quota
     typeof raw.remaining_fraction === 'number'
       ? Math.max(0, Math.min(1, raw.remaining_fraction))
       : 1;
-  const remainingPercent = Math.round(remainingFraction * 1000) / 10;
-  const usedPercent = Math.round((100 - remainingPercent) * 10) / 10;
+  const remainingPercent = Math.round(remainingFraction * 10000) / 100;
+  const usedPercent = Math.round((100 - remainingPercent) * 100) / 100;
 
   return {
     usedPercent,

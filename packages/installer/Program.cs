@@ -112,7 +112,8 @@ namespace Vexil.Installer
                     },
                     line => Console.WriteLine(line),
                     null,
-                    CancellationToken.None).GetAwaiter().GetResult();
+                    CancellationToken.None,
+                    handoffMode: opts.Handoff).GetAwaiter().GetResult();
 
                 return result.Succeeded ? 0 : 1;
             }

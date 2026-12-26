@@ -59,12 +59,12 @@ function formatBucketSummary(
       const vals: string[] = [];
       if (b.window5h) {
         vals.push(
-          `${Math.round(mode === 'remaining' ? b.window5h.remainingPercent : b.window5h.usedPercent)}%`,
+          `${(mode === 'remaining' ? b.window5h.remainingPercent : b.window5h.usedPercent).toFixed(2)}%`,
         );
       }
       if (b.windowWeekly) {
         vals.push(
-          `${Math.round(mode === 'remaining' ? b.windowWeekly.remainingPercent : b.windowWeekly.usedPercent)}%`,
+          `${(mode === 'remaining' ? b.windowWeekly.remainingPercent : b.windowWeekly.usedPercent).toFixed(2)}%`,
         );
       }
       const bang = b.status === 'exhausted' ? '!' : '';
@@ -147,20 +147,20 @@ export class HarnessStatusBar implements vscode.Disposable {
       for (const bucket of snap.buckets) {
         const segs: string[] = [];
         if (bucket.window5h) {
-          const v = Math.round(
-            mode === 'remaining' ? bucket.window5h.remainingPercent : bucket.window5h.usedPercent,
-          );
+          const v = (
+            mode === 'remaining' ? bucket.window5h.remainingPercent : bucket.window5h.usedPercent
+          ).toFixed(2);
           const r = bucket.window5h.resetsAt
             ? ` (↻ ${formatDurationUntil(bucket.window5h.resetsAt)})`
             : '';
           segs.push(`${shortWindowLabel(bucket.window5h)}: ${v}%${r}`);
         }
         if (bucket.windowWeekly) {
-          const v = Math.round(
+          const v = (
             mode === 'remaining'
               ? bucket.windowWeekly.remainingPercent
-              : bucket.windowWeekly.usedPercent,
-          );
+              : bucket.windowWeekly.usedPercent
+          ).toFixed(2);
           const r = bucket.windowWeekly.resetsAt
             ? ` (↻ ${formatDurationUntil(bucket.windowWeekly.resetsAt)})`
             : '';

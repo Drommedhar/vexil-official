@@ -168,11 +168,11 @@ export const UnifiedModelPicker: React.FC<UnifiedModelPickerProps> = ({
                         model.provider === 'lmstudio'
                           ? 'Local · Free'
                           : runwayTight
-                            ? `⏱ ~${formatDurationMinutes(quotaInfo.effectiveRunwayMinutes, true)} · ${Math.round(quotaInfo.minRemainingPercent)}%`
+                            ? `⏱ ~${formatDurationMinutes(quotaInfo.effectiveRunwayMinutes, true)} · ${quotaInfo.minRemainingPercent.toFixed(2)}%`
                             : runwaySafe
-                              ? `${Math.round(quotaInfo.minRemainingPercent)}% · safe`
+                              ? `${quotaInfo.minRemainingPercent.toFixed(2)}% · safe`
                               : hasQuotaWindow
-                                ? `${Math.round(quotaInfo.minRemainingPercent)}% left`
+                                ? `${quotaInfo.minRemainingPercent.toFixed(2)}% left`
                                 : undefined;
                       const runwayBadgeTone =
                         model.provider === 'lmstudio'
@@ -192,10 +192,10 @@ export const UnifiedModelPicker: React.FC<UnifiedModelPickerProps> = ({
                         ? [
                             quotaInfo.bucketLabel ? `Bucket: ${quotaInfo.bucketLabel}` : undefined,
                             quotaInfo.remaining5hPercent !== undefined
-                              ? `5h: ${Math.round(quotaInfo.remaining5hPercent)}% left${quotaInfo.resets5hAt ? ` (resets in ${formatDurationUntil(quotaInfo.resets5hAt)})` : ''}`
+                              ? `5h: ${quotaInfo.remaining5hPercent.toFixed(2)}% left${quotaInfo.resets5hAt ? ` (resets in ${formatDurationUntil(quotaInfo.resets5hAt)})` : ''}`
                               : undefined,
                             quotaInfo.remainingWeeklyPercent !== undefined
-                              ? `7d: ${Math.round(quotaInfo.remainingWeeklyPercent)}% left${quotaInfo.resetsWeeklyAt ? ` (resets in ${formatDurationUntil(quotaInfo.resetsWeeklyAt)})` : ''}`
+                              ? `7d: ${quotaInfo.remainingWeeklyPercent.toFixed(2)}% left${quotaInfo.resetsWeeklyAt ? ` (resets in ${formatDurationUntil(quotaInfo.resetsWeeklyAt)})` : ''}`
                               : undefined,
                             runwayTight
                               ? `Burn rate: ${quotaInfo.burnRatePerHour ?? 0}%/h — hits limit in ~${formatDurationMinutes(quotaInfo.effectiveRunwayMinutes)}`
