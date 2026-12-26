@@ -34,7 +34,8 @@ import { CliUpdatesCard } from './CliUpdatesCard.js';
 import { NetworkSettingsCard } from './NetworkSettingsCard.js';
 import { ClusterSettingsCard } from './ClusterSettingsCard.js';
 import { VexilUpdateCard } from './VexilUpdateCard.js';
-import { GaugeIcon, ProviderIcon, RefreshIcon, ShieldIcon, SettingsIcon } from './Icons.js';
+import { AccountSettings } from './AccountSettings.js';
+import { GaugeIcon, ShieldIcon, SettingsIcon } from './Icons.js';
 
 interface SettingsViewProps {
   policy: OrchestratorPolicy;
@@ -262,42 +263,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               </button>
             </div>
 
-            {ALL_PROVIDERS.filter((p) => p !== 'lmstudio').map((p) => {
-              const snap = quotas[p];
-              return (
-                <div key={p} className="dh-settings-row">
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-                    <ProviderIcon provider={p} size={14} className={`vx-provider-ico ${p}`} />
-                    <strong>{PROVIDER_DISPLAY_NAMES[p]}</strong>
-                    <span className="dh-pill">{snap?.planLabel ?? snap?.availability}</span>
-                    {snap?.accountLabel && (
-                      <span style={{ fontSize: 11, color: 'var(--dh-muted)' }}>
-                        {snap.accountLabel}
-                      </span>
-                    )}
-                  </div>
-                  <div style={{ display: 'flex', gap: 6 }}>
-                    <button
-                      type="button"
-                      className="dh-btn"
-                      onClick={() => postToHost({ type: 'run_login_in_terminal', provider: p })}
-                    >
-                      Login / Switch
-                    </button>
-                    <button
-                      type="button"
-                      className="dh-btn"
-                      onClick={() =>
-                        postToHost({ type: 'refresh_usage', provider: p, allowProbe: false })
-                      }
-                    >
-                      <RefreshIcon size={12} />
-                      <span>Refresh</span>
-                    </button>
-                  </div>
-                </div>
-              );
-            })}
+            <AccountSettings quotas={quotas} />
           </div>
 
           <CliUpdatesCard

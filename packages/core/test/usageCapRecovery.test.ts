@@ -2,6 +2,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
+import { DEFAULT_ORCHESTRATOR_POLICY, ProviderQuotaSnapshotSchema, WebviewToHostMessageSchema } from '@drommedhar/shared';
 import type {
   ModelDescriptor,
   ProviderId,
@@ -9,6 +10,13 @@ import type {
   UsageCapPolicy,
 } from '@drommedhar/shared';
 import {
+  AccountPool,
+  accountEnvironment,
+  readProviderAccounts,
+  updateProviderAccounts,
+  accountQuotaForAgent,
+  buildOrchestratorReserveWarning,
+  formatPolicyForPrompt,
   QuotaAggregator,
   SharedMemoryManager,
   SubagentManager,
@@ -172,7 +180,7 @@ describe('Usage-cap recovery & live step extraction', () => {
     expect(notices.length).toBe(1);
   });
 
-  it('recovers mid-run rate limit via fallback_model and carries forward partial output', async () => {
+  it.each([false, true])('recovers mid-run with a spare account present = %s', async (spare) => {
     const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'vexil-cap-midrun-'));
     tempDirs.push(tmpRoot);
 
@@ -231,6 +239,18 @@ describe('Usage-cap recovery & live step extraction', () => {
       },
     };
 
+    if (spare) {
+      const first = adapters.codex;
+      adapters.codex = new AccountPool('codex', ['default', 'work'], (name) =>
+        name === 'default' ? first : {
+          ...first,
+          async startRun(opts) {
+            receivedFallbackPrompt = opts.prompt;
+            return makeFakeHandle('Finished on work.');
+          },
+        }, () => {});
+    }
+
     const quotaAggregator = new QuotaAggregator(adapters);
     await quotaAggregator.refreshAll();
 
@@ -260,7 +280,8 @@ describe('Usage-cap recovery & live step extraction', () => {
 
     const res = await mgr.waitForSubagents([run.id], 5);
     expect(res.runs[0]?.status).toBe('completed');
-    expect(res.runs[0]?.provider).toBe('claude');
+    expect(res.runs[0]?.provider).toBe(spare ? 'codex' : 'claude');
+    if (spare) expect(mgr.getRun(run.id)?.sessionId).toBe('vexil:work:sess-1');
     expect(receivedFallbackPrompt).toContain('HANDOFF AFTER USAGE CAP');
     expect(receivedFallbackPrompt).toContain('Partial step 1 complete.');
   });
@@ -357,5 +378,124 @@ describe('Usage-cap recovery & live step extraction', () => {
     expect(res.runs[0]?.status).toBe('completed');
     expect(res.runs[0]?.provider).toBe('codex');
     expect(res.runs[0]?.outputText).toBe('Resumed after quota reset!');
+  });
+});
+
+describe('Provider account routing', () => {
+  it('reads named profiles and rejects duplicates', async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'vexil-accounts-'));
+    tempDirs.push(dir);
+    const file = path.join(dir, 'accounts.json');
+    expect(readProviderAccounts(file)).toEqual({});
+    await fs.writeFile(file, '{"claude":["default","work"]}');
+    expect(readProviderAccounts(file).claude).toEqual(['default', 'work']);
+    await fs.writeFile(file, '{"codex":["work","work"]}');
+    expect(() => readProviderAccounts(file)).toThrow('Invalid provider accounts');
+    expect(accountEnvironment('codex', 'default')).toBeUndefined();
+    expect(accountEnvironment('codex', 'work')?.CODEX_HOME)
+      .toBe(path.join(os.homedir(), '.vexil', 'accounts', 'codex', 'work'));
+    expect(accountEnvironment('claude', 'work')?.CLAUDE_CONFIG_DIR)
+      .toBe(path.join(os.homedir(), '.vexil', 'accounts', 'claude', 'work'));
+  });
+
+  it('persists validated Settings actions across providers and protects the last profile', async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'vexil-ui-'));
+    tempDirs.push(dir);
+    const file = path.join(dir, 'accounts.json');
+    const add = { type: 'provider_account', action: 'add', provider: 'claude', name: 'work' } as const;
+    expect(WebviewToHostMessageSchema.parse(add)).toEqual(add);
+    expect(WebviewToHostMessageSchema.safeParse({ ...add, name: '../work' }).success).toBe(false);
+    await Promise.all([updateProviderAccounts(add, file), updateProviderAccounts({ ...add, provider: 'codex' }, file)]);
+    await expect(updateProviderAccounts(add, file)).rejects.toThrow('already exists');
+    await updateProviderAccounts({ ...add, action: 'remove' }, file);
+    await expect(updateProviderAccounts({ ...add, action: 'remove', name: 'default' }, file)).rejects.toThrow('at least one');
+    expect(readProviderAccounts(file)).toEqual({ claude: ['default'], codex: ['default', 'work'] });
+  });
+
+  it('reloads profiles, reports independent quotas and checks the active profile reserve', async () => {
+    let names = ['default'];
+    const disposed: string[] = [];
+    const pool = new AccountPool('claude', names, (name) => ({
+      provider: 'claude',
+      async discover() {
+        return {
+          snapshot: { ...makeQuota('claude', 'available', name === 'work' ? 8 : 80), accountLabel: 'private@example.test' },
+          models: [makeModel('claude', 'sonnet', 'Sonnet', true)],
+        };
+      },
+      async startRun() { throw new Error('unexpected run'); },
+      async dispose() { disposed.push(name); },
+    }), () => {}, () => names);
+    expect((await pool.discover()).snapshot.accounts).toBeUndefined();
+    names = ['default', 'work'];
+    const { snapshot, models } = await pool.discover();
+    const accounts = ProviderQuotaSnapshotSchema.parse(snapshot).accounts!.map(accountQuotaForAgent);
+    expect(accounts.map((a) => a.buckets[0]?.remaining5hPercent)).toEqual([80, 8]);
+    expect(accounts.map((a) => a.nextForModels)).toEqual([['sonnet'], []]);
+    expect(JSON.stringify(accounts)).not.toContain('private@example.test');
+    const quotas = {
+      claude: snapshot, codex: makeQuota('codex', 'disabled', 0),
+      antigravity: makeQuota('antigravity', 'disabled', 0), lmstudio: makeQuota('lmstudio', 'disabled', 0),
+    };
+    const policy = { ...DEFAULT_ORCHESTRATOR_POLICY, orchestratorReserveQuotaPercent: 10 };
+    const state = { quotas, models };
+    const prompt = formatPolicyForPrompt(policy, state, [], 'claude', [], 'sonnet');
+    expect(prompt).toContain('claude/work');
+    expect(prompt).toContain('5h 8% remaining');
+    expect(prompt).not.toContain('private@example.test');
+    expect(buildOrchestratorReserveWarning(policy, state, 'claude', 'sonnet', 'work').triggered).toBe(true);
+    expect(buildOrchestratorReserveWarning(policy, state, 'claude', 'sonnet', 'default').triggered).toBe(false);
+    names = ['default'];
+    expect((await pool.discover()).snapshot.accounts).toBeUndefined();
+    expect(disposed).toEqual(['work']);
+  });
+
+  it('rotates eligible profiles, routes native session IDs and applies live limits', async () => {
+    const calls: [string, string | undefined][] = [];
+    const sessions: string[] = [];
+    const updates = new Map<string, (snapshot: ProviderQuotaSnapshot) => void>();
+    const pool = new AccountPool('claude', ['default', 'broken', 'work'], (name, _, update) => {
+      updates.set(name, update);
+      return {
+        provider: 'claude',
+        async discover() {
+          if (name === 'broken') throw new Error('offline');
+          return {
+            snapshot: makeQuota('claude', 'available', 90),
+            models: [makeModel('claude', 'sonnet', 'Sonnet', true)],
+          };
+        },
+        async startRun(opts) {
+          calls.push([name, opts.resumeSessionId]);
+          opts.onEvent({ type: 'session_init', sessionId: 'native' });
+          return { ...makeFakeHandle('ok', 'native'), getSessionId: () => 'native' };
+        },
+        async dispose() {},
+      };
+    }, () => {});
+    const { models, snapshot } = await pool.discover();
+    expect(models).toHaveLength(1);
+    expect(snapshot.buckets.map((b) => b.id)).toEqual(['default:claude-shared', 'work:claude-shared']);
+    const start = (resumeSessionId?: string) => pool.startRun({
+      runId: 'run', model: 'sonnet', effort: 'default', prompt: 'test',
+      cwd: '.', permissionMode: 'read-only', resumeSessionId,
+      onEvent(event) {
+        if (event.type === 'session_init') sessions.push(event.sessionId);
+      },
+    });
+    const [, second] = await Promise.all([start(), start()]);
+    expect(sessions).toEqual(['native', 'vexil:work:native']);
+    expect(second.getSessionId()).toBe(sessions[1]);
+    await start((await second.waitForCompletion()).sessionId);
+    updates.get('default')!(makeQuota('claude', 'rate_limited', 0));
+    expect(pool.sessionReady('native', 'sonnet')).toBe(false);
+    expect(pool.sessionReady('vexil:work:native', 'sonnet')).toBe(true);
+    expect(pool.nextAccount('sonnet', new Set(), () => false)).toBeUndefined();
+    await expect(start('native')).rejects.toThrow('Quota exhausted');
+    await start();
+    expect(calls).toEqual([
+      ['default', undefined], ['work', undefined], ['work', 'native'], ['work', undefined],
+    ]);
+    await expect(start('vexil:removed:native')).rejects.toThrow('missing');
   });
 });

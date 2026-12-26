@@ -3,6 +3,8 @@ export * from './process/processRegistry.js';
 export * from './process/cliUpdater.js';
 export * from './process/vexilUpdater.js';
 export * from './providers/base.js';
+export * from './providers/accounts.js';
+export * from './providers/accountSettings.js';
 export * from './providers/antigravity/quotaParser.js';
 export * from './providers/antigravity/antigravityAdapter.js';
 export * from './providers/codex/jsonRpcClient.js';

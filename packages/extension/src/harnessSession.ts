@@ -47,6 +47,10 @@ import {
   type WebviewToHostMessage,
 } from '@drommedhar/shared';
 import {
+  AccountPool,
+  readProviderAccounts,
+  updateProviderAccounts,
+  openAccountLogin,
   AntigravityAdapter,
   ClaudeAdapter,
   CliUpdateManager,
@@ -75,7 +79,7 @@ import { ClusterManager, type InlineClusterAttachment } from './clusterManager.j
 
 declare const __VEXIL_VERSION__: string | undefined;
 const VEXIL_RUNTIME_VERSION =
-  typeof __VEXIL_VERSION__ === 'string' ? __VEXIL_VERSION__ : '0.1.29';
+  typeof __VEXIL_VERSION__ === 'string' ? __VEXIL_VERSION__ : '0.1.30';
 
 const PRESETS_STORAGE_KEY = 'vexil.presets.v1';
 const ORCH_CONFIG_STORAGE_KEY = 'vexil.orchestratorConfig.v1';
@@ -222,7 +226,7 @@ export class HarnessSession {
     this.usageDisplayMode = usageDisplayMode;
     this.conversationStore = new ConversationStore(storageDir, this.workspaceRoot);
     this.activeConversation = this.conversationStore.createEmpty();
-    const claudeQuotaCacheFile = path.join(storageDir, 'claude-quota-cache.json');
+    const accounts = readProviderAccounts();
     const statusLineScriptPath = path.join(__dirname, 'claude-statusline.js');
     const mcpScriptPath = path.join(__dirname, 'mcp-server.js');
 
@@ -231,18 +235,31 @@ export class HarnessSession {
       enableGlobalMemory: options.enableGlobalMemory,
     });
 
-    const codexAdapter = new CodexAdapter({
-      explicitCliPath: cliPaths.codex || undefined,
-      registry: this.registry,
-      onQuotaUpdated: (snap) => this.quotaAggregator.applyLiveSnapshot('codex', snap),
-    });
-    const claudeAdapter = new ClaudeAdapter({
-      explicitCliPath: cliPaths.claude || undefined,
-      quotaCacheFile: claudeQuotaCacheFile,
-      statusLineScriptPath,
-      registry: this.registry,
-      onQuotaUpdated: (snap) => this.quotaAggregator.applyLiveSnapshot('claude', snap),
-    });
+    const codexAdapter = new AccountPool(
+      'codex', accounts.codex,
+      (_, accountEnv, onQuotaUpdated) => new CodexAdapter({
+        explicitCliPath: cliPaths.codex || undefined,
+        registry: this.registry,
+        accountEnv,
+        onQuotaUpdated,
+      }),
+      (snap) => this.quotaAggregator.applyLiveSnapshot('codex', snap),
+      () => this.isCliProviderBusy('codex') ? undefined : readProviderAccounts().codex ?? ['default'],
+    );
+    const claudeAdapter = new AccountPool(
+      'claude', accounts.claude,
+      (name, accountEnv, onQuotaUpdated) => new ClaudeAdapter({
+        explicitCliPath: cliPaths.claude || undefined,
+        quotaCacheFile: path.join(storageDir, name === 'default'
+          ? 'claude-quota-cache.json' : `claude-quota-cache-${name}.json`),
+        statusLineScriptPath,
+        registry: this.registry,
+        accountEnv,
+        onQuotaUpdated,
+      }),
+      (snap) => this.quotaAggregator.applyLiveSnapshot('claude', snap),
+      () => this.isCliProviderBusy('claude') ? undefined : readProviderAccounts().claude ?? ['default'],
+    );
     const agyAdapter = new AntigravityAdapter({
       explicitCliPath: cliPaths.antigravity || undefined,
       registry: this.registry,
@@ -787,6 +804,23 @@ export class HarnessSession {
         case 'ready':
           this.sendSnapshot(reply);
           return;
+
+        case 'provider_account': {
+          if (this.isCliProviderBusy(msg.provider)) {
+            this.toast('warning', 'Wait for active runs on this provider to finish before changing accounts.');
+            return;
+          }
+          await updateProviderAccounts(msg);
+          if (msg.action === 'login') {
+            await this.adapters[msg.provider].prepareForCliUpdate?.();
+            const cli = this.quotaAggregator.getState().quotas[msg.provider].cliPath;
+            await openAccountLogin(msg, cli || this.options.cliPaths[msg.provider]);
+            this.toast('info', 'Finish sign-in on the helper machine, then refresh this provider.');
+          } else {
+            await this.quotaAggregator.refreshProvider(msg.provider, { allowProbe: false });
+          }
+          return;
+        }
 
         case 'refresh_usage':
           if (msg.provider) {
@@ -2166,6 +2200,7 @@ export class HarnessSession {
         this.quotaAggregator.getState(),
         run.provider,
         run.model,
+        run.accountName,
       );
       if (startReserve.triggered) {
         this.reserveWarnedRunIds.add(run.id);
@@ -2981,6 +3016,7 @@ export class HarnessSession {
       state,
       orchRun.provider,
       orchRun.model,
+      orchRun.accountName,
     );
     if (!warn.triggered || !warn.text) return;
 

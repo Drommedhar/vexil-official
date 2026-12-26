@@ -32,7 +32,7 @@ function emptyInputTool(name: string, description: string) {
 const ORCHESTRATION_TOOLS = [
   emptyInputTool(
     'list_available_models',
-    'Check delegation.candidates, open slots, and available multi-PC cluster nodes before spawning. Match roles to model descriptions, saved role hints, allowed efforts and permissions, and live 5h/weekly quotas. Equally suitable alternatives to the coordinator provider come first.',
+    'Check delegation.candidates, open slots, and available multi-PC cluster nodes before spawning. Match roles to model descriptions, saved role hints, allowed efforts and permissions, and live 5h/weekly quotas. For multi-account providers, inspect accounts for independent quotas, resets and model availability. Equally suitable alternatives to the coordinator provider come first.',
   ),
   emptyInputTool(
     'list_cluster_nodes',

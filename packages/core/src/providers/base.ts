@@ -53,6 +53,9 @@ export interface StartRunOptions {
   mcpServerScriptPath?: string;
   mcpServerEnv?: Record<string, string>;
   resumeSessionId?: string;
+  accountName?: string;
+  allowAccount?: (result: ProviderDiscoveryResult) => boolean;
+  onAccountSelected?: (name: string) => void;
   claudeQuotaCacheFile?: string;
   claudeStatusLineScriptPath?: string;
   onEvent: (event: StreamedRunEvent) => void;
@@ -78,6 +81,12 @@ export interface ProviderAdapter {
   readonly provider: ProviderId;
   discover(options?: { allowProbe?: boolean }): Promise<ProviderDiscoveryResult>;
   startRun(options: StartRunOptions): Promise<LiveRunHandle>;
+  sessionReady?(sessionId: string, model: string): boolean;
+  nextAccount?(
+    model: string,
+    excluded: ReadonlySet<string>,
+    allow?: StartRunOptions['allowAccount'],
+  ): string | undefined;
   prepareForCliUpdate?(): Promise<void>;
   onCliUpdated?(): void;
   dispose(): Promise<void>;

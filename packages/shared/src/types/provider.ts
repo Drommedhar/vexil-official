@@ -1,5 +1,16 @@
 import { z } from 'zod';
 
+export const AccountNameSchema = z.string().max(48).regex(/^[a-z0-9][a-z0-9_-]*$/)
+  .refine((name) => !/^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/.test(name), 'Reserved device name');
+
+export const ProviderAccountActionSchema = z.object({
+  type: z.literal('provider_account'),
+  provider: z.enum(['codex', 'claude']),
+  action: z.enum(['add', 'remove', 'login']),
+  name: AccountNameSchema,
+});
+export type ProviderAccountAction = z.infer<typeof ProviderAccountActionSchema>;
+
 export const ProviderIdSchema = z.enum(['codex', 'claude', 'antigravity', 'lmstudio']);
 export type ProviderId = z.infer<typeof ProviderIdSchema>;
 

@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { AssistantText } from '../assistantText.js';
 import type { ChildProcess } from 'node:child_process';
 import fs from 'node:fs/promises';
@@ -41,6 +42,7 @@ import {
 } from './quotaParser.js';
 
 export interface ClaudeAdapterOptions {
+  accountEnv?: NodeJS.ProcessEnv;
   explicitCliPath?: string;
   quotaCacheFile: string;
   statusLineScriptPath?: string;
@@ -108,9 +110,9 @@ function buildClaudeToolArgsPreview(input: unknown): string {
   return JSON.stringify(input ?? {}).slice(0, 500);
 }
 
-function buildClaudeChildEnv(extra?: Record<string, string>): NodeJS.ProcessEnv {
+function buildClaudeChildEnv(env = process.env, extra?: Record<string, string>): NodeJS.ProcessEnv {
   return {
-    ...process.env,
+    ...env,
     DISABLE_AUTOUPDATER: '1',
     MCP_TOOL_TIMEOUT: '3600000',
     ...extra,
@@ -153,7 +155,7 @@ export class ClaudeAdapter implements ProviderAdapter {
       };
     }
 
-    const claudeEnv = buildClaudeChildEnv();
+    const claudeEnv = buildClaudeChildEnv(this.options.accountEnv);
     const [verRes, authRes] = await Promise.all([
       this.cliVersion
         ? Promise.resolve({ stdout: this.cliVersion })
@@ -268,7 +270,7 @@ export class ClaudeAdapter implements ProviderAdapter {
           '--no-session-persistence',
           '--disable-slash-commands',
         ],
-        { env: buildClaudeChildEnv(), stdio: ['pipe', 'pipe', 'pipe'] },
+        { env: buildClaudeChildEnv(this.options.accountEnv), stdio: ['pipe', 'pipe', 'pipe'] },
         this.options.registry,
       );
 
@@ -381,7 +383,7 @@ export class ClaudeAdapter implements ProviderAdapter {
         '--no-session-persistence',
       ];
 
-      const env: NodeJS.ProcessEnv = { ...process.env };
+      const env = buildClaudeChildEnv(this.options.accountEnv);
       if (this.options.statusLineScriptPath) {
         const settingsFile = await this.writeTempStatusLineSettings(this.options.statusLineScriptPath);
         tempFiles.push(settingsFile);
@@ -402,7 +404,7 @@ export class ClaudeAdapter implements ProviderAdapter {
   private async writeTempStatusLineSettings(scriptPath: string): Promise<string> {
     const filePath = path.join(
       os.tmpdir(),
-      `drommedhar-claude-settings-${process.pid}-${Date.now()}.json`,
+      `drommedhar-claude-settings-${randomUUID()}.json`,
     );
     const nodeRuntime = await resolveNodeRuntime();
     const cmd = `"${nodeRuntime.command}" "${scriptPath}"`;
@@ -420,7 +422,7 @@ export class ClaudeAdapter implements ProviderAdapter {
   ): Promise<string> {
     const filePath = path.join(
       os.tmpdir(),
-      `vexil-claude-mcp-${process.pid}-${Date.now()}.json`,
+      `vexil-claude-mcp-${randomUUID()}.json`,
     );
     const nodeRuntime = await resolveNodeRuntime();
     await fs.writeFile(
@@ -599,7 +601,7 @@ export class ClaudeAdapter implements ProviderAdapter {
         }
       }
 
-      const env = buildClaudeChildEnv({
+      const env = buildClaudeChildEnv(this.options.accountEnv, {
         DROMMEDHAR_CLAUDE_QUOTA_FILE: options.claudeQuotaCacheFile ?? this.options.quotaCacheFile,
       });
 

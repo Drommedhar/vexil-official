@@ -37,6 +37,7 @@ export class JsonRpcStdioClient {
     private readonly binaryPath: string,
     private readonly args: readonly string[],
     private readonly registry?: ProcessRegistry,
+    private readonly env?: NodeJS.ProcessEnv,
   ) {}
 
   get isRunning(): boolean {
@@ -63,7 +64,7 @@ export class JsonRpcStdioClient {
     const child = spawnSafe(
       this.binaryPath,
       this.args,
-      { stdio: ['pipe', 'pipe', 'pipe'] },
+      { env: this.env, stdio: ['pipe', 'pipe', 'pipe'] },
       this.registry,
     );
     this.child = child;

@@ -30,7 +30,8 @@ import {
   type UserQuestionOption,
 } from '@drommedhar/shared';
 import type { SharedMemoryManager } from '../memory/sharedMemoryManager.js';
-import type { LiveRunHandle, ProviderAdapter, StreamedRunEvent } from '../providers/base.js';
+import type { LiveRunHandle, ProviderAdapter, ProviderDiscoveryResult, StreamedRunEvent } from '../providers/base.js';
+import { sessionOwner } from '../providers/accounts.js';
 import type { QuotaAggregator } from '../quota/quotaAggregator.js';
 import { formatPolicyForPrompt, activeWorkers } from './delegation.js';
 import {
@@ -903,6 +904,7 @@ export class SubagentManager {
           this.runs.values(),
           effectiveReq.model,
           this.getClusterNodes(),
+          resumeSessionId ? sessionOwner(resumeSessionId).name : undefined,
         )
       : undefined;
     const roleHeader = extra?.isOrchestrator
@@ -1202,6 +1204,19 @@ export class SubagentManager {
     let promptToSend = ctx.initialPrompt;
     let resumeId = run.sessionId;
     let fallbackHops = 0;
+    const allowAccount = ctx.enforcePolicy
+      ? ({ snapshot, models }: ProviderDiscoveryResult) => evaluateSpawnAgainstPolicy({
+          policy: ctx.policy,
+          request: run,
+          activeSubagentCount: 0,
+          presets: ctx.presets,
+          quotas: { ...this.options.quotaAggregator.getState().quotas, [run.provider]: snapshot },
+          models,
+          orchestratorTarget: this.options.getOrchestratorTarget?.(),
+        }).allowed
+      : undefined;
+    const attemptedAccounts = new Set<string>();
+    let accountName: string | undefined;
     let quotaWaits = 0;
 
     if (ctx.preflightWaitForQuota) {
@@ -1217,6 +1232,8 @@ export class SubagentManager {
       const pending = this.pendingProviderSwitches.get(run.id);
       if (!pending) return false;
       this.pendingProviderSwitches.delete(run.id);
+      accountName = undefined;
+      attemptedAccounts.clear();
       const prevLabel = `${run.provider}/${run.model}`;
       const changedProvider = pending.provider !== run.provider;
       run.provider = pending.provider;
@@ -1252,6 +1269,7 @@ export class SubagentManager {
 
       const mcpInfo = this.options.getMcpBridgeInfo?.();
       const adapter = this.options.adapters[run.provider];
+      run.accountName = undefined;
       const onEvent = (event: StreamedRunEvent): void => {
         this.handleStreamEvent(run.id, event);
       };
@@ -1269,6 +1287,9 @@ export class SubagentManager {
           permissionMode: run.permissionMode,
           restrictToCoordination: ctx.restrictToCoordination,
           resumeSessionId: resumeId,
+          accountName,
+          allowAccount,
+          onAccountSelected: (name) => { run.accountName = name; },
           mcpServerScriptPath: mcpInfo?.scriptPath,
           mcpServerEnv: mcpInfo
             ? {
@@ -1335,6 +1356,25 @@ export class SubagentManager {
             // Keep existing quota state if refresh fails transiently
           }
 
+          if (capPolicy.behavior === 'fallback_model' && run.accountName) {
+            attemptedAccounts.add(run.accountName);
+            accountName = adapter.nextAccount?.(run.model, attemptedAccounts, allowAccount);
+            if (accountName) {
+              resumeId = undefined;
+              run.sessionId = undefined;
+              run.error = undefined;
+              run.status = 'running';
+              run.fallbackNotice = `Usage cap on ${run.provider} account ${run.accountName}. Continuing on ${accountName}.`;
+              run.latestStep = run.fallbackNotice;
+              this.options.onNotice?.(run.fallbackNotice);
+              promptToSend = ctx.basePromptWithAttachments;
+              if (run.outputText.trim()) {
+                promptToSend += `\n\n[HANDOFF AFTER USAGE CAP] Continue from this progress:\n${run.outputText.slice(-3000)}`;
+              }
+              this.emit();
+              continue;
+            }
+          }
           if (capPolicy.behavior === 'fallback_model' && fallbackHops < 2) {
             const latestState = this.options.quotaAggregator.getState();
             const fallback = pickFallbackModel({
@@ -1352,6 +1392,8 @@ export class SubagentManager {
                 : this.options.getOrchestratorTarget?.(),
             });
             if (fallback) {
+              attemptedAccounts.clear();
+              accountName = undefined;
               fallbackHops += 1;
               const prevLabel = `${run.provider}/${run.model}`;
               const changedProvider = fallback.model.provider !== run.provider;
@@ -1471,7 +1513,9 @@ export class SubagentManager {
         snap && (snap.availability === 'available' || snap.availability === 'partially_available');
       const modelReady = !modelDesc || modelDesc.isAvailable;
 
-      if (providerReady && modelReady) {
+      const sessionReady = !run.sessionId ||
+        (this.options.adapters[run.provider].sessionReady?.(run.sessionId, run.model) ?? true);
+      if (providerReady && modelReady && sessionReady) {
         run.status = 'running';
         run.latestStep = `Quota restored on ${run.provider} — resuming…`;
         this.options.onNotice?.(`Quota restored for ${run.provider}/${run.model} — resuming ${run.role}.`);

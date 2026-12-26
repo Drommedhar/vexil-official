@@ -9,6 +9,7 @@ import {
   ModelDescriptorSchema,
   PermissionModeSchema,
   ProviderIdSchema,
+  ProviderAccountActionSchema,
   VexilUpdateConfigSchema,
   VexilUpdateModeSchema,
   VexilUpdateStatusSchema,
@@ -106,6 +107,7 @@ export type HarnessStateSnapshot = z.infer<typeof HarnessStateSnapshotSchema>;
 
 export const WebviewToHostMessageSchema = z.discriminatedUnion('type', [
   z.object({ type: z.literal('ready') }),
+  ProviderAccountActionSchema,
   z.object({
     type: z.literal('refresh_usage'),
     provider: ProviderIdSchema.optional(),

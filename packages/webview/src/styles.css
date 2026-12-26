@@ -2778,3 +2778,26 @@ body,
   flex-direction: column;
   gap: 6px;
 }
+
+.dh-settings-row.dh-accounts {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 8px;
+  padding: 10px;
+}
+.dh-accounts > button { justify-self: start; }
+.dh-account-row {
+  display: grid;
+  gap: 6px;
+  padding-top: 8px;
+  border-top: 1px solid var(--dh-border);
+}
+.dh-account-heading, .dh-account-limits {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  overflow-wrap: anywhere;
+}
+.dh-account-heading .dh-input { min-width: 100px; flex: 1; }
+.dh-account-limits { color: var(--dh-muted); font-size: 11px; gap: 10px; }

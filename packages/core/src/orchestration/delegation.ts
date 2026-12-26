@@ -4,6 +4,7 @@ import {
   formatDurationUntil,
   getModelRemainingQuota,
   isEffortAllowedByPolicy,
+  type AccountQuota,
   type ClusterNodeInfo,
   type OrchestratorPolicy,
   type ProviderId,
@@ -131,12 +132,22 @@ export function buildOrchestratorReserveWarning(
   state: AggregatedProviderState,
   provider: ProviderId,
   modelId: string,
+  accountName?: string,
 ): { triggered: boolean; remainingPercent: number; bucketLabel?: string; text?: string } {
   const reserve = policy.orchestratorReserveQuotaPercent ?? 0;
   if (reserve <= 0) {
     return { triggered: false, remainingPercent: 100 };
   }
-  const quota = getModelRemainingQuota(provider, modelId, state.quotas, state.models);
+  const snapshot = state.quotas[provider];
+  const profile = snapshot.accounts?.find((account) => account.name === accountName);
+  const quotas = profile ? {
+    ...state.quotas,
+    [provider]: {
+      ...snapshot,
+      buckets: profile.buckets.map((bucket) => ({ ...bucket, label: profile.name + ' · ' + bucket.label })),
+    },
+  } : state.quotas;
+  const quota = getModelRemainingQuota(provider, modelId, quotas, state.models);
   const hasRealWindow =
     quota.remaining5hPercent !== undefined || quota.remainingWeeklyPercent !== undefined;
   if (!hasRealWindow || quota.minRemainingPercent <= 0 || quota.minRemainingPercent > reserve) {
@@ -198,6 +209,45 @@ function buildDelegationGuidance(strictDelegation: boolean): string {
   ].join('\n');
 }
 
+export function accountQuotaForAgent(account: AccountQuota) {
+  return {
+    name: account.name,
+    availability: account.availability,
+    isStale: account.isStale,
+    supportedModels: account.supportedModels,
+    availableModels: account.availableModels,
+    nextForModels: account.nextForModels,
+    buckets: account.buckets.map((bucket) => ({
+      label: bucket.label,
+      status: bucket.status,
+      matchedModelIds: bucket.matchedModelIds,
+      remaining5hPercent: bucket.window5h?.remainingPercent,
+      resets5hAt: bucket.window5h?.resetsAt,
+      remainingWeeklyPercent: bucket.windowWeekly?.remainingPercent,
+      resetsWeeklyAt: bucket.windowWeekly?.resetsAt,
+    })),
+  };
+}
+
+function accountBriefing(state: AggregatedProviderState) {
+  const lines: string[] = [];
+  for (const { provider, accounts } of Object.values(state.quotas)) {
+    if (!accounts?.length) continue;
+    lines.push(`${provider} profiles have independent quotas. New sessions rotate across eligible profiles. Resumes keep their original profile. Check providers[].accounts in list_available_models for live model eligibility and nextForModels before dispatch.`);
+    for (const account of accounts.map(accountQuotaForAgent)) {
+      const limits = account.buckets.map((bucket) => {
+        const windows = [
+          bucket.remaining5hPercent != null && `5h ${bucket.remaining5hPercent}% remaining`,
+          bucket.remainingWeeklyPercent != null && `weekly ${bucket.remainingWeeklyPercent}% remaining`,
+        ].filter(Boolean);
+        return `${bucket.label} (${[bucket.status, ...windows].join(', ')})`;
+      });
+      lines.push(`- ${provider}/${account.name} ${account.availability}${account.isStale ? ' (stale)' : ''} — ${limits.join(', ') || 'quota unknown'}`);
+    }
+  }
+  return lines;
+}
+
 export function formatPolicyForPrompt(
   policy: OrchestratorPolicy,
   state: AggregatedProviderState,
@@ -206,6 +256,7 @@ export function formatPolicyForPrompt(
   runs: Iterable<SubagentRun>,
   coordinatorModel?: string,
   clusterNodes?: readonly ClusterNodeInfo[],
+  accountName?: string,
 ): string {
   const { candidates, slots } = delegationOptions(
     policy,
@@ -218,6 +269,7 @@ export function formatPolicyForPrompt(
   const strictDelegation = policy.allowSubagents && (policy.orchestratorDelegationOnly ?? true);
   const lines = [
     '<orchestrator_policy>',
+    ...accountBriefing(state),
     `allowSubagents: ${policy.allowSubagents}`,
     `orchestratorDelegationOnly: ${strictDelegation}${strictDelegation ? ' (STRICT ORCHESTRATOR MODE — you ONLY coordinate; delegate ALL actual work to subagents)' : ''}`,
     `maxConcurrentSubagents: ${policy.maxConcurrentSubagents} (Vexil subagents via MCP, excluding the Orchestrator itself)`,
@@ -312,7 +364,7 @@ export function formatPolicyForPrompt(
   lines.push('</orchestrator_policy>');
 
   if (coordinatorModel) {
-    const reserveWarn = buildOrchestratorReserveWarning(policy, state, coordinator, coordinatorModel);
+    const reserveWarn = buildOrchestratorReserveWarning(policy, state, coordinator, coordinatorModel, accountName);
     if (reserveWarn.triggered && reserveWarn.text) {
       lines.push('', reserveWarn.text);
     }

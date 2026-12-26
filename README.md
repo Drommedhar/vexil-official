@@ -24,6 +24,49 @@ With subagents enabled, give the orchestrator the goal directly. For substantial
   - Pair once with an 8-character pairing code (X25519 key exchange + AES-256-GCM encrypted transport).
   - Control and monitor remote workspaces, chat, steer subagents, approve actions, paste screenshots, search remote `@` workspace files, and view diffs/memory from another machine — while all agents continue running directly on the host PC without needing local workspace files.
 
+## Multiple Claude and Codex accounts
+
+In **Settings → Connected Subscriptions**, choose **+ Add account** under Claude Code or Codex. Enter a short profile name, select **Add**, then **Sign in**. Complete the login in the terminal on the helper machine and select **Refresh**. Each profile shows its own quota windows. **Remove** stops routing new work to that profile and preserves its login files. Changes apply across the helper's workspaces on refresh once the provider is idle.
+
+The orchestrator receives independent profile limits and availability in its briefing. Its `list_available_models` tool reports each profile's supported and available models, remaining quota, reset times and which models would route to that profile next.
+
+### Optional manual setup
+
+On the machine running the helper, save the following as `~/.vexil/accounts.json`. The file applies to all workspaces on that machine. Include only accounts that may receive those workspaces' prompts, attachments and handoffs.
+
+```json
+{
+  "codex": ["default", "work"],
+  "claude": ["default", "work"]
+}
+```
+
+`default` uses the usual CLI login. Each additional name selects a separate directory. Use unique lowercase names containing letters, digits, hyphens or underscores, starting with a letter or digit. Omit a provider to keep its normal login. Keep credentials out of this file.
+
+Sign in once per additional profile. In a fresh PowerShell terminal, run the commands for the providers you use, then close the terminal.
+
+```powershell
+$env:CODEX_HOME = "$HOME/.vexil/accounts/codex/work"
+New-Item -ItemType Directory -Force -Path $env:CODEX_HOME
+codex login
+
+$env:CLAUDE_CONFIG_DIR = "$HOME/.vexil/accounts/claude/work"
+New-Item -ItemType Directory -Force -Path $env:CLAUDE_CONFIG_DIR
+claude auth login
+```
+
+On macOS, use the equivalent shell commands.
+
+```sh
+mkdir -p "$HOME/.vexil/accounts/codex/work" "$HOME/.vexil/accounts/claude/work"
+CODEX_HOME="$HOME/.vexil/accounts/codex/work" codex login
+CLAUDE_CONFIG_DIR="$HOME/.vexil/accounts/claude/work" claude auth login
+```
+
+Refresh the provider after changing the file. Check **Settings → Connected Subscriptions** to verify the accounts. New conversations and subagents rotate across available profiles that support the model. Saved sessions use their original profile, so keep its name and directory stable. Removing a name disables it without deleting its files.
+
+With automatic usage-cap fallback enabled, Vexil tries another eligible profile on the same model before the configured model fallback order. This starts a new session with the request and recent output. The original CLI history stays in the original profile. Wait and fail policies still apply when selected.
+
 ## Writing messages
 
 The message and manual dispatch fields expand as you type. They style Markdown while keeping the source editable. Type `- ` to start bullets, `1. ` for a numbered list or `> ` for a quote. Use **Shift+Enter** to continue the block and repeat on an empty list item to end it. **Tab** and **Shift+Tab** indent and outdent the current line or selected lines. Press **Escape** then **Tab** to move focus out of the editor.

@@ -48,6 +48,8 @@ function windowLabel(win: QuotaWindow, fallback: string): string {
 
 function shortBucketLabel(bucket: QuotaBucket, totalBuckets: number): string | undefined {
   if (totalBuckets <= 1) return undefined;
+  const profile = bucket.label.split(' · ')[0];
+  if (profile && bucket.id.startsWith(profile + ':')) return profile;
   const lower = bucket.label.toLowerCase();
   if (lower.includes('gemini')) return 'Gem';
   if (lower.includes('claude and gpt') || lower.includes('claude & gpt')) return 'Cld/GPT';

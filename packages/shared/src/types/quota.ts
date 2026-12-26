@@ -76,6 +76,19 @@ export type QuotaBucket = z.infer<typeof QuotaBucketSchema>;
 export const QuotaSourceSchema = z.enum(['live', 'passive_stream', 'cache']);
 export type QuotaSource = z.infer<typeof QuotaSourceSchema>;
 
+export const AccountQuotaSchema = z.object({
+  name: z.string(),
+  accountLabel: z.string().optional(),
+  planLabel: z.string().optional(),
+  availability: ProviderAvailabilitySchema,
+  isStale: z.boolean(),
+  buckets: z.array(QuotaBucketSchema),
+  supportedModels: z.array(z.string()),
+  availableModels: z.array(z.string()),
+  nextForModels: z.array(z.string()),
+});
+export type AccountQuota = z.infer<typeof AccountQuotaSchema>;
+
 export const ProviderQuotaSnapshotSchema = z.object({
   provider: ProviderIdSchema,
   availability: ProviderAvailabilitySchema,
@@ -83,6 +96,7 @@ export const ProviderQuotaSnapshotSchema = z.object({
   remediationHint: z.string().optional(),
   planLabel: z.string().optional(),
   accountLabel: z.string().optional(),
+  accounts: z.array(AccountQuotaSchema).optional(),
   cliPath: z.string().optional(),
   cliVersion: z.string().optional(),
   buckets: z.array(QuotaBucketSchema),

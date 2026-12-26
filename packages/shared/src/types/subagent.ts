@@ -124,6 +124,7 @@ export const SubagentRunSchema = z.object({
   remoteWorkspaceRoot: z.string().optional(),
   worktreePath: z.string().optional(),
   sessionId: z.string().optional(),
+  accountName: z.string().optional(),
   status: SubagentStatusSchema,
   prompt: z.string(),
   attachments: z.array(AttachmentRefSchema).optional(),

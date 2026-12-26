@@ -66,6 +66,7 @@ interface ActiveThreadState {
 }
 
 export interface CodexAdapterOptions {
+  accountEnv?: NodeJS.ProcessEnv;
   explicitCliPath?: string;
   registry?: ProcessRegistry;
   onQuotaUpdated?: (snapshot: ProviderQuotaSnapshot) => void;
@@ -273,7 +274,7 @@ export class CodexAdapter implements ProviderAdapter {
       }
     }
 
-    const client = new JsonRpcStdioClient(cliPath, args, this.options.registry);
+    const client = new JsonRpcStdioClient(cliPath, args, this.options.registry, this.options.accountEnv);
     this.attachHandlers(client);
     await client.ensureStarted({ name: 'vexil', version: '0.1.0' });
     return client;

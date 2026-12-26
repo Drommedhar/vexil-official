@@ -20,7 +20,7 @@ import {
   type WorkspaceMode,
 } from '@drommedhar/shared';
 import type { SharedMemoryManager } from '../memory/sharedMemoryManager.js';
-import { delegationOptions, formatCandidateRunwaySummary } from '../orchestration/delegation.js';
+import { accountQuotaForAgent, delegationOptions, formatCandidateRunwaySummary } from '../orchestration/delegation.js';
 import type { SubagentManager } from '../orchestration/subagentManager.js';
 import type { QuotaAggregator } from '../quota/quotaAggregator.js';
 
@@ -145,6 +145,7 @@ export class ControlBridgeServer {
         }
         return {
           orchestratorPolicy: policy,
+          activeAccount: caller?.runId ? this.deps.subagentManager.getRun(caller.runId)?.accountName : undefined,
           clusterNodes,
           delegation,
           providers: Object.values(state.quotas).map((q) => {
@@ -157,6 +158,7 @@ export class ControlBridgeServer {
             const isPartial = q.availability === 'partially_available';
             return {
               provider: q.provider,
+              accounts: q.accounts?.map(accountQuotaForAgent),
               availability: q.availability,
               unavailableReason: isPartial ? undefined : q.unavailableReason,
               availabilityNote: isPartial
@@ -183,6 +185,7 @@ export class ControlBridgeServer {
             const quota = getModelRemainingQuota(m.provider, m.id, state.quotas, state.models);
             return {
               ...m,
+              nextAccount: state.quotas[m.provider].accounts?.find((a) => a.nextForModels.includes(m.id))?.name,
               bucketLabel: quota.bucketLabel,
               remaining5hPercent: quota.remaining5hPercent,
               remainingWeeklyPercent: quota.remainingWeeklyPercent,
