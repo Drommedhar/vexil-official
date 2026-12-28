@@ -3,6 +3,8 @@ import {
   CliProviderIdSchema,
   CliProviderUpdateStatusSchema,
   CliUpdateConfigSchema,
+  ColabSessionSchema,
+  ColabModelCheckSchema,
   EffortLevelSchema,
   LmStudioConfigSchema,
   LmStudioModelInfoSchema,
@@ -47,8 +49,13 @@ export const HarnessStateSnapshotSchema = z.object({
     claude: ProviderQuotaSnapshotSchema,
     antigravity: ProviderQuotaSnapshotSchema,
     lmstudio: ProviderQuotaSnapshotSchema,
+    colab: ProviderQuotaSnapshotSchema.default({
+      provider: 'colab', availability: 'disabled', buckets: [],
+      fetchedAt: new Date(0).toISOString(), source: 'cache', isStale: true,
+    }),
   }),
   models: z.array(ModelDescriptorSchema),
+  colabModelCheck: ColabModelCheckSchema.optional(),
   lmStudioConfig: LmStudioConfigSchema,
   lmStudioCatalog: z.array(LmStudioModelInfoSchema),
   cliUpdateConfig: CliUpdateConfigSchema,
@@ -253,7 +260,7 @@ export const WebviewToHostMessageSchema = z.discriminatedUnion('type', [
   }),
   z.object({
     type: z.literal('run_login_in_terminal'),
-    provider: ProviderIdSchema,
+    provider: ProviderIdSchema.exclude(['colab']),
   }),
   z.object({
     type: z.literal('set_usage_display_mode'),
@@ -274,6 +281,14 @@ export const WebviewToHostMessageSchema = z.discriminatedUnion('type', [
   z.object({
     type: z.literal('update_usage_cap_policy'),
     policy: UsageCapPolicySchema,
+  }),
+  z.object({
+    type: z.literal('check_colab_model'),
+    model: z.string().min(1).max(512),
+  }),
+  z.object({
+    type: z.literal('set_colab_session'),
+    session: ColabSessionSchema.nullable(),
   }),
   z.object({
     type: z.literal('update_lmstudio_config'),

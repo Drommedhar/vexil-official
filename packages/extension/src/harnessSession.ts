@@ -10,6 +10,7 @@ import {
   type WorkspaceFileItem,
 } from './workspaceFileSearch.js';
 import {
+  CliProviderIdSchema,
   DEFAULT_CLI_UPDATE_CONFIG,
   DEFAULT_LMSTUDIO_CONFIG,
   createToolDisplayOptions,
@@ -55,6 +56,7 @@ import {
   ClaudeAdapter,
   CliUpdateManager,
   CodexAdapter,
+  ColabAdapter,
   ControlBridgeServer,
   ConversationStore,
   LmStudioAdapter,
@@ -79,7 +81,7 @@ import { ClusterManager, type InlineClusterAttachment } from './clusterManager.j
 
 declare const __VEXIL_VERSION__: string | undefined;
 const VEXIL_RUNTIME_VERSION =
-  typeof __VEXIL_VERSION__ === 'string' ? __VEXIL_VERSION__ : '0.1.35';
+  typeof __VEXIL_VERSION__ === 'string' ? __VEXIL_VERSION__ : '0.1.36';
 
 const PRESETS_STORAGE_KEY = 'vexil.presets.v1';
 const ORCH_CONFIG_STORAGE_KEY = 'vexil.orchestratorConfig.v1';
@@ -124,6 +126,7 @@ const DEFAULT_PRESETS: SubagentPreset[] = [
 
 export class HarnessSession {
   private readonly registry = new ProcessRegistry();
+  private readonly colabAdapter = new ColabAdapter();
   private readonly lmStudioAdapter: LmStudioAdapter;
   private readonly lmStudioConfigFile: string;
   private readonly cliUpdateManager: CliUpdateManager;
@@ -286,6 +289,7 @@ export class HarnessSession {
       claude: claudeAdapter,
       antigravity: agyAdapter,
       lmstudio: this.lmStudioAdapter,
+      colab: this.colabAdapter,
     };
 
     this.cliUpdateManager = new CliUpdateManager({
@@ -358,17 +362,6 @@ export class HarnessSession {
       },
     });
 
-    this.vexilUpdater = new VexilSelfUpdater({
-      storageDir,
-      currentVersion: VEXIL_RUNTIME_VERSION,
-      onChange: () => {
-        this.pushState();
-      },
-      onNotice: (level, message) => {
-        this.toast(level, message);
-      },
-    });
-
     this.subagentManager = new SubagentManager({
       adapters: this.adapters,
       quotaAggregator: this.quotaAggregator,
@@ -395,9 +388,7 @@ export class HarnessSession {
       },
       onSubagentTerminal: (finishedRun) => {
         this.handleSubagentTerminalEvent(finishedRun);
-        if (finishedRun.provider !== 'lmstudio') {
-          this.cliUpdateManager.onProviderIdle(finishedRun.provider);
-        }
+        this.onProviderIdle(finishedRun.provider);
       },
       onBeforeChildSpawn: (parentRunId) => {
         if (
@@ -782,19 +773,7 @@ export class HarnessSession {
 
     this.pushState();
     if (resumedRuns.length === 0 && this.queuedMessages.length > 0) {
-      const next = this.queuedMessages.shift();
-      if (next) {
-        this.pushState();
-        void this.handleSendChat({
-          type: 'send_chat',
-          text: next.text,
-          provider: next.provider,
-          model: next.model,
-          effort: next.effort,
-          permissionMode: next.permissionMode,
-          attachments: next.attachments,
-        });
-      }
+      this.sendNextQueuedMessage();
     }
   }
 
@@ -845,7 +824,21 @@ export class HarnessSession {
           return;
         }
 
+        case 'check_colab_model':
+        case 'set_colab_session': {
+          const operation = msg.type === 'check_colab_model'
+            ? this.colabAdapter.checkModel(msg.model)
+            : this.colabAdapter.connect(msg.session);
+          await Promise.all([operation, this.quotaAggregator.refreshProvider('colab')]);
+          await this.quotaAggregator.refreshProvider('colab');
+          return;
+        }
+
         case 'refresh_usage':
+          if (msg.provider === 'colab') {
+            const { snapshot } = await this.colabAdapter.discover();
+            if (snapshot.accountLabel) await this.colabAdapter.connect(snapshot.accountLabel);
+          }
           if (msg.provider) {
             await this.quotaAggregator.refreshProvider(msg.provider, {
               allowProbe: msg.allowProbe,
@@ -1758,6 +1751,21 @@ export class HarnessSession {
     return sections.join('\n\n');
   }
 
+  private sendNextQueuedMessage(): void {
+    const next = this.queuedMessages.shift();
+    if (!next) return;
+    this.pushState();
+    void this.handleSendChat({
+      type: 'send_chat',
+      text: next.text,
+      provider: next.provider,
+      model: next.model,
+      effort: next.effort,
+      permissionMode: next.permissionMode,
+      attachments: next.attachments,
+    });
+  }
+
   private async handleSendChat(
     msg: Extract<WebviewToHostMessage, { type: 'send_chat' }>,
   ): Promise<void> {
@@ -2163,7 +2171,7 @@ export class HarnessSession {
     if (params.freshSession) {
       delete this.activeConversation.orchestratorSessionByProvider[params.provider];
     }
-    const existingSessionId = params.freshSession
+    const existingSessionId = params.freshSession || params.provider === 'colab'
       ? undefined
       : this.activeConversation.orchestratorSessionByProvider[params.provider];
     const priorHistoryBlock = !existingSessionId
@@ -2283,9 +2291,7 @@ export class HarnessSession {
       this.reserveWarnedRunIds.delete(run.id);
       await this.persistActiveConversation();
       this.pushState();
-      if (params.provider !== 'lmstudio') {
-        this.cliUpdateManager.onProviderIdle(params.provider);
-      }
+      this.onProviderIdle(params.provider);
       this.evaluatePostTurnQuotaBlock(convIdAtStart, finalRun?.error);
       return {
         completed: finalRun?.status === 'completed' && !finalRun.error,
@@ -2313,9 +2319,7 @@ export class HarnessSession {
       if (failedRunId) this.reserveWarnedRunIds.delete(failedRunId);
       await this.persistActiveConversation();
       this.pushState();
-      if (params.provider !== 'lmstudio') {
-        this.cliUpdateManager.onProviderIdle(params.provider);
-      }
+      this.onProviderIdle(params.provider);
       this.evaluatePostTurnQuotaBlock(convIdAtStart, error);
       return { completed: false, switched: wasForcedSwitch, error, convIdAtStart };
     }
@@ -2384,19 +2388,7 @@ export class HarnessSession {
       this.activeConversation.meta.id === convIdAtStart &&
       this.queuedMessages.length > 0
     ) {
-      const next = this.queuedMessages.shift();
-      if (next) {
-        this.pushState();
-        void this.handleSendChat({
-          type: 'send_chat',
-          text: next.text,
-          provider: next.provider,
-          model: next.model,
-          effort: next.effort,
-          permissionMode: next.permissionMode,
-          attachments: next.attachments,
-        });
-      }
+      this.sendNextQueuedMessage();
     }
   }
 
@@ -3073,6 +3065,8 @@ export class HarnessSession {
       return;
     }
 
+    if (currentSnap?.provider === 'colab' && currentSnap.availability === 'loading') return;
+
     // If the user explicitly wants to wait for quota reset, keep their selected model
     // when it is merely rate-limited (only auto-switch if CLI is missing/unauthenticated).
     if (
@@ -3358,6 +3352,7 @@ export class HarnessSession {
     return {
       quotas: agg.quotas,
       models: agg.models,
+      colabModelCheck: this.colabAdapter.modelCheck,
       lmStudioConfig: this.lmStudioAdapter.getConfig(),
       lmStudioCatalog: this.lmStudioCatalog.map((m) => ({ ...m })),
       cliUpdateConfig: this.cliUpdateManager.getConfig(),
@@ -3436,6 +3431,12 @@ export class HarnessSession {
 
   private toast(level: 'info' | 'warning' | 'error', message: string): void {
     this.publish({ type: 'toast', level, message });
+  }
+
+  private onProviderIdle(provider: ProviderId): void {
+    const cli = CliProviderIdSchema.safeParse(provider);
+    if (cli.success) this.cliUpdateManager.onProviderIdle(cli.data);
+    if (provider === 'colab') void this.quotaAggregator.refreshProvider(provider);
   }
 
   private isCliProviderBusy(provider: CliProviderId): boolean {

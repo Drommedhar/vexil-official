@@ -15,6 +15,7 @@ const SHORT_NAMES: Record<ProviderId, string> = {
   claude: 'Cld',
   antigravity: 'Agy',
   lmstudio: 'LMS',
+  colab: 'Colab',
 };
 
 function shortWindowLabel(win: QuotaWindow): string {
@@ -136,6 +137,7 @@ export class HarnessStatusBar implements vscode.Disposable {
 
     for (const provider of ALL_PROVIDERS) {
       const snap = quotas[provider];
+      if (!snap) continue;
       const name = PROVIDER_DISPLAY_NAMES[provider];
       md.appendMarkdown(`**${name}** — \`${snap.availability}\``);
       if (snap.planLabel) md.appendMarkdown(` · ${snap.planLabel}`);

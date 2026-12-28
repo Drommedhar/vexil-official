@@ -373,17 +373,19 @@ export const UsageHud: React.FC<UsageHudProps> = ({ quotas, displayMode }) => {
                     {snap.isStale && !isLoading && <span className="dh-pill warn">cached</span>}
                   </div>
                   <div style={{ display: 'flex', gap: 4 }}>
-                    <button
-                      type="button"
-                      className="dh-btn"
-                      onClick={() => postToHost({ type: 'run_login_in_terminal', provider })}
-                    >
-                      {provider === 'lmstudio'
-                        ? 'Start Server'
-                        : snap.availability === 'unauthenticated'
-                          ? 'Login'
-                          : 'Account'}
-                    </button>
+                    {provider !== 'colab' && (
+                      <button
+                        type="button"
+                        className="dh-btn"
+                        onClick={() => postToHost({ type: 'run_login_in_terminal', provider })}
+                      >
+                        {provider === 'lmstudio'
+                          ? 'Start Server'
+                          : snap.availability === 'unauthenticated'
+                            ? 'Login'
+                            : 'Account'}
+                      </button>
+                    )}
                     <button
                       type="button"
                       className="dh-btn"

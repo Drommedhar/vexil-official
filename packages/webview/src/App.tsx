@@ -691,6 +691,11 @@ export const App: React.FC = () => {
       {/* Main Content Area */}
       {activeView === 'settings' ? (
         <SettingsView
+          colabModelCheck={state.colabModelCheck}
+          selectedModel={selectedModel}
+          onSelectModel={model => updateOrchConfig({
+            provider: model.provider, model: model.id, effort: model.defaultEffort,
+          })}
           policy={state.orchestratorPolicy}
           usageCapPolicy={state.usageCapPolicy}
           lmStudioConfig={state.lmStudioConfig}

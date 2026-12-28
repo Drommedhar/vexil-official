@@ -97,6 +97,18 @@
 .vx-provider-ico.claude { color: var(--vx-claude); }
 .vx-provider-ico.antigravity { color: var(--vx-antigravity); }
 .vx-provider-ico.lmstudio { color: var(--vx-lmstudio); }
+.vx-provider-ico.colab, .vx-avatar-sm.colab { color: #e7a029; }
+
+.dh-colab { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+.dh-colab p, .dh-colab pre { margin: 0; font-size: 12px; line-height: 1.5; overflow-wrap: anywhere; }
+.dh-colab p { color: var(--dh-muted); }
+.dh-colab pre { white-space: pre-wrap; user-select: text; }
+.dh-colab .dh-input { min-width: 100px; flex: 1; }
+.dh-colab .dh-toolbar { flex-wrap: wrap; }
+.dh-colab .dh-colab-model {
+  display: flex; flex-direction: column; align-items: flex-start; text-align: left;
+  white-space: normal; overflow-wrap: anywhere; padding: 7px 10px;
+}
 
 html,
 body,

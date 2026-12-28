@@ -138,6 +138,7 @@ export const ChatConversationSchema = z.object({
     claude: z.string().optional(),
     antigravity: z.string().optional(),
     lmstudio: z.string().optional(),
+    colab: z.string().optional(),
   }),
 });
 export type ChatConversation = z.infer<typeof ChatConversationSchema>;

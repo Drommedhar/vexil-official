@@ -63,6 +63,12 @@ export const ProviderIcon: React.FC<IconProps & { provider: ProviderId }> = ({
 }) => {
   if (provider === 'codex') return <CodexIcon size={size} className={className} />;
   if (provider === 'claude') return <ClaudeIcon size={size} className={className} />;
+  if (provider === 'colab') return (
+    <svg {...baseProps(size, className)}>
+      <path d="M11 7a6 6 0 1 0 0 10" />
+      <circle cx="16" cy="12" r="6" />
+    </svg>
+  );
   if (provider === 'lmstudio') return <LmStudioIcon size={size} className={className} />;
   return <AntigravityIcon size={size} className={className} />;
 };

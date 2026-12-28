@@ -2,7 +2,7 @@ import { execFile } from 'node:child_process';
 import fs from 'node:fs/promises';
 import http from 'node:http';
 import path from 'node:path';
-import type { PermissionMode } from '@drommedhar/shared';
+import { ALL_PROVIDERS, type PermissionMode } from '@drommedhar/shared';
 import type { OpenAiToolDefinition } from './lmStudioClient.js';
 
 const SKIP_DIRS = new Set([
@@ -332,7 +332,7 @@ const VEXIL_ORCHESTRATOR_BRIDGE_TOOLS: OpenAiToolDefinition[] = [
         required: ['role', 'provider', 'model', 'prompt'],
         properties: {
           role: { type: 'string' },
-          provider: { type: 'string', enum: ['codex', 'claude', 'antigravity', 'lmstudio'] },
+          provider: { type: 'string', enum: ALL_PROVIDERS },
           model: { type: 'string' },
           effort: { type: 'string' },
           prompt: { type: 'string' },

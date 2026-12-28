@@ -16,6 +16,7 @@ export * from './providers/claude/claudeAdapter.js';
 export * from './providers/lmstudio/lmStudioClient.js';
 export * from './providers/lmstudio/localTools.js';
 export * from './providers/lmstudio/lmStudioAdapter.js';
+export * from './providers/colab/colabAdapter.js';
 export * from './quota/burnRateTracker.js';
 export * from './quota/quotaAggregator.js';
 export * from './memory/sharedMemoryManager.js';

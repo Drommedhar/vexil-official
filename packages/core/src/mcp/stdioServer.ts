@@ -1,4 +1,5 @@
 import http from 'node:http';
+import { ALL_PROVIDERS } from '@drommedhar/shared';
 import readline from 'node:readline';
 
 interface McpRequest {
@@ -47,7 +48,7 @@ const ORCHESTRATION_TOOLS = [
       required: ['role', 'provider', 'model', 'prompt'],
       properties: {
         role: { type: 'string', description: 'Short role title (e.g. Codebase Researcher, Backend Implementer)' },
-        provider: { type: 'string', enum: ['codex', 'claude', 'antigravity', 'lmstudio'] },
+        provider: { type: 'string', enum: ALL_PROVIDERS },
         model: { type: 'string', description: 'Model ID from list_available_models' },
         effort: {
           type: 'string',
@@ -140,7 +141,7 @@ const ORCHESTRATION_TOOLS = [
         mode: { type: 'string', enum: ['steer', 'interrupt_now', 'queue'], default: 'steer' },
         provider: {
           type: 'string',
-          enum: ['codex', 'claude', 'antigravity', 'lmstudio'],
+          enum: ALL_PROVIDERS,
           description: 'Optional new provider to switch this subagent onto seamlessly',
         },
         model: { type: 'string', description: 'Optional new model ID on resume or provider switch' },

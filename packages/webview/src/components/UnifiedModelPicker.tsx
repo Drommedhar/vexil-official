@@ -26,6 +26,7 @@ const PROVIDER_SHORT: Record<ProviderId, string> = {
   claude: 'Claude',
   antigravity: 'Agy',
   lmstudio: 'Local',
+  colab: 'Colab',
 };
 
 export const UnifiedModelPicker: React.FC<UnifiedModelPickerProps> = ({
@@ -101,7 +102,7 @@ export const UnifiedModelPicker: React.FC<UnifiedModelPickerProps> = ({
             <input
               className="dh-input"
               style={{ width: '100%' }}
-              placeholder="Search models across Codex, Claude, Antigravity…"
+              placeholder="Search models and providers…"
               value={search}
               autoFocus
               onChange={(e) => setSearch(e.target.value)}

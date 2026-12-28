@@ -61,7 +61,7 @@ export const DEFAULT_ORCHESTRATOR_POLICY: OrchestratorPolicy = {
   allowSubagents: true,
   orchestratorDelegationOnly: true,
   maxConcurrentSubagents: 4,
-  allowedProviders: ['codex', 'claude', 'antigravity', 'lmstudio'],
+  allowedProviders: [...ALL_PROVIDERS],
   allowedModelKeys: [],
   blockedModelKeys: [],
   maxEffort: 'max',

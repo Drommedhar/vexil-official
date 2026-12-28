@@ -9,6 +9,7 @@ import {
   type CliProviderUpdateStatus,
   type CliUpdateConfig,
   type ClusterConfig,
+  type ColabModelCheck,
   type ClusterNodeInfo,
   type EffortLevel,
   type HostNetworkStatus,
@@ -29,6 +30,7 @@ import {
 } from '@drommedhar/shared';
 import { postToHost } from '../vscodeApi.js';
 import { UnifiedModelPicker } from './UnifiedModelPicker.js';
+import { ColabSettingsCard } from './ColabSettingsCard.js';
 import { LmStudioSettingsCard } from './LmStudioSettingsCard.js';
 import { CliUpdatesCard } from './CliUpdatesCard.js';
 import { NetworkSettingsCard } from './NetworkSettingsCard.js';
@@ -38,6 +40,9 @@ import { AccountSettings } from './AccountSettings.js';
 import { GaugeIcon, ShieldIcon, SettingsIcon } from './Icons.js';
 
 interface SettingsViewProps {
+  colabModelCheck?: ColabModelCheck;
+  selectedModel?: ModelDescriptor;
+  onSelectModel: (model: ModelDescriptor) => void;
   policy: OrchestratorPolicy;
   usageCapPolicy: UsageCapPolicy;
   lmStudioConfig: LmStudioConfig;
@@ -62,6 +67,9 @@ const EFFORT_CAPS: EffortLevel[] = ['none', 'low', 'medium', 'high', 'xhigh', 'm
 export const SettingsView: React.FC<SettingsViewProps> = ({
   policy,
   usageCapPolicy,
+  colabModelCheck,
+  selectedModel,
+  onSelectModel,
   lmStudioConfig,
   lmStudioCatalog,
   cliUpdateConfig,
@@ -272,6 +280,16 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             quotas={quotas}
           />
         </section>
+
+        {quotas.colab && (
+          <ColabSettingsCard
+            snapshot={quotas.colab}
+            check={colabModelCheck}
+            models={models.filter(model => model.provider === 'colab' && model.isAvailable)}
+            selected={selectedModel}
+            onSelect={onSelectModel}
+          />
+        )}
 
         <LmStudioSettingsCard
           config={lmStudioConfig}

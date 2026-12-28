@@ -9,7 +9,6 @@ import type {
   DiscoveredHost,
   HostNetworkStatus,
   HostToWebviewMessage,
-  ProviderId,
   RemoteStateSnapshot,
   RemoteWorkspaceSummary,
   WebviewToHostMessage,
@@ -986,7 +985,7 @@ export class HarnessController {
         }
 
         case 'run_login_in_terminal': {
-          const cmdMap: Record<ProviderId, string> = {
+          const cmdMap: Record<typeof msg.provider, string> = {
             codex: 'codex login',
             claude: 'claude auth login',
             antigravity: 'agy login',

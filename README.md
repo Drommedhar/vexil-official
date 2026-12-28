@@ -24,6 +24,25 @@ With subagents enabled, give the orchestrator the goal directly. For substantial
   - Pair once with an 8-character pairing code (X25519 key exchange + AES-256-GCM encrypted transport).
   - Control and monitor remote workspaces, chat, steer subagents, approve actions, paste screenshots, search remote `@` workspace files, and view diffs/memory from another machine — while all agents continue running directly on the host PC without needing local workspace files.
 
+## Run a Hugging Face model on Google Colab
+
+Use the [Google Colab CLI](https://github.com/googlecolab/google-colab-cli) on the machine running the Vexil helper. On Windows, run the commands in your default WSL Linux distribution. On macOS, use Terminal. Install [uv](https://docs.astral.sh/uv/) first if needed.
+
+```sh
+uv tool install google-colab-cli
+colab new -s vexil --gpu T4
+colab install -s vexil "transformers>=4.51,<5" accelerate
+```
+
+Complete Google's sign-in prompt. You can also use an existing named CLI session with a CUDA GPU and the same packages. [Colab GPU availability and limits](https://research.google.com/colaboratory/faq.html) vary. The runtime can consume compute units until you stop it.
+
+1. Open **Settings → Google Colab**, enter the session name and select **Connect**. Vexil displays the GPU, available memory and Qwen3 suggestions.
+2. Paste a model page URL such as [Qwen/Qwen3-4B-Instruct-2507](https://huggingface.co/Qwen/Qwen3-4B-Instruct-2507) or enter `owner/model`. Select **Check fit**. Colab reads the [Hugging Face metadata](https://huggingface.co/docs/huggingface_hub/en/package_reference/hf_api), configuration and tokenizer. The estimate includes FP16 weights, key/value cache for up to 16,384 tokens and 2.5 GiB of working space. Actual memory use can vary.
+3. Select a model in the card or the regular chat picker. The first run downloads weights to Colab. Switching models replaces the previous model on the GPU. Checks and connections last for this workspace helper session.
+4. When finished, **Disconnect** in Vexil and run `colab stop -s vexil` to release the VM. Cancelling a chat stops Vexil waiting for the result. A running kernel cell may finish on the VM.
+
+Use a public, ungated, unquantized Transformers causal language model with safetensors weights and a chat template. Vexil disables custom repository code. Models have up to 2,048 output tokens per turn and return text once each generation completes. Tool calling depends on the model. Workspace tools run on the helper under the selected permissions. Prompts, text attachments, memory briefings and tool results are sent to Colab and may appear in CLI history. Connected models can also receive fallback requests and delegated tasks subject to your settings.
+
 ## Multiple Claude and Codex accounts
 
 In **Settings → Connected Subscriptions**, choose **+ Add account** under Claude Code or Codex. Enter a short profile name, select **Add**, then **Sign in**. Complete the login in the terminal on the helper machine and select **Refresh**. Each profile shows its own quota windows. **Remove** stops routing new work to that profile and preserves its login files. Changes apply across the helper's workspaces on refresh once the provider is idle.

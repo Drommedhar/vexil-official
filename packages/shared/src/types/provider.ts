@@ -11,21 +11,33 @@ export const ProviderAccountActionSchema = z.object({
 });
 export type ProviderAccountAction = z.infer<typeof ProviderAccountActionSchema>;
 
-export const ProviderIdSchema = z.enum(['codex', 'claude', 'antigravity', 'lmstudio']);
+export const ProviderIdSchema = z.enum(['codex', 'claude', 'antigravity', 'lmstudio', 'colab']);
 export type ProviderId = z.infer<typeof ProviderIdSchema>;
 
-export const ALL_PROVIDERS: readonly ProviderId[] = [
-  'codex',
-  'claude',
-  'antigravity',
-  'lmstudio',
-] as const;
+export const ALL_PROVIDERS: readonly ProviderId[] = ProviderIdSchema.options;
+
+export function huggingFaceModelId(input: string): string | undefined {
+  const match = /^(?:https:\/\/(?:huggingface\.co|hf\.co)\/)?([\w-]+\/[\w.-]+)\/?(?:[?#].*)?$/i.exec(input.trim());
+  const id = match?.[1];
+  if (!id || id.length > 96 || id.includes('..') || id.includes('--') || /\/[.-]|[.-]$/.test(id)) return;
+  return id;
+}
+
+export const ColabModelCheckSchema = z.object({
+  model: z.string(),
+  status: z.enum(['checking', 'fits', 'error']),
+  message: z.string(),
+});
+export type ColabModelCheck = z.infer<typeof ColabModelCheckSchema>;
+
+export const ColabSessionSchema = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_-]{0,62}$/);
 
 export const PROVIDER_DISPLAY_NAMES: Record<ProviderId, string> = {
   codex: 'Codex',
   claude: 'Claude Code',
   antigravity: 'Antigravity',
   lmstudio: 'LM Studio',
+  colab: 'Google Colab',
 };
 
 export const CliProviderIdSchema = z.enum(['codex', 'claude', 'antigravity']);
