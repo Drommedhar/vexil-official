@@ -438,7 +438,10 @@ namespace Vexil.VisualStudio.Services
                     }
                 }
             }
-            catch { }
+            catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException)
+            {
+                Trace.TraceWarning("Could not read attachment metadata or preview for {0}: {1}", abs, ex.Message);
+            }
 
             var att = new JObject
             {
@@ -495,6 +498,25 @@ namespace Vexil.VisualStudio.Services
             return list;
         }
 
+        private static IEnumerable<string> WorkspaceLinkCandidates(string path, List<WorkspaceFolderInfo> folders)
+        {
+            var parts = path.Replace('/', '\\').Split(new[] { '\\' }, StringSplitOptions.RemoveEmptyEntries);
+            var start = 0;
+            while (start < parts.Length && parts[start] == ".") start++;
+            if (start + 1 < parts.Length)
+            {
+                var relative = Path.Combine(parts.Skip(start + 1).ToArray());
+                foreach (var folder in folders.Where(f => string.Equals(f.Name, parts[start], StringComparison.OrdinalIgnoreCase)))
+                {
+                    yield return Path.GetFullPath(Path.Combine(folder.RootPath, relative));
+                }
+            }
+            foreach (var folder in folders)
+            {
+                yield return Path.GetFullPath(Path.Combine(folder.RootPath, path));
+            }
+        }
+
         private async Task RevealInExplorerAsync(string rawPath)
         {
             var cleaned = rawPath.Trim();
@@ -517,10 +539,7 @@ namespace Vexil.VisualStudio.Services
             else
             {
                 var folders = await GetWorkspaceFoldersAsync();
-                foreach (var f in folders)
-                {
-                    candidates.Add(Path.GetFullPath(Path.Combine(f.RootPath, cleaned)));
-                }
+                candidates.AddRange(WorkspaceLinkCandidates(cleaned, folders));
                 if (!string.IsNullOrWhiteSpace(_client.WorkspaceRoot))
                 {
                     candidates.Add(Path.GetFullPath(Path.Combine(_client.WorkspaceRoot, cleaned)));

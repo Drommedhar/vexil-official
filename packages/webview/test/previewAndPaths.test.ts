@@ -71,6 +71,8 @@ describe('pathLinks', () => {
   });
 
   it('normalizes file:// URIs to local paths', () => {
+    expect(normalizeFileHref('file:///home/dev/src/main.ts')).toBe('/home/dev/src/main.ts');
+    expect(normalizeFileHref('file://server/share/main.ts')).toBe('//server/share/main.ts');
     expect(normalizeFileHref('file:///D:/git/DrommedharHarness/README.md#L10-L20')).toBe(
       'D:/git/DrommedharHarness/README.md',
     );

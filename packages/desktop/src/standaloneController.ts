@@ -47,6 +47,7 @@ import {
   resolveWorkspaceAttachment,
   type WorkspaceFileItem,
   type WorkspaceFolderDescriptor,
+  resolveWorkspaceLink,
 } from '../../extension/src/workspaceFileSearch.js';
 import {
   launchLoginTerminal,
@@ -495,7 +496,9 @@ export class StandaloneController {
 
         case 'reveal_in_explorer':
           if (!this.isRemote) {
-            revealInOsExplorer(msg.path);
+            const target = await resolveWorkspaceLink(msg.path, this.getFolderDescriptors(), this.workspaceRoot);
+            if (target) revealInOsExplorer(target);
+            else this.toast('warning', `Path not found on disk: ${msg.path}`);
           }
           return;
 
@@ -830,7 +833,6 @@ export class StandaloneController {
     };
   }
 
-  // --- LAN Discovery & Remote Host Control ---
 
   private async initDiscoveryAndNetwork(): Promise<void> {
     try {
@@ -1163,17 +1165,21 @@ export class StandaloneController {
     await rc.initialize();
   }
 
-  private async handleRemoteOpenWorkspace(hostId: string, workspaceRoot: string): Promise<void> {
+  private getRemoteWorkspaceCredentials(hostId: string) {
     const trusted = this.trustedHosts.find((h) => h.hostId === hostId);
     if (!trusted) throw new Error('Host is not paired.');
     const peer = this.discoveredPeers.find((p) => p.hostId === hostId);
-    const creds = {
+    return {
       hostId: trusted.hostId,
       address: peer?.address ?? trusted.address,
       port: peer?.port ?? trusted.port,
       clientId: trusted.clientId,
       clientKey: trusted.clientKey,
     };
+  }
+
+  private async handleRemoteOpenWorkspace(hostId: string, workspaceRoot: string): Promise<void> {
+    const creds = this.getRemoteWorkspaceCredentials(hostId);
     const opened = await openRemoteWorkspaceRpc(creds, workspaceRoot);
     const ws = await queryRemoteWorkspaces(creds).catch(() => []);
     this.pairedWorkspacesCache.set(hostId, ws);
@@ -1189,16 +1195,7 @@ export class StandaloneController {
   }
 
   private async handleRemoteStopWorkspace(hostId: string, workspaceId: string): Promise<void> {
-    const trusted = this.trustedHosts.find((h) => h.hostId === hostId);
-    if (!trusted) throw new Error('Host is not paired.');
-    const peer = this.discoveredPeers.find((p) => p.hostId === hostId);
-    const creds = {
-      hostId: trusted.hostId,
-      address: peer?.address ?? trusted.address,
-      port: peer?.port ?? trusted.port,
-      clientId: trusted.clientId,
-      clientKey: trusted.clientKey,
-    };
+    const creds = this.getRemoteWorkspaceCredentials(hostId);
     const res = await stopRemoteWorkspaceRpc(creds, workspaceId);
     if (!res.stopped && res.busy) {
       this.toast('warning', 'Remote workspace is busy. Stop active runs first.');

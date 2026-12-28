@@ -13,6 +13,50 @@ export interface WorkspaceFolderDescriptor {
   fsPath: string;
 }
 
+export async function resolveWorkspaceLink(
+  raw: string,
+  folders: readonly WorkspaceFolderDescriptor[],
+  workspaceRoot?: string,
+  memoryDir = '.vexil/memory',
+  allowParent = false,
+): Promise<string | undefined> {
+  const cleaned = raw.trim().replace(/(?::\d+(?::\d+)?|#L\d+(?:-L?\d+)?)$/i, '');
+  if (!cleaned) return undefined;
+  const target = path.normalize(cleaned.replace(/\\/g, '/'));
+  const candidates = new Set<string>();
+  if (path.isAbsolute(target)) {
+    candidates.add(target);
+  } else {
+    const [prefix = '', ...rest] = target.split(path.sep);
+    const matchesPrefix = (name: string) => process.platform === 'win32'
+      ? name.toLowerCase() === prefix.toLowerCase()
+      : name === prefix;
+    for (const folder of folders) {
+      const names = [folder.name, path.basename(folder.fsPath)];
+      if (rest.length && names.some(matchesPrefix)) {
+        candidates.add(path.join(folder.fsPath, ...rest));
+      }
+    }
+    for (const folder of folders) candidates.add(path.join(folder.fsPath, target));
+    if (workspaceRoot) {
+      candidates.add(path.join(workspaceRoot, target));
+      const memory = path.resolve(workspaceRoot, memoryDir);
+      candidates.add(path.join(memory, target));
+      candidates.add(path.join(memory, 'handoffs', target));
+    }
+  }
+  for (const candidate of candidates) {
+    if (await fs.stat(candidate).catch(() => undefined)) return candidate;
+  }
+  if (allowParent) {
+    for (const candidate of candidates) {
+      const parent = path.dirname(candidate);
+      if (await fs.stat(parent).then(stat => stat.isDirectory(), () => false)) return parent;
+    }
+  }
+  return undefined;
+}
+
 const IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif']);
 
 const SKIPPED_DIR_NAMES = new Set([

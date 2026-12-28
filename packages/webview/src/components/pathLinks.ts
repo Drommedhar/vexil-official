@@ -32,7 +32,8 @@ export function normalizeFileHref(href: string): string | undefined {
   const trimmed = href.trim();
   if (!trimmed || /^(https?:\/\/|mailto:|javascript:|data:|#)/i.test(trimmed)) return undefined;
   if (/^file:\/\//i.test(trimmed)) {
-    let decoded = trimmed.replace(/^file:\/\/\/?/i, '');
+    let decoded = trimmed.replace(/^file:\/\//i, '');
+    if (!decoded.startsWith('/') && !/^[A-Za-z]:/.test(decoded)) decoded = '//' + decoded;
     try {
       decoded = decodeURIComponent(decoded);
     } catch {

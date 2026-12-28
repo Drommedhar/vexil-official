@@ -45,6 +45,7 @@ import {
   resolveWorkspaceAttachment,
   type WorkspaceFileItem,
   type WorkspaceFolderDescriptor,
+  resolveWorkspaceLink,
 } from './workspaceFileSearch.js';
 
 const IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif']);
@@ -1160,58 +1161,12 @@ export class HarnessController {
   }
 
   private async handleRevealInExplorer(rawPath: string): Promise<void> {
-    const cleaned = rawPath
-      .trim()
-      .replace(/^file:\/\/\/?/i, '')
-      .replace(/(?::\d+(?::\d+)?|#L\d+(?:-L?\d+)?)$/i, '');
-    if (!cleaned) return;
-
-    const candidates: string[] = [];
-    if (path.isAbsolute(cleaned) || /^[A-Za-z]:[\\/]/.test(cleaned) || cleaned.startsWith('\\\\')) {
-      candidates.push(path.resolve(cleaned));
-    } else {
-      for (const folder of this.getWorkspaceFolderDescriptors()) {
-        candidates.push(path.resolve(folder.fsPath, cleaned));
-      }
-      const primary = path.resolve(this.workspaceRoot, cleaned);
-      if (!candidates.includes(primary)) candidates.push(primary);
-      const configuredMemoryDir = vscode.workspace
-        .getConfiguration('vexil')
-        .get<string>('memoryDir', '.vexil/memory');
-      const memDir = path.resolve(this.workspaceRoot, configuredMemoryDir);
-      candidates.push(path.join(memDir, cleaned));
-      candidates.push(path.join(memDir, 'handoffs', cleaned));
-    }
-
-    let resolved: string | undefined;
-    for (const cand of candidates) {
-      try {
-        await fs.stat(cand);
-        resolved = cand;
-        break;
-      } catch {
-        // Try next candidate
-      }
-    }
-
+    const memoryDir = vscode.workspace.getConfiguration('vexil').get<string>('memoryDir', '.vexil/memory');
+    const resolved = await resolveWorkspaceLink(
+      rawPath, this.getWorkspaceFolderDescriptors(), this.workspaceRoot, memoryDir, true,
+    );
     if (!resolved) {
-      for (const cand of candidates) {
-        const parent = path.dirname(cand);
-        if (parent === cand) continue;
-        try {
-          const stat = await fs.stat(parent);
-          if (stat.isDirectory()) {
-            resolved = parent;
-            break;
-          }
-        } catch {
-          // keep searching
-        }
-      }
-    }
-
-    if (!resolved) {
-      this.toast('warning', `Path not found on disk: ${cleaned}`);
+      this.toast('warning', `Path not found on disk: ${rawPath}`);
       return;
     }
 

@@ -6,6 +6,7 @@ import {
   collectWorkspaceFiles,
   filterAndRankWorkspaceFiles,
   resolveWorkspaceAttachment,
+  resolveWorkspaceLink,
 } from '../src/workspaceFileSearch.js';
 
 const tempDirs: string[] = [];
@@ -28,6 +29,26 @@ afterEach(async () => {
 });
 
 describe('workspaceFileSearch', () => {
+  it('resolves chat links against workspace folders regardless of the launch directory', async () => {
+    const root = await makeTempDir('vexil-links-');
+    const alpha = path.join(root, 'alpha');
+    const beta = path.join(root, 'beta');
+    const folders = [{ name: 'alpha', fsPath: alpha }, { name: 'API', fsPath: beta }];
+    const resolve = (target: string) => resolveWorkspaceLink(target, folders, alpha);
+    const entry = path.join(beta, 'src', 'main.ts');
+    const note = path.join(alpha, '.vexil', 'memory', 'handoffs', 'note.md');
+    await writeFileEnsured(entry);
+    await writeFileEnsured(note);
+    await writeFileEnsured(path.join(alpha, 'API', 'src', 'main.ts'));
+
+    expect(await resolve('./src/main.ts:12:3')).toBe(entry);
+    expect(await resolve('API\\src\\main.ts#L3')).toBe(entry);
+    expect(await resolve('beta/src/main.ts')).toBe(entry);
+    expect(await resolve(entry)).toBe(entry);
+    expect(await resolve('note.md')).toBe(note);
+    expect(await resolve('package.json')).toBeUndefined();
+  });
+
   it('indexes all workspace folders, deep subdirectories, hidden dirs, and >1500 files without truncation', async () => {
     const root = await makeTempDir('vexil-ws-search-');
     const alpha = path.join(root, 'alpha');
