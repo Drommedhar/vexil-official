@@ -79,7 +79,7 @@ import { ClusterManager, type InlineClusterAttachment } from './clusterManager.j
 
 declare const __VEXIL_VERSION__: string | undefined;
 const VEXIL_RUNTIME_VERSION =
-  typeof __VEXIL_VERSION__ === 'string' ? __VEXIL_VERSION__ : '0.1.33';
+  typeof __VEXIL_VERSION__ === 'string' ? __VEXIL_VERSION__ : '0.1.34';
 
 const PRESETS_STORAGE_KEY = 'vexil.presets.v1';
 const ORCH_CONFIG_STORAGE_KEY = 'vexil.orchestratorConfig.v1';
@@ -196,6 +196,8 @@ export class HarnessSession {
     | undefined;
   private initialQuotaSyncDone = false;
   private pollTimer: NodeJS.Timeout | undefined;
+  private pushTimer: NodeJS.Timeout | undefined;
+  private pushPending = false;
   private cachedRemoteWorkspaceFiles:
     | { fetchedAt: number; files: WorkspaceFileItem[] }
     | undefined;
@@ -219,6 +221,8 @@ export class HarnessSession {
   constructor(
     private readonly options: HelperOptions,
     private readonly publish: (event: HelperEvent) => void,
+    /** Minimum gap between published snapshots; 0 publishes every change synchronously. */
+    private readonly pushIntervalMs = 0,
   ) {
     const { workspaceRoot, storageDir, memoryDir, usageDisplayMode, cliPaths, preferences } = options;
     this.workspaceRoot = workspaceRoot;
@@ -3399,8 +3403,23 @@ export class HarnessSession {
     };
   }
 
+  /**
+   * Snapshots carry the whole session, so bursts of events are coalesced: the first goes out
+   * immediately and the rest collapse into one trailing push of the then-current state.
+   */
   private pushState(): void {
+    if (this.pushTimer) {
+      this.pushPending = true;
+      return;
+    }
     this.sendSnapshot(this.publish);
+    if (this.pushIntervalMs <= 0) return;
+    this.pushTimer = setTimeout(() => {
+      this.pushTimer = undefined;
+      if (!this.pushPending) return;
+      this.pushPending = false;
+      this.pushState();
+    }, this.pushIntervalMs);
   }
 
   sendSnapshot(send: (event: HelperEvent) => void): void {
@@ -3446,6 +3465,7 @@ export class HarnessSession {
       clearInterval(this.pollTimer);
       this.pollTimer = undefined;
     }
+    clearTimeout(this.pushTimer);
     this.subagentQuestionAttempts.clear();
     this.clusterWorkerListeners.clear();
     this.clusterManager.dispose();

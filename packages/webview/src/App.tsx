@@ -15,6 +15,13 @@ import {
   type StandaloneWorkspaceState,
 } from '@drommedhar/shared';
 import { isStandaloneMode, postToHost } from './vscodeApi.js';
+import {
+  LIVE_STATE_FLUSH_MS,
+  applyLiveMessage,
+  enqueueLiveMessage,
+  type LiveStateMessage,
+} from './liveState.js';
+import { LazyDetails } from './components/LazyDetails.js';
 import { UsageHud } from './components/UsageHud.js';
 import { HostSwitcher } from './components/HostSwitcher.js';
 import { WorkspaceBar } from './components/WorkspaceBar.js';
@@ -87,12 +94,21 @@ export const App: React.FC = () => {
   const chatScrollRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
+    let pending: LiveStateMessage[] = [];
+    let flushTimer: number | undefined;
+    const flush = () => {
+      flushTimer = undefined;
+      const batch = pending;
+      pending = [];
+      setState((prev) => batch.reduce(applyLiveMessage, prev));
+    };
     const onMessage = (event: MessageEvent<HostToWebviewMessage>) => {
       const msg = event.data;
       if (!msg || typeof msg !== 'object') return;
 
-      if (msg.type === 'state_snapshot') {
-        setState(msg.state);
+      if (msg.type === 'state_snapshot' || msg.type === 'stream_delta') {
+        enqueueLiveMessage(pending, msg);
+        flushTimer ??= window.setTimeout(flush, LIVE_STATE_FLUSH_MS);
       } else if (msg.type === 'remote_state') {
         setRemoteState(msg.remote);
       } else if (msg.type === 'standalone_workspace_state') {
@@ -107,56 +123,6 @@ export const App: React.FC = () => {
             hostname: msg.hostname,
           });
         }
-      } else if (msg.type === 'stream_delta') {
-        setState((prev) => {
-          if (!prev) return prev;
-          if (msg.target === 'orchestrator') {
-            const messages = prev.messages.map((m) => {
-              if (m.id !== msg.messageId) return m;
-              if (msg.kind === 'text') {
-                return { ...m, content: m.content + msg.delta, isStreaming: true };
-              }
-              return { ...m, thoughts: (m.thoughts ?? '') + msg.delta, isStreaming: true };
-            });
-            return {
-              ...prev,
-              messages,
-              orchestratorActivity: msg.activity
-                ? {
-                    ...msg.activity,
-                    latestStep: msg.latestStep ?? msg.activity.latestStep,
-                  }
-                : msg.latestStep
-                  ? { ...prev.orchestratorActivity, latestStep: msg.latestStep }
-                  : prev.orchestratorActivity,
-            };
-          }
-          const subagents = prev.subagents.map((s) => {
-            if (s.id !== msg.runId) return s;
-            const latestStep = msg.latestStep ?? s.latestStep;
-            const hasChars = msg.delta.trim().length > 0;
-            if (msg.kind === 'text') {
-              return {
-                ...s,
-                outputText: s.outputText + msg.delta,
-                latestStep,
-                lastActivityKind: hasChars ? ('text' as const) : s.lastActivityKind,
-              };
-            }
-            return {
-              ...s,
-              thoughtsText: s.thoughtsText + msg.delta,
-              latestStep,
-              lastActivityKind: hasChars ? ('thought' as const) : s.lastActivityKind,
-              thoughtsUpdatedAt: hasChars ? new Date().toISOString() : s.thoughtsUpdatedAt,
-            };
-          });
-          return {
-            ...prev,
-            subagents,
-            orchestratorActivity: msg.activity ?? prev.orchestratorActivity,
-          };
-        });
       } else if (msg.type === 'toast') {
         setToast({ level: msg.level, message: msg.message });
       } else if (msg.type === 'attachments_added') {
@@ -174,7 +140,10 @@ export const App: React.FC = () => {
 
     window.addEventListener('message', onMessage);
     postToHost({ type: 'ready' });
-    return () => window.removeEventListener('message', onMessage);
+    return () => {
+      window.removeEventListener('message', onMessage);
+      window.clearTimeout(flushTimer);
+    };
   }, []);
 
   // Global drag-and-drop support for files & images (especially useful in Standalone App)
@@ -817,37 +786,43 @@ export const App: React.FC = () => {
                       ? msg.steerDelivery.replace(/_/g, ' ')
                       : 'accepted';
                     return (
-                      <details
+                      <LazyDetails
                         key={msg.id}
                         className="dh-msg user is-steer steer-accepted"
+                        summary={
+                          <summary className="vx-steer-summary">
+                            <span className="vx-msg-author">
+                              <span className="vx-avatar-sm steer-ok">
+                                <CheckIcon size={12} />
+                              </span>
+                              <strong>You</strong>
+                              <span
+                                className="dh-pill ok vx-pill-icon"
+                                title={`Live steer ${deliveryLabel}`}
+                              >
+                                <CheckIcon size={10} />
+                                <span>Steer accepted</span>
+                              </span>
+                            </span>
+                            <span className="vx-steer-preview" title={preview}>
+                              {preview}
+                            </span>
+                          </summary>
+                        }
                       >
-                        <summary className="vx-steer-summary">
-                          <span className="vx-msg-author">
-                            <span className="vx-avatar-sm steer-ok">
-                              <CheckIcon size={12} />
-                            </span>
-                            <strong>You</strong>
-                            <span
-                              className="dh-pill ok vx-pill-icon"
-                              title={`Live steer ${deliveryLabel}`}
-                            >
-                              <CheckIcon size={10} />
-                              <span>Steer accepted</span>
-                            </span>
-                          </span>
-                          <span className="vx-steer-preview" title={preview}>
-                            {preview}
-                          </span>
-                        </summary>
-                        <div className="vx-steer-expanded">
-                          {msg.attachments && msg.attachments.length > 0 && (
-                            <AttachmentStrip attachments={msg.attachments} />
-                          )}
-                          <div className="dh-msg-body">
-                            <MarkdownContent text={msg.content} />
-                          </div>
-                        </div>
-                      </details>
+                        {() => (
+                          <>
+                            <div className="vx-steer-expanded">
+                              {msg.attachments && msg.attachments.length > 0 && (
+                                <AttachmentStrip attachments={msg.attachments} />
+                              )}
+                              <div className="dh-msg-body">
+                                <MarkdownContent text={msg.content} />
+                              </div>
+                            </div>
+                          </>
+                        )}
+                      </LazyDetails>
                     );
                   }
                   const steerClass = msg.isSteer
@@ -919,26 +894,32 @@ export const App: React.FC = () => {
                           ? previewLatestLine(msg.thoughts, 110)
                           : '';
                         return (
-                          <details
+                          <LazyDetails
                             className="dh-thinking-box"
                             open={isThinkingLive}
                             style={{ marginBottom: 8 }}
+                            summary={
+                              <summary className="dh-thinking-summary">
+                                <SparklesIcon
+                                  size={12}
+                                  className={isThinkingLive ? 'vx-pulse-ico' : ''}
+                                />
+                                <span className="vx-collapsible-label">
+                                  {isThinkingLive ? 'Thinking…' : 'Thought process'} (
+                                  {msg.thoughts.length} chars)
+                                </span>
+                                {latestThought && (
+                                  <span className="vx-collapsible-preview">{latestThought}</span>
+                                )}
+                              </summary>
+                            }
                           >
-                            <summary className="dh-thinking-summary">
-                              <SparklesIcon
-                                size={12}
-                                className={isThinkingLive ? 'vx-pulse-ico' : ''}
-                              />
-                              <span className="vx-collapsible-label">
-                                {isThinkingLive ? 'Thinking…' : 'Thought process'} (
-                                {msg.thoughts.length} chars)
-                              </span>
-                              {latestThought && (
-                                <span className="vx-collapsible-preview">{latestThought}</span>
-                              )}
-                            </summary>
-                            <pre className="dh-thinking-body">{msg.thoughts}</pre>
-                          </details>
+                            {() => (
+                              <>
+                                <pre className="dh-thinking-body">{msg.thoughts}</pre>
+                              </>
+                            )}
+                          </LazyDetails>
                         );
                       })()}
 
@@ -949,43 +930,52 @@ export const App: React.FC = () => {
                           toolDisplayOpts,
                         );
                         return (
-                          <details className="dh-details vx-tool-box" style={{ marginBottom: 8 }}>
-                            <summary className="vx-tool-summary">
-                              <TerminalIcon size={12} />
-                              <span className="vx-collapsible-label">
-                                Tool activity ({msg.toolCalls.length}
-                                {msg.toolCalls.some((t) => t.status === 'running')
-                                  ? ' · running'
-                                  : ''}
-                                )
-                              </span>
-                              {latestTool && (
-                                <span className="vx-collapsible-preview">{latestTool}</span>
-                              )}
-                            </summary>
-                            {msg.toolCalls.map((t) => {
-                              const formatted = formatToolCallDisplay(t, toolDisplayOpts);
-                              return (
-                                <div key={t.id} className="vx-tool-row">
-                                  {t.status === 'running' ? (
-                                    <SpinnerIcon size={11} />
-                                  ) : t.status === 'failed' ? (
-                                    <XIcon size={11} className="vx-ico-err" />
-                                  ) : (
-                                    <CheckIcon size={11} className="vx-ico-ok" />
-                                  )}
-                                  {formatted.isInternal ? (
-                                    <strong>{formatted.label}</strong>
-                                  ) : (
-                                    <code>{formatted.label}</code>
-                                  )}
-                                  {formatted.detail && (
-                                    <span className="vx-tool-args">{formatted.detail}</span>
-                                  )}
-                                </div>
-                              );
-                            })}
-                          </details>
+                          <LazyDetails
+                            className="dh-details vx-tool-box"
+                            style={{ marginBottom: 8 }}
+                            summary={
+                              <summary className="vx-tool-summary">
+                                <TerminalIcon size={12} />
+                                <span className="vx-collapsible-label">
+                                  Tool activity ({msg.toolCalls.length}
+                                  {msg.toolCalls.some((t) => t.status === 'running')
+                                    ? ' · running'
+                                    : ''}
+                                  )
+                                </span>
+                                {latestTool && (
+                                  <span className="vx-collapsible-preview">{latestTool}</span>
+                                )}
+                              </summary>
+                            }
+                          >
+                            {() => (
+                              <>
+                                {msg.toolCalls?.map((t) => {
+                                  const formatted = formatToolCallDisplay(t, toolDisplayOpts);
+                                  return (
+                                    <div key={t.id} className="vx-tool-row">
+                                      {t.status === 'running' ? (
+                                        <SpinnerIcon size={11} />
+                                      ) : t.status === 'failed' ? (
+                                        <XIcon size={11} className="vx-ico-err" />
+                                      ) : (
+                                        <CheckIcon size={11} className="vx-ico-ok" />
+                                      )}
+                                      {formatted.isInternal ? (
+                                        <strong>{formatted.label}</strong>
+                                      ) : (
+                                        <code>{formatted.label}</code>
+                                      )}
+                                      {formatted.detail && (
+                                        <span className="vx-tool-args">{formatted.detail}</span>
+                                      )}
+                                    </div>
+                                  );
+                                })}
+                              </>
+                            )}
+                          </LazyDetails>
                         );
                       })()}
 

@@ -13,6 +13,7 @@ import {
 import {
   DEFAULT_CLAUDE_MODELS,
   mergeClaudeRateLimitEvent,
+  parseClaudeGetUsageResponse,
   parseClaudeRateLimitsObject,
 } from '../src/providers/claude/quotaParser.js';
 import { bindModelsToBuckets } from '../src/quota/quotaAggregator.js';
@@ -220,5 +221,40 @@ describe('Claude Code dynamic split-bucket detection & stream-json merging', () 
       DEFAULT_CLAUDE_MODELS,
     );
     expect(afterEvent.availability).toBe('rate_limited');
+  });
+
+  it('reads get_usage and statusLine values at or below 1 as percentages, not fractions', () => {
+    const live = parseClaudeGetUsageResponse(
+      {
+        rate_limits: {
+          five_hour: { utilization: 1 },
+          seven_day: { utilization: 1, utilization_precise: 0.6 },
+          model_scoped: [{ display_name: 'Fable', utilization: 100, utilization_precise: 99.9 }],
+        },
+      },
+      DEFAULT_CLAUDE_MODELS,
+    );
+    expect(live.buckets[0]?.window5h?.usedPercent).toBe(1);
+    expect(live.buckets[0]?.windowWeekly).toMatchObject({ usedPercent: 0.6, remainingPercent: 99.4 });
+    expect(live.buckets[1]?.windowWeekly?.usedPercent).toBe(100);
+
+    const cached = parseClaudeRateLimitsObject(
+      { seven_day: { utilization: 1, utilization_precise: 0.6 } },
+      DEFAULT_CLAUDE_MODELS,
+    );
+    expect(cached.buckets[0]?.windowWeekly?.usedPercent).toBe(0.6);
+  });
+
+  it.each([
+    [0.01, 1],
+    [0.6, 60],
+    [1.02, 100],
+  ])('reads rate_limit_event utilization %s as a fraction', (utilization, expected) => {
+    const merged = mergeClaudeRateLimitEvent(
+      parseClaudeRateLimitsObject({}, DEFAULT_CLAUDE_MODELS),
+      { rate_limit_info: { status: 'allowed', rateLimitType: 'seven_day', utilization } },
+      DEFAULT_CLAUDE_MODELS,
+    );
+    expect(merged.buckets[0]?.windowWeekly?.usedPercent).toBe(expected);
   });
 });

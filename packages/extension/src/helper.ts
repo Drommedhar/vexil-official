@@ -18,6 +18,9 @@ import {
   type HelperEvent,
 } from './transport.js';
 
+/** Snapshots carry the whole session; bursts from busy workers must not flood the UI. */
+const STATE_PUSH_INTERVAL_MS = 150;
+
 declare const __VEXIL_VERSION__: string | undefined;
 const VEXIL_VERSION = typeof __VEXIL_VERSION__ === 'string' ? __VEXIL_VERSION__ : '0.1.24';
 
@@ -81,7 +84,7 @@ function openWorkspace(
       }
     }
   };
-  const session = new HarnessSession(options, publish);
+  const session = new HarnessSession(options, publish, STATE_PUSH_INTERVAL_MS);
   let readyResolve: () => void;
   let readyReject: (err: unknown) => void;
   let ready = new Promise<void>((res, rej) => {

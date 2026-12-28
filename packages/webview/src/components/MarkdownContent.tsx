@@ -229,7 +229,8 @@ function isBlockStart(line: string): boolean {
   );
 }
 
-export const MarkdownContent: React.FC<MarkdownContentProps> = ({ text }) => {
+/** Memoized on `text`: every state update re-renders the whole chat, but parsing is expensive. */
+export const MarkdownContent = React.memo(function MarkdownContent({ text }: MarkdownContentProps) {
   const lines = text.replace(/\r\n/g, '\n').split('\n');
   const blocks: React.ReactNode[] = [];
   let i = 0;
@@ -358,4 +359,4 @@ export const MarkdownContent: React.FC<MarkdownContentProps> = ({ text }) => {
   }
 
   return <div className="dh-markdown">{blocks}</div>;
-};
+});

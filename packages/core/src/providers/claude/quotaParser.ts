@@ -236,19 +236,19 @@ function normalizeResetIso(raw: number | string | null | undefined): string | un
   return undefined;
 }
 
+function clampPercent(pct: number): number {
+  return Math.max(0, Math.min(100, Math.round(pct * 100) / 100));
+}
+
+/**
+ * `get_usage` and statusLine windows always report percentages (0-100), so 1 means 1% and 0.6
+ * means 0.6%. Only `rate_limit_event` frames use fractions; never infer the scale from magnitude.
+ */
 function normalizeUsedPercent(raw: ClaudeRateLimitWindowRaw): number | undefined {
-  if (typeof raw.utilization_precise === 'number' && !Number.isNaN(raw.utilization_precise)) {
-    const pct = raw.utilization_precise <= 1 && raw.utilization_precise > 0 && (raw.utilization ?? 0) <= 1
-      ? raw.utilization_precise * 100
-      : raw.utilization_precise;
-    return Math.max(0, Math.min(100, Math.round(pct * 100) / 100));
-  }
-  if (typeof raw.used_percentage === 'number' && !Number.isNaN(raw.used_percentage)) {
-    return Math.max(0, Math.min(100, Math.round(raw.used_percentage * 100) / 100));
-  }
-  if (typeof raw.utilization === 'number' && !Number.isNaN(raw.utilization)) {
-    const pct = raw.utilization <= 1 && raw.utilization > 0 ? raw.utilization * 100 : raw.utilization;
-    return Math.max(0, Math.min(100, Math.round(pct * 100) / 100));
+  // The precise value can read just under 100 on a blocked account; `utilization` is authoritative.
+  if (typeof raw.utilization === 'number' && raw.utilization >= 100) return 100;
+  for (const pct of [raw.utilization_precise, raw.used_percentage, raw.utilization]) {
+    if (typeof pct === 'number' && !Number.isNaN(pct)) return clampPercent(pct);
   }
   return undefined;
 }
@@ -568,8 +568,8 @@ export function mergeClaudeRateLimitEvent(
 
   let usedPercent: number | undefined;
   if (typeof info.utilization === 'number' && !Number.isNaN(info.utilization)) {
-    const pct = info.utilization <= 1 ? info.utilization * 100 : info.utilization;
-    usedPercent = Math.max(0, Math.min(100, Math.round(pct * 100) / 100));
+    // Stream events report a fraction of the limit; values above 1 mean usage ran past the cap.
+    usedPercent = clampPercent(info.utilization * 100);
   } else if (isRejected) {
     usedPercent = 100;
   }

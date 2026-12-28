@@ -14,6 +14,7 @@ import {
   type ToolDisplayOptions,
 } from '@drommedhar/shared';
 import { postToHost } from '../vscodeApi.js';
+import { LazyDetails } from './LazyDetails.js';
 import { MarkdownContent } from './MarkdownContent.js';
 import { AttachmentStrip } from './AttachmentStrip.js';
 import { previewFirstLine, previewLatestLine, previewLatestToolCall } from './previewHelpers.js';
@@ -260,49 +261,66 @@ function SubagentCard({
       </div>
 
       {todos.length > 0 && (
-        <details className="dh-details vx-subagent-collapsible vx-todo-box" open={isActive}>
-          <summary className="vx-collapsible-summary">
-            <span className="vx-collapsible-label">
-              Tasks ({completedTodos}/{todos.length})
-            </span>
-            <span className="vx-todo-bar" aria-hidden="true">
-              <span
-                className="vx-todo-bar-fill"
-                style={{ width: `${Math.round((completedTodos / todos.length) * 100)}%` }}
-              />
-            </span>
-            {activeTodo && (
-              <span className="vx-collapsible-preview">{activeTodo.text}</span>
-            )}
-          </summary>
-          <div className="vx-todo-list">
-            {todos.map((item) => (
-              <div key={item.id} className={`vx-todo-item status-${item.status}`}>
-                <span className="vx-todo-glyph" aria-hidden="true">
-                  {item.status === 'completed' ? (
-                    <CheckIcon size={11} className="vx-ico-ok" />
-                  ) : item.status === 'in_progress' ? (
-                    <SpinnerIcon size={11} className="vx-ico-accent" />
-                  ) : item.status === 'blocked' ? (
-                    <XIcon size={11} className="vx-ico-err" />
-                  ) : (
-                    '○'
-                  )}
-                </span>
-                <span className="vx-todo-text">{item.text}</span>
+        <LazyDetails
+          className="dh-details vx-subagent-collapsible vx-todo-box"
+          open={isActive}
+          summary={
+            <summary className="vx-collapsible-summary">
+              <span className="vx-collapsible-label">
+                Tasks ({completedTodos}/{todos.length})
+              </span>
+              <span className="vx-todo-bar" aria-hidden="true">
+                <span
+                  className="vx-todo-bar-fill"
+                  style={{ width: `${Math.round((completedTodos / todos.length) * 100)}%` }}
+                />
+              </span>
+              {activeTodo && (
+                <span className="vx-collapsible-preview">{activeTodo.text}</span>
+              )}
+            </summary>
+          }
+        >
+          {() => (
+            <>
+              <div className="vx-todo-list">
+                {todos.map((item) => (
+                  <div key={item.id} className={`vx-todo-item status-${item.status}`}>
+                    <span className="vx-todo-glyph" aria-hidden="true">
+                      {item.status === 'completed' ? (
+                        <CheckIcon size={11} className="vx-ico-ok" />
+                      ) : item.status === 'in_progress' ? (
+                        <SpinnerIcon size={11} className="vx-ico-accent" />
+                      ) : item.status === 'blocked' ? (
+                        <XIcon size={11} className="vx-ico-err" />
+                      ) : (
+                        '○'
+                      )}
+                    </span>
+                    <span className="vx-todo-text">{item.text}</span>
+                  </div>
+                ))}
               </div>
-            ))}
-          </div>
-        </details>
+            </>
+          )}
+        </LazyDetails>
       )}
 
-      <details className="dh-details vx-subagent-collapsible">
-        <summary className="vx-collapsible-summary">
-          <span className="vx-collapsible-label">Prompt</span>
-          <span className="vx-collapsible-preview">{previewFirstLine(run.prompt, 110)}</span>
-        </summary>
-        <div className="vx-collapsible-body">{run.prompt}</div>
-      </details>
+      <LazyDetails
+        className="dh-details vx-subagent-collapsible"
+        summary={
+          <summary className="vx-collapsible-summary">
+            <span className="vx-collapsible-label">Prompt</span>
+            <span className="vx-collapsible-preview">{previewFirstLine(run.prompt, 110)}</span>
+          </summary>
+        }
+      >
+        {() => (
+          <>
+            <div className="vx-collapsible-body">{run.prompt}</div>
+          </>
+        )}
+      </LazyDetails>
       {run.fallbackNotice && <div className="dh-fallback-badge">↪ {run.fallbackNotice}</div>}
       {run.attachments && run.attachments.length > 0 && (
         <AttachmentStrip attachments={run.attachments} />
@@ -311,70 +329,94 @@ function SubagentCard({
       {run.thoughtsText && (() => {
         const latestThought = isThinkingLive ? previewLatestLine(run.thoughtsText, 110) : '';
         return (
-          <details className="dh-thinking-box">
-            <summary className="dh-thinking-summary">
-              <SparklesIcon size={12} className={isThinkingLive ? 'vx-pulse-ico' : ''} />
-              <span className="vx-collapsible-label">
-                {isThinkingLive ? 'Thinking…' : 'Thought process'} (
-                {run.thoughtsText.length} chars)
-              </span>
-              {latestThought && <span className="vx-collapsible-preview">{latestThought}</span>}
-            </summary>
-            <pre className="dh-thinking-body">{run.thoughtsText}</pre>
-          </details>
+          <LazyDetails
+            className="dh-thinking-box"
+            summary={
+              <summary className="dh-thinking-summary">
+                <SparklesIcon size={12} className={isThinkingLive ? 'vx-pulse-ico' : ''} />
+                <span className="vx-collapsible-label">
+                  {isThinkingLive ? 'Thinking…' : 'Thought process'} (
+                  {run.thoughtsText.length} chars)
+                </span>
+                {latestThought && <span className="vx-collapsible-preview">{latestThought}</span>}
+              </summary>
+            }
+          >
+            {() => (
+              <>
+                <pre className="dh-thinking-body">{run.thoughtsText}</pre>
+              </>
+            )}
+          </LazyDetails>
         );
       })()}
 
       {run.toolCalls.length > 0 && (() => {
         const latestTool = previewLatestToolCall(run.toolCalls, 110, toolDisplayOpts);
         return (
-          <details className="dh-details vx-tool-box">
-            <summary className="vx-tool-summary">
-              <TerminalIcon size={12} />
-              <span className="vx-collapsible-label">
-                Tool activity ({run.toolCalls.length}
-                {run.toolCalls.some((t) => t.status === 'running') ? ' · running' : ''})
-              </span>
-              {latestTool && <span className="vx-collapsible-preview">{latestTool}</span>}
-            </summary>
-            {run.toolCalls.map((t) => {
-              const formatted = formatToolCallDisplay(t, toolDisplayOpts);
-              return (
-                <div key={t.id} className="vx-tool-row">
-                  {t.status === 'running' ? (
-                    <SpinnerIcon size={11} />
-                  ) : t.status === 'failed' ? (
-                    <XIcon size={11} className="vx-ico-err" />
-                  ) : (
-                    <CheckIcon size={11} className="vx-ico-ok" />
-                  )}
-                  {formatted.isInternal ? (
-                    <strong>{formatted.label}</strong>
-                  ) : (
-                    <code>{formatted.label}</code>
-                  )}
-                  {formatted.detail && (
-                    <span className="vx-tool-args">{formatted.detail}</span>
-                  )}
-                </div>
-              );
-            })}
-          </details>
+          <LazyDetails
+            className="dh-details vx-tool-box"
+            summary={
+              <summary className="vx-tool-summary">
+                <TerminalIcon size={12} />
+                <span className="vx-collapsible-label">
+                  Tool activity ({run.toolCalls.length}
+                  {run.toolCalls.some((t) => t.status === 'running') ? ' · running' : ''})
+                </span>
+                {latestTool && <span className="vx-collapsible-preview">{latestTool}</span>}
+              </summary>
+            }
+          >
+            {() => (
+              <>
+                {run.toolCalls.map((t) => {
+                  const formatted = formatToolCallDisplay(t, toolDisplayOpts);
+                  return (
+                    <div key={t.id} className="vx-tool-row">
+                      {t.status === 'running' ? (
+                        <SpinnerIcon size={11} />
+                      ) : t.status === 'failed' ? (
+                        <XIcon size={11} className="vx-ico-err" />
+                      ) : (
+                        <CheckIcon size={11} className="vx-ico-ok" />
+                      )}
+                      {formatted.isInternal ? (
+                        <strong>{formatted.label}</strong>
+                      ) : (
+                        <code>{formatted.label}</code>
+                      )}
+                      {formatted.detail && (
+                        <span className="vx-tool-args">{formatted.detail}</span>
+                      )}
+                    </div>
+                  );
+                })}
+              </>
+            )}
+          </LazyDetails>
         );
       })()}
 
       {run.outputText && (() => {
         const latestOutput = previewLatestLine(run.outputText, 110);
         return (
-          <details className="dh-details vx-subagent-collapsible">
-            <summary className="vx-collapsible-summary">
-              <span className="vx-collapsible-label">Output ({run.outputText.length} chars)</span>
-              {latestOutput && <span className="vx-collapsible-preview">{latestOutput}</span>}
-            </summary>
-            <div className="dh-subagent-output" style={{ marginTop: 6 }}>
-              <MarkdownContent text={run.outputText} />
-            </div>
-          </details>
+          <LazyDetails
+            className="dh-details vx-subagent-collapsible"
+            summary={
+              <summary className="vx-collapsible-summary">
+                <span className="vx-collapsible-label">Output ({run.outputText.length} chars)</span>
+                {latestOutput && <span className="vx-collapsible-preview">{latestOutput}</span>}
+              </summary>
+            }
+          >
+            {() => (
+              <>
+                <div className="dh-subagent-output" style={{ marginTop: 6 }}>
+                  <MarkdownContent text={run.outputText} />
+                </div>
+              </>
+            )}
+          </LazyDetails>
         );
       })()}
       {run.error && <div style={{ color: 'var(--dh-err)', fontSize: 12 }}>{run.error}</div>}
@@ -394,34 +436,42 @@ function SubagentCard({
         return (
           <div className="vx-update-list">
             {acknowledgedUpdates.length > 0 && (
-              <details className="dh-details vx-subagent-collapsible vx-update-history">
-                <summary className="vx-collapsible-summary">
-                  <span className="dh-pill ok vx-pill-icon" style={{ flexShrink: 0 }}>
-                    <CheckIcon size={10} />
-                    <span>
-                      {acknowledgedUpdates.length === 1
-                        ? '1 steer acknowledged'
-                        : `${acknowledgedUpdates.length} steers acknowledged`}
-                    </span>
-                  </span>
-                  {latestAckPreview && (
-                    <span className="vx-collapsible-preview">{latestAckPreview}</span>
-                  )}
-                </summary>
-                <div className="vx-update-history-list">
-                  {[...acknowledgedUpdates].reverse().map((upd) => (
-                    <div key={upd.updateId} className="vx-update-row">
-                      <div className="vx-update-msg">
-                        <span className="vx-update-mode">[{upd.mode}]</span> {upd.message}
-                      </div>
-                      <span className="dh-pill vx-update-status ok">
-                        <CheckIcon size={10} />
-                        <span>acknowledged</span>
+              <LazyDetails
+                className="dh-details vx-subagent-collapsible vx-update-history"
+                summary={
+                  <summary className="vx-collapsible-summary">
+                    <span className="dh-pill ok vx-pill-icon" style={{ flexShrink: 0 }}>
+                      <CheckIcon size={10} />
+                      <span>
+                        {acknowledgedUpdates.length === 1
+                          ? '1 steer acknowledged'
+                          : `${acknowledgedUpdates.length} steers acknowledged`}
                       </span>
+                    </span>
+                    {latestAckPreview && (
+                      <span className="vx-collapsible-preview">{latestAckPreview}</span>
+                    )}
+                  </summary>
+                }
+              >
+                {() => (
+                  <>
+                    <div className="vx-update-history-list">
+                      {[...acknowledgedUpdates].reverse().map((upd) => (
+                        <div key={upd.updateId} className="vx-update-row">
+                          <div className="vx-update-msg">
+                            <span className="vx-update-mode">[{upd.mode}]</span> {upd.message}
+                          </div>
+                          <span className="dh-pill vx-update-status ok">
+                            <CheckIcon size={10} />
+                            <span>acknowledged</span>
+                          </span>
+                        </div>
+                      ))}
                     </div>
-                  ))}
-                </div>
-              </details>
+                  </>
+                )}
+              </LazyDetails>
             )}
             {activeUpdates.map((upd) => (
               <div key={upd.updateId} className="vx-update-row">
