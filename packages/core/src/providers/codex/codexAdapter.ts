@@ -697,6 +697,14 @@ export class CodexAdapter implements ProviderAdapter {
       return;
     }
 
+    if (
+      method === 'thread/compacted' ||
+      (method === 'item/completed' && (p.item as { type?: string } | undefined)?.type === 'contextCompaction')
+    ) {
+      state.onEvent({ type: 'context_compacted' });
+      return;
+    }
+
     if (method === 'item/completed' && p.item && typeof p.item === 'object') {
       const item = p.item as Record<string, unknown>;
       const itemType = typeof item.type === 'string' ? item.type : '';

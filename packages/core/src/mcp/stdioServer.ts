@@ -282,10 +282,20 @@ const SUBAGENT_ONLY_TOOLS = [
       },
     },
   },
-  emptyInputTool(
-    'list_peers',
-    'List sibling subagents currently active or recently completed in this workspace (their runId, role, status, model, worktree, and task summary) so you can coordinate directly without waking the Orchestrator.',
-  ),
+  {
+    name: 'list_peers',
+    description:
+      'List sibling subagents currently active in this workspace (their runId, role, status, model, worktree, and task summary) so you can coordinate directly without waking the Orchestrator.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        includeFinished: {
+          type: 'boolean',
+          description: 'Also list the 10 most recently started finished siblings (default false)',
+        },
+      },
+    },
+  },
   {
     name: 'message_peer',
     description:

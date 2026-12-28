@@ -644,6 +644,11 @@ export class ClaudeAdapter implements ProviderAdapter {
             options.onEvent({ type: 'session_init', sessionId });
           }
 
+          if (frame.type === 'system' && frame.subtype === 'compact_boundary') {
+            options.onEvent({ type: 'context_compacted' });
+            return;
+          }
+
           if (frame.type === 'stream_event' && frame.event && typeof frame.event === 'object') {
             const ev = frame.event as Record<string, unknown>;
             if (ev.type === 'message_start' || ev.type === 'content_block_start') output.startBlock();

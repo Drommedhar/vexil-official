@@ -190,6 +190,8 @@ describe('Hot-Update Session Handoff and Resume', () => {
       expect(resumedOrch.provider).toBe('claude');
       expect(resumedOrch.opts.resumeSessionId).toBe(origOrchSessionId);
       expect(resumedOrch.opts.prompt).toContain('[VEXIL HOT-UPDATE RESUME]');
+      // A new helper cannot know what the old session still holds, so it restates the full rules.
+      expect(resumedOrch.opts.prompt).toContain(`<orchestrator_policy>\n`);
       if (hasWorker) expect(resumedOrch.opts.prompt).toContain('Backend Worker');
 
       if (failWorker) {

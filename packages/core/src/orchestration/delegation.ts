@@ -248,6 +248,73 @@ function accountBriefing(state: AggregatedProviderState) {
   return lines;
 }
 
+function noWorkersNotice(slots: number, strictDelegation: boolean): string {
+  return slots === 0
+    ? 'All concurrent worker slots are currently occupied. Do NOT start doing the work yourself — steer an existing worker, ask the user, or yield your turn and wait for a slot to free up.'
+    : strictDelegation
+      ? 'No eligible worker models are currently available (quota exhausted or providers unavailable). Save any needed handoff state via `memory_write`, inform the user briefly, and end/yield your turn — Vexil continuously monitors usage and will AUTOMATICALLY ping and wake you as soon as quota resets and subagent models become available again.'
+      : 'No eligible workers now. Continue directly or yield — Vexil monitors usage and will automatically notify you once subagent quota resets.';
+}
+
+/** Changes whenever something the full policy block states as a rule changes; excludes live quota and slots. */
+export function policyFingerprint(
+  policy: OrchestratorPolicy,
+  presets: readonly SubagentPreset[],
+  coordinator: ProviderId,
+  coordinatorModel?: string,
+  clusterNodes: readonly ClusterNodeInfo[] = [],
+): string {
+  const nodes = clusterNodes
+    .filter((n) => !n.isLocal && n.online && n.paired && n.enabledForCluster)
+    .map((n) => [n.hostId, n.hostname, n.mappedWorkspaceRoot])
+    .sort();
+  return JSON.stringify([policy, presets, coordinator, coordinatorModel, nodes]);
+}
+
+/** Short per-turn block for sessions that already hold the full, unchanged `<orchestrator_policy>`. */
+export function formatPolicyStatusForPrompt(
+  policy: OrchestratorPolicy,
+  state: AggregatedProviderState,
+  presets: readonly SubagentPreset[],
+  coordinator: ProviderId,
+  runs: Iterable<SubagentRun>,
+  coordinatorModel?: string,
+  accountName?: string,
+): string {
+  const lines = [
+    '<orchestrator_policy_status>',
+    'All rules in the latest <orchestrator_policy> block above still apply unchanged.',
+  ];
+  if (policy.allowSubagents) {
+    const { candidates, slots } = delegationOptions(
+      policy, state, presets, coordinator, runs, coordinatorModel,
+    );
+    lines.push(`Available worker slots now: ${slots}`);
+    if (candidates.length > 0) {
+      const eligible = candidates.map((c) => {
+        const quota = [
+          c.remaining5hPercent !== undefined && `5h:${Math.round(c.remaining5hPercent)}%`,
+          c.remainingWeeklyPercent !== undefined && `7d:${Math.round(c.remainingWeeklyPercent)}%`,
+        ].filter(Boolean);
+        return `${c.provider}/${c.model}${quota.length ? ` (${quota.join(' ')} left)` : ''}`;
+      });
+      lines.push(
+        `Eligible models now: ${eligible.join(', ')}. Details: \`list_available_models\`.`,
+      );
+    } else {
+      lines.push(noWorkersNotice(slots, policy.orchestratorDelegationOnly ?? true));
+    }
+  } else {
+    lines.push('Complete the task yourself. Do not delegate to any agents.');
+  }
+  lines.push('</orchestrator_policy_status>');
+  if (coordinatorModel) {
+    const warning = buildOrchestratorReserveWarning(policy, state, coordinator, coordinatorModel, accountName);
+    if (warning.triggered && warning.text) lines.push('', warning.text);
+  }
+  return lines.join('\n');
+}
+
 export function formatPolicyForPrompt(
   policy: OrchestratorPolicy,
   state: AggregatedProviderState,
@@ -319,13 +386,7 @@ export function formatPolicyForPrompt(
         (roles.length ? ` saved roles: ${JSON.stringify(roles.map(r => r.role))}` : ''));
     }
     if (!candidates.length) {
-      lines.push(
-        slots === 0
-          ? 'All concurrent worker slots are currently occupied. Do NOT start doing the work yourself — steer an existing worker, ask the user, or yield your turn and wait for a slot to free up.'
-          : strictDelegation
-            ? 'No eligible worker models are currently available (quota exhausted or providers unavailable). Save any needed handoff state via `memory_write`, inform the user briefly, and end/yield your turn — Vexil continuously monitors usage and will AUTOMATICALLY ping and wake you as soon as quota resets and subagent models become available again.'
-            : 'No eligible workers now. Continue directly or yield — Vexil monitors usage and will automatically notify you once subagent quota resets.',
-      );
+      lines.push(noWorkersNotice(slots, strictDelegation));
     }
   } else {
     lines.push('Complete the task yourself. Do not delegate to any agents.');

@@ -252,7 +252,7 @@ const VEXIL_BRIDGE_TOOLS: OpenAiToolDefinition[] = [
     type: 'function',
     function: {
       name: 'list_peers',
-      description: 'List sibling subagents currently active or recently completed in this workspace.',
+      description: 'List sibling subagents currently active in this workspace.',
       parameters: { type: 'object', properties: {} },
     },
   },

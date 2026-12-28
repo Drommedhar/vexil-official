@@ -33,7 +33,12 @@ import type { SharedMemoryManager } from '../memory/sharedMemoryManager.js';
 import type { LiveRunHandle, ProviderAdapter, ProviderDiscoveryResult, StreamedRunEvent } from '../providers/base.js';
 import { sessionOwner } from '../providers/accounts.js';
 import type { QuotaAggregator } from '../quota/quotaAggregator.js';
-import { formatPolicyForPrompt, activeWorkers } from './delegation.js';
+import {
+  activeWorkers,
+  formatPolicyForPrompt,
+  formatPolicyStatusForPrompt,
+  policyFingerprint,
+} from './delegation.js';
 import {
   extractLatestStepLine,
   findEarliestResetIso,
@@ -116,7 +121,20 @@ interface PendingPeerRequestEntry {
   }) => void;
 }
 
+/** Full policy is repeated at least this often in case a provider compacted its history silently. */
+const FULL_POLICY_EVERY_TURNS = 10;
+const LIVE_STATUSES: ReadonlySet<SubagentRun['status']> = new Set([
+  'queued',
+  'running',
+  'waiting_approval',
+  'waiting_for_quota',
+]);
+const MAX_FINISHED_PEERS = 10;
+
 export class SubagentManager {
+  /** Orchestrator sessions whose history holds the full policy block, and how many turns ago it was sent. */
+  private readonly policySessions = new Map<string, { fingerprint: string; turnsSince: number }>();
+  private readonly compactedRunIds = new Set<string>();
   private readonly runs = new Map<string, SubagentRun>();
   private readonly handles = new Map<string, LiveRunHandle>();
   private readonly remoteHandles = new Map<string, RemoteClusterRunHandle>();
@@ -239,7 +257,8 @@ export class SubagentManager {
     this.reportedTerminalRunIds.add(runId);
   }
 
-  listPeers(callerRunId?: string): Array<{
+  /** Live siblings; finished ones are opt-in and capped because the result stays in the caller's context. */
+  listPeers(callerRunId?: string, includeFinished = false): Array<{
     runId: string;
     role: string;
     provider: ProviderId;
@@ -253,12 +272,13 @@ export class SubagentManager {
   }> {
     const caller = callerRunId ? this.runs.get(callerRunId) : undefined;
     const convId = caller?.conversationId;
+    let finished = 0;
     return this.getRuns()
       .filter((r) => {
         if (r.role === 'Orchestrator') return false;
         if (callerRunId && r.id === callerRunId) return false;
         if (convId && r.conversationId && r.conversationId !== convId) return false;
-        return true;
+        return LIVE_STATUSES.has(r.status) || (includeFinished && ++finished <= MAX_FINISHED_PEERS);
       })
       .map((r) => {
         const doneCount = r.todos.filter((t) => t.status === 'completed').length;
@@ -270,7 +290,7 @@ export class SubagentManager {
           model: r.model,
           status: r.status,
           worktreePath: r.worktreePath,
-          latestStep: r.latestStep,
+          latestStep: r.latestStep?.slice(0, 160),
           currentTodo: activeTodo,
           todoProgress: r.todos.length > 0 ? `${doneCount}/${r.todos.length}` : undefined,
           taskPreview: r.prompt.replace(/\s+/g, ' ').trim().slice(0, 180),
@@ -353,11 +373,7 @@ export class SubagentManager {
       }
     } else if (params.targetRole) {
       const needle = params.targetRole.trim().toLowerCase();
-      const isLive = (r: SubagentRun) =>
-        r.status === 'running' ||
-        r.status === 'queued' ||
-        r.status === 'waiting_approval' ||
-        r.status === 'waiting_for_quota';
+      const isLive = (r: SubagentRun) => LIVE_STATUSES.has(r.status);
       const sorted = [...peers].sort((a, b) => Number(isLive(b)) - Number(isLive(a)));
       target =
         sorted.find((r) => r.role.toLowerCase() === needle) ??
@@ -962,10 +978,45 @@ export class SubagentManager {
       ? `${attachmentsBlock}\n\n${effectiveReq.prompt}`
       : effectiveReq.prompt;
 
-    const effectivePrompt =
-      extra?.isOrchestrator && resumeSessionId && policySummary
-        ? `${policySummary}\n\n[USER MESSAGE]\n${promptWithAttachments}`
-        : promptWithAttachments;
+    // Once a session's history holds the unchanged block, a short status is enough.
+    let effectivePrompt = promptWithAttachments;
+    let recordPolicy: ((finished: SubagentRun) => void) | undefined;
+    if (extra?.isOrchestrator && resumeSessionId && policySummary) {
+      const sessionId = resumeSessionId;
+      const fingerprint = policyFingerprint(
+        policy, presets, effectiveReq.provider, effectiveReq.model, this.getClusterNodes(),
+      );
+      const known = this.policySessions.get(sessionId);
+      const sendFull =
+        known?.fingerprint !== fingerprint || known.turnsSince >= FULL_POLICY_EVERY_TURNS - 1;
+      const policyBlock = sendFull
+        ? policySummary
+        : formatPolicyStatusForPrompt(
+            policy,
+            state,
+            presets,
+            effectiveReq.provider,
+            this.runs.values(),
+            effectiveReq.model,
+            sessionOwner(sessionId).name,
+          );
+      effectivePrompt = `${policyBlock}\n\n[USER MESSAGE]\n${promptWithAttachments}`;
+      recordPolicy = (finished) => {
+        const intact =
+          finished.status === 'completed' &&
+          finished.sessionId === sessionId &&
+          !this.compactedRunIds.has(finished.id);
+        if (intact) {
+          this.policySessions.set(sessionId, {
+            fingerprint,
+            turnsSince: sendFull ? 0 : known.turnsSince + 1,
+          });
+        } else {
+          this.policySessions.delete(sessionId);
+        }
+        this.compactedRunIds.delete(finished.id);
+      };
+    }
 
     const addDirs = mergeAddDirs(
       this.options.memoryManager.getAllActiveDirs(),
@@ -986,6 +1037,9 @@ export class SubagentManager {
       preflightWaitForQuota,
       policy,
       presets,
+    }).then((finished) => {
+      recordPolicy?.(finished);
+      return finished;
     });
 
     this.completionPromises.set(runId, completionPromise);
@@ -2187,6 +2241,9 @@ export class SubagentManager {
       case 'error':
         run.error = event.message;
         run.latestStep = `✕ ${event.message.slice(0, 90)}`;
+        break;
+      case 'context_compacted':
+        if (isOrchestrator) this.compactedRunIds.add(runId);
         break;
       case 'rate_limit_update':
       case 'turn_completed':

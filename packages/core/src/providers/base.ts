@@ -35,6 +35,8 @@ export type StreamedRunEvent =
       respond: (approved: boolean) => Promise<void>;
     }
   | { type: 'rate_limit_update'; snapshot: Partial<ProviderQuotaSnapshot>; raw?: unknown }
+  /** The provider summarized its history, so earlier injected instructions may be gone. */
+  | { type: 'context_compacted' }
   | { type: 'turn_completed'; finalText?: string }
   | { type: 'error'; message: string };
 

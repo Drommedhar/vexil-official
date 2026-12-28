@@ -320,7 +320,7 @@ export class ControlBridgeServer {
 
       case 'list_peers': {
         return {
-          peers: this.deps.subagentManager.listPeers(caller?.runId),
+          peers: this.deps.subagentManager.listPeers(caller?.runId, args.includeFinished === true),
         };
       }
 

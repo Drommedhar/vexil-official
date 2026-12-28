@@ -223,6 +223,106 @@ describe('SubagentManager live updates & ControlBridgeServer', () => {
     expect(disabled.prompt).not.toContain('spawn_subagent');
   });
 
+  it('repeats the full policy on resume only when changed, compacted, failed or stale', async () => {
+    const root = await makeTempDir('vexil-policy-');
+    const adapters = {
+      codex: createMockAdapter('codex').adapter,
+      claude: createMockAdapter('claude').adapter,
+      antigravity: createMockAdapter('antigravity').adapter,
+    };
+    let compact = false;
+    let fail = false;
+    const start = vi.spyOn(adapters.codex, 'startRun').mockImplementation(async (opts) => {
+      opts.onEvent({ type: 'session_init', sessionId: 's1' });
+      if (compact) opts.onEvent({ type: 'context_compacted' });
+      return {
+        provider: 'codex',
+        runId: opts.runId,
+        getSessionId: () => 's1',
+        isTurnActive: () => false,
+        sendLiveUpdate: async () => 'injected_mid_turn',
+        cancel: async () => {},
+        waitForCompletion: async () => {
+          if (fail) throw new Error('boom');
+          return { outputText: 'ok', sessionId: 's1' };
+        },
+      };
+    });
+    const quotaAggregator = new QuotaAggregator(adapters);
+    await quotaAggregator.refreshAll();
+    const policy = { ...DEFAULT_ORCHESTRATOR_POLICY };
+    const manager = new SubagentManager({
+      adapters, quotaAggregator, defaultCwd: root, getPolicy: () => policy,
+      worktreeManager: new WorktreeManager(),
+      memoryManager: new SharedMemoryManager({ workspaceMemoryDir: root, enableGlobalMemory: false }),
+    });
+    const turn = async (resumeSessionId?: string) => {
+      const run = await manager.spawnSubagent({
+        role: 'Orchestrator', provider: 'codex', model: 'codex-default', effort: 'medium',
+        prompt: 'go', permissionMode: 'read-only', workspaceMode: 'shared',
+      }, { isOrchestrator: true, resumeSessionId });
+      await manager.waitForCompletion(run.id).catch(() => undefined);
+      return start.mock.calls.at(-1)![0].prompt;
+    };
+    const isFull = (prompt: string) => prompt.includes('<orchestrator_policy>\n');
+
+    await turn();
+    // The system prompt is not re-applied on resume, so the first resumed turn needs the full block.
+    const full = await turn('s1');
+    expect(isFull(full)).toBe(true);
+    const status = await turn('s1');
+    expect(isFull(status)).toBe(false);
+    expect(status).toContain('claude/claude-default');
+    expect(status).toContain('[USER MESSAGE]\ngo');
+    expect(status.length).toBeLessThan(full.length / 5);
+
+    policy.maxConcurrentSubagents += 1;
+    expect(isFull(await turn('s1'))).toBe(true);
+    compact = true;
+    expect(isFull(await turn('s1'))).toBe(false);
+    compact = false;
+    expect(isFull(await turn('s1'))).toBe(true);
+    fail = true;
+    expect(isFull(await turn('s1'))).toBe(false);
+    fail = false;
+    expect(isFull(await turn('s1'))).toBe(true);
+    for (let i = 0; i < 9; i++) expect(isFull(await turn('s1'))).toBe(false);
+    expect(isFull(await turn('s1'))).toBe(true);
+  });
+
+  it('lists only live peers unless finished ones are requested, and caps those', async () => {
+    const root = await makeTempDir('vexil-peers-');
+    const codex = createMockAdapter('codex');
+    const adapters = {
+      codex: codex.adapter,
+      claude: createMockAdapter('claude').adapter,
+      antigravity: createMockAdapter('antigravity').adapter,
+    };
+    const quotaAggregator = new QuotaAggregator(adapters);
+    await quotaAggregator.refreshAll();
+    const manager = new SubagentManager({
+      adapters, quotaAggregator, defaultCwd: root,
+      worktreeManager: new WorktreeManager(),
+      memoryManager: new SharedMemoryManager({ workspaceMemoryDir: root, enableGlobalMemory: false }),
+    });
+    const spawn = (role: string) => manager.spawnSubagent({
+      role, provider: 'codex', model: 'codex-default', effort: 'medium',
+      prompt: 'work', permissionMode: 'read-only', workspaceMode: 'shared',
+    });
+    for (let i = 0; i < 12; i++) {
+      const run = await spawn(`Done ${i}`);
+      codex.finishRun(run.id, 'done');
+      await manager.waitForCompletion(run.id);
+    }
+    const live = await spawn('Live');
+    const caller = await spawn('Caller');
+    expect(manager.listPeers(caller.id).map((p) => p.runId)).toEqual([live.id]);
+    expect(manager.listPeers(caller.id, true)).toHaveLength(11);
+    codex.finishRun(live.id, 'done');
+    codex.finishRun(caller.id, 'done');
+    await Promise.all([live, caller].map((r) => manager.waitForCompletion(r.id)));
+  });
+
   it('keeps recommendations within the model, preset, effort, permission and quota policy', async () => {
     const state = await new QuotaAggregator({
       codex: createMockAdapter('codex').adapter,
