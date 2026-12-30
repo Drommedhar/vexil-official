@@ -60,7 +60,13 @@ class SmbError extends Error {
   }
 }
 
+interface SmbShare {
+  fs: RemoteFs;
+  readOnly: boolean;
+}
+
 interface OpenFile {
+  share: SmbShare;
   path: string;
   isDir: boolean;
   deleteOnClose: boolean;
@@ -69,8 +75,7 @@ interface OpenFile {
 }
 
 interface ByteLock {
-  file: bigint;
-  path: string;
+  file: OpenFile;
   start: bigint;
   end: bigint;
   exclusive: boolean;
@@ -160,18 +165,25 @@ function sizes(a: ShareAttr): { end: number; allocated: number } {
   return { end, allocated: Math.ceil(end / 4096) * 4096 };
 }
 
+/** Serves any number of shares: Windows allows only one port and one user per server name. */
 export class SmbServer {
   private server?: Server;
+  private port?: Promise<number>;
   readonly sockets = new Set<Socket>();
   readonly user = 'vexil';
   readonly password = randomBytes(18).toString('base64url');
-  readonly shareName = 'vexil';
   readonly guid = randomBytes(16);
   readonly locks: ByteLock[] = [];
+  /** By lower-case name. */
+  readonly shares = new Map<string, SmbShare>();
 
-  constructor(readonly fs: RemoteFs, readonly readOnly: boolean) {}
+  /** Port on 127.0.0.1, the only loopback address that the Windows SMB client reaches. */
+  listen(): Promise<number> {
+    this.port ??= this.start();
+    return this.port;
+  }
 
-  async listen(host = '127.0.0.1'): Promise<number> {
+  private async start(): Promise<number> {
     const server = net.createServer((socket) => {
       this.sockets.add(socket);
       socket.on('close', () => this.sockets.delete(socket));
@@ -180,7 +192,7 @@ export class SmbServer {
     this.server = server;
     await new Promise<void>((resolve, reject) => {
       server.once('error', reject);
-      server.listen(0, host, resolve);
+      server.listen(0, '127.0.0.1', resolve);
     });
     return (server.address() as AddressInfo).port;
   }
@@ -195,7 +207,7 @@ class SmbConnection {
   private login?: NtlmLogin;
   private sessionKey?: Buffer;
   private readonly sessionId = randomBytes(8).readBigUInt64LE() & 0x7fffffffffffffffn | 1n;
-  private readonly trees = new Map<number, 'disk' | 'pipe'>();
+  private readonly trees = new Map<number, SmbShare | 'pipe'>();
   private readonly files = new Map<bigint, OpenFile>();
   private nextFile = 1n;
   private nextTree = 1;
@@ -204,7 +216,7 @@ class SmbConnection {
     socket.setNoDelay(true);
     socket.on('error', () => {});
     socket.on('close', () => {
-      for (const id of this.files.keys()) this.unlock(id);
+      for (const file of this.files.values()) this.unlock(file);
     });
     let chunks: Buffer[] = [];
     let buffered = 0;
@@ -396,28 +408,31 @@ class SmbConnection {
         return empty;
       case 3: { // TREE_CONNECT
         const name = req.at(body.readUInt16LE(4), body.readUInt16LE(6)).toString('utf16le').split('\\').pop()!;
-        const kind = name.toLowerCase() === this.srv.shareName ? 'disk' : name.toUpperCase() === 'IPC$' ? 'pipe' : undefined;
-        if (!kind) throw new SmbError(STATUS.BAD_NETWORK_NAME);
+        const tree = name.toUpperCase() === 'IPC$' ? 'pipe' : this.srv.shares.get(name.toLowerCase());
+        if (!tree) throw new SmbError(STATUS.BAD_NETWORK_NAME);
         const id = this.nextTree++;
-        this.trees.set(id, kind);
-        const access = this.srv.readOnly ? 0x001200a9 : 0x001f01ff;
+        this.trees.set(id, tree);
+        const isDisk = tree !== 'pipe';
+        const access = isDisk && tree.readOnly ? 0x001200a9 : 0x001f01ff;
         return {
           treeId: id,
-          body: new Fields().u16(16).u8(kind === 'disk' ? 1 : 2).u8(0).u32(kind === 'disk' ? 0x30 : 0).u32(0).u32(access).done(),
+          body: new Fields().u16(16).u8(isDisk ? 1 : 2).u8(0).u32(isDisk ? 0x30 : 0).u32(0).u32(access).done(),
         };
       }
       case 4: // TREE_DISCONNECT
         this.trees.delete(treeId);
         return empty;
-      case 5:
-        if (this.trees.get(treeId) !== 'disk') throw new SmbError(STATUS.NAME_NOT_FOUND);
-        return this.create(req);
+      case 5: { // CREATE
+        const share = this.trees.get(treeId);
+        if (!share || share === 'pipe') throw new SmbError(STATUS.NAME_NOT_FOUND);
+        return this.create(req, share);
+      }
       case 6: { // CLOSE
         const id = req.fileId(8);
         const file = this.file(id);
         const wantsAttr = Boolean(body.readUInt16LE(2) & 1);
         this.files.delete(id);
-        this.unlock(id);
+        this.unlock(file);
         const attr = wantsAttr && !file.deleted ? await this.stat(file).catch(() => undefined) : undefined;
         if (file.deleteOnClose && !file.deleted) await this.remove(file);
         const f = new Fields().u16(60).u16(attr ? 1 : 0).u32(0);
@@ -432,7 +447,7 @@ class SmbConnection {
         const file = this.file(req.fileId(16));
         if (file.isDir) throw new SmbError(STATUS.INVALID_DEVICE_REQUEST);
         const length = Math.min(body.readUInt32LE(4), SHARE_CHUNK_BYTES);
-        const data = await this.srv.fs.read(file.path, Number(body.readBigUInt64LE(8)), length, true);
+        const data = await file.share.fs.read(file.path, Number(body.readBigUInt64LE(8)), length, true);
         if (data.length === 0 && length > 0) throw new SmbError(STATUS.END_OF_FILE);
         return { body: new Fields().u16(17).u8(80).u8(0).u32(data.length).u32(0).u32(0).raw(data).done() };
       }
@@ -442,7 +457,7 @@ class SmbConnection {
         const rawOffset = body.readBigUInt64LE(8);
         const offset = rawOffset === NO_FILE ? (await this.stat(file)).size : Number(rawOffset);
         for (let i = 0; i < data.length; i += SHARE_CHUNK_BYTES) {
-          await this.srv.fs.write(file.path, offset + i, data.subarray(i, i + SHARE_CHUNK_BYTES), true);
+          await file.share.fs.write(file.path, offset + i, data.subarray(i, i + SHARE_CHUNK_BYTES), true);
         }
         return { body: new Fields().u16(17).u16(0).u32(data.length).u32(0).u32(0).done() };
       }
@@ -472,18 +487,18 @@ class SmbConnection {
   }
 
   private stat(file: OpenFile): Promise<ShareAttr> {
-    return this.srv.fs.lstat(file.path, true);
+    return file.share.fs.lstat(file.path, true);
   }
 
-  private async create(req: Request): Promise<{ body: Buffer; fileId: bigint }> {
+  private async create(req: Request, share: SmbShare): Promise<{ body: Buffer; fileId: bigint }> {
     const { body } = req;
     const path = fromWindowsPath(req.at(body.readUInt16LE(44), body.readUInt16LE(46)).toString('utf16le'));
     const wanted = body.readUInt32LE(24);
     const disposition = body.readUInt32LE(36);
     const options = body.readUInt32LE(40);
-    const { fs } = this.srv;
+    const { fs } = share;
     // Write, append, delete, change attributes, GENERIC_WRITE and GENERIC_ALL.
-    if (this.srv.readOnly && wanted & 0x50010156) throw new SmbError(STATUS.ACCESS_DENIED);
+    if (share.readOnly && wanted & 0x50010156) throw new SmbError(STATUS.ACCESS_DENIED);
 
     let attr = await fs.lstat(path, true).catch((err: NodeJS.ErrnoException) => {
       if (err.code === 'ENOENT') return undefined;
@@ -508,7 +523,7 @@ class SmbConnection {
     }
     const id = this.nextFile++;
     this.files.set(id, {
-      path, isDir: attr.type === 'dir', deleteOnClose: Boolean(options & 0x1000), deleted: false,
+      share, path, isDir: attr.type === 'dir', deleteOnClose: Boolean(options & 0x1000), deleted: false,
     });
     const { end, allocated } = sizes(attr);
     const f = times(new Fields().u16(89).u8(0).u8(0).u32(action), attr)
@@ -517,18 +532,17 @@ class SmbConnection {
   }
 
   private async remove(file: OpenFile): Promise<void> {
-    await this.srv.fs.remove(file.path);
+    await file.share.fs.remove(file.path);
     file.deleted = true;
   }
 
-  private unlock(id: bigint): void {
+  private unlock(file: OpenFile): void {
     const { locks } = this.srv;
-    for (let i = locks.length - 1; i >= 0; i--) if (locks[i]!.file === id) locks.splice(i, 1);
+    for (let i = locks.length - 1; i >= 0; i--) if (locks[i]!.file === file) locks.splice(i, 1);
   }
 
   private lock(req: Request): void {
-    const id = req.fileId(8);
-    const { path } = this.file(id);
+    const file = this.file(req.fileId(8));
     const { locks } = this.srv;
     for (let i = 0; i < req.body.readUInt16LE(2); i++) {
       const at = 24 + i * 24;
@@ -536,16 +550,17 @@ class SmbConnection {
       const end = start + req.body.readBigUInt64LE(at + 8);
       const flags = req.body.readUInt32LE(at + 16);
       if (flags & 4) {
-        const held = locks.findIndex((l) => l.file === id && l.start === start && l.end === end);
+        const held = locks.findIndex((l) => l.file === file && l.start === start && l.end === end);
         if (held < 0) throw new SmbError(STATUS.RANGE_NOT_LOCKED);
         locks.splice(held, 1);
         continue;
       }
       const exclusive = Boolean(flags & 2);
-      if (locks.some((l) => l.path === path && l.start < end && start < l.end && (exclusive || l.exclusive))) {
+      const sameFile = (l: ByteLock) => l.file.share === file.share && l.file.path === file.path;
+      if (locks.some((l) => sameFile(l) && l.start < end && start < l.end && (exclusive || l.exclusive))) {
         throw new SmbError(STATUS.LOCK_NOT_GRANTED);
       }
-      locks.push({ file: id, path, start, end, exclusive });
+      locks.push({ file, start, end, exclusive });
     }
   }
 
@@ -601,11 +616,11 @@ class SmbConnection {
     if (pattern && !/[*?<>"]/.test(pattern)) {
       // By name, so linked directories that listings leave out are found as well.
       const name = fromWindowsPath(pattern);
-      const attr = await this.srv.fs.lstat(joinPath(dir.path, name), true).catch(() => undefined);
+      const attr = await dir.share.fs.lstat(joinPath(dir.path, name), true).catch(() => undefined);
       return attr ? [{ name, attr }] : [];
     }
     const self = await this.stat(dir);
-    const all = [{ name: '.', attr: self }, { name: '..', attr: self }, ...(await this.srv.fs.list(dir.path, true))];
+    const all = [{ name: '.', attr: self }, { name: '..', attr: self }, ...(await dir.share.fs.list(dir.path, true))];
     const matches = patternToRegExp(pattern || '*');
     return all.filter((e) => matches.test(toWindowsName(e.name)));
   }
@@ -643,7 +658,7 @@ class SmbConnection {
     const infoClass = body.readUInt8(3);
     const maxBytes = body.readUInt32LE(4);
     const file = this.file(req.fileId(24));
-    if (type === 2) return this.output(await this.volumeInfo(infoClass), maxBytes);
+    if (type === 2) return this.output(await this.volumeInfo(infoClass, file.share.fs), maxBytes);
     if (type === 3) {
       // An empty descriptor without access list: this server's own rules decide.
       return this.output(new Fields().u8(1).u8(0).u16(0x8004).zero(16).done(), maxBytes);
@@ -663,7 +678,7 @@ class SmbConnection {
       case 5: standard(f); break;
       case 6: f.raw(index); break;
       case 7: case 16: case 17: f.u32(0); break;
-      case 8: f.u32(this.srv.readOnly ? 0x001200a9 : 0x001f01ff); break;
+      case 8: f.u32(file.share.readOnly ? 0x001200a9 : 0x001f01ff); break;
       case 14: f.u64(0); break;
       case 18:
         standard(basic(f)).raw(index).u32(0).u32(0x001f01ff).u64(0).u32(0).u32(0).u32(name.length).raw(name);
@@ -682,10 +697,10 @@ class SmbConnection {
     return this.output(f.done(), maxBytes);
   }
 
-  private async volumeInfo(infoClass: number): Promise<Buffer> {
+  private async volumeInfo(infoClass: number, fs: RemoteFs): Promise<Buffer> {
     const f = new Fields();
     const units = async () => {
-      const st = await this.srv.fs.statfs();
+      const st = await fs.statfs();
       return { total: Math.floor(st.total / 4096), free: Math.floor(st.free / 4096) };
     };
     switch (infoClass) {
@@ -717,7 +732,7 @@ class SmbConnection {
     const infoClass = body.readUInt8(3);
     const data = req.at(body.readUInt16LE(8), body.readUInt32LE(4));
     const file = this.file(req.fileId(16));
-    const { fs } = this.srv;
+    const { fs } = file.share;
     if (type === 3) return; // Access lists do not apply here.
     if (type !== 1) throw new SmbError(STATUS.NOT_SUPPORTED);
     switch (infoClass) {
@@ -753,6 +768,7 @@ class SmbConnection {
         const from = file.path;
         await fs.rename(from, target);
         for (const open of this.files.values()) {
+          if (open.share !== file.share) continue;
           if (open.path === from || open.path.startsWith(`${from}/`)) open.path = target + open.path.slice(from.length);
         }
         return;

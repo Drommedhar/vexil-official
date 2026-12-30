@@ -1,4 +1,3 @@
-import { randomInt } from 'node:crypto';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -21,10 +20,52 @@ function sharesDir(storageDir: string): string {
   return path.join(storageDir, 'shares');
 }
 
-async function freeDriveLetter(): Promise<string> {
+/** `net.exe` translates its messages; only the number in them is the same everywhere. */
+function netErrorCode(err: unknown): number {
+  return Number(/failed: \D*(\d+)/.exec(String(err))?.[1]);
+}
+
+/** The letter is in use, or Windows remembers it for another connection, which does not show as a drive. */
+const DRIVE_TAKEN = [85, 1202];
+/**
+ * Windows still connects this server name to another user (1219) or port (0xC05D000B), or to a server that has
+ * just gone (67).
+ */
+const NAME_TAKEN = [67, 1219, 0xc05d000b];
+/** Two names for the same address, which Windows treats as two servers. */
+const LOOPBACK_NAMES = ['127.0.0.1', 'localhost'];
+const NAME_RETRY_MS = 25_000;
+
+async function connectDrive(drive: string, share: string, server: SmbServer): Promise<string> {
+  const port = await server.listen();
+  const giveUpAt = Date.now() + NAME_RETRY_MS;
+  for (;;) {
+    let failure: unknown;
+    for (const name of LOOPBACK_NAMES) {
+      const unc = `\\\\${name}\\${share}`;
+      try {
+        await run('net.exe', [
+          'use', drive, unc, server.password, `/user:${server.user}`, `/tcpport:${port}`, '/persistent:no',
+        ]);
+        return unc;
+      } catch (err) {
+        if (!NAME_TAKEN.includes(netErrorCode(err))) throw err;
+        failure = err;
+      }
+    }
+    if (Date.now() > giveUpAt) throw failure;
+    await new Promise((resolve) => setTimeout(resolve, 500));
+  }
+}
+
+async function connectFreeDrive(share: string, server: SmbServer): Promise<{ drive: string; unc: string }> {
   for (const letter of 'ZYXWVUTSRQPONMLKJIHGFE') {
-    if (!(await fs.stat(`${letter}:\\`).catch((e: NodeJS.ErrnoException) => e.code !== 'ENOENT'))) {
-      return `${letter}:`;
+    const drive = `${letter}:`;
+    if (await fs.stat(`${drive}\\`).catch((e: NodeJS.ErrnoException) => e.code !== 'ENOENT')) continue;
+    try {
+      return { drive, unc: await connectDrive(drive, share, server) };
+    } catch (err) {
+      if (!DRIVE_TAKEN.includes(netErrorCode(err))) throw err;
     }
   }
   throw new Error('No free drive letter for the shared folder.');
@@ -36,7 +77,7 @@ const MIN_WINDOWS_BUILD = 26100;
 /** Folders of the coordinator PC, mounted on this worker PC for one subagent. */
 export class MountedShare {
   private readonly fs: RemoteFs;
-  private server?: NfsServer | SmbServer;
+  private nfs?: NfsServer;
   private mountPath?: string;
   private mounted = false;
 
@@ -49,6 +90,8 @@ export class MountedShare {
       /** Path of an earlier mount; a resumed subagent expects its files there. */
       previousPath?: string;
     },
+    /** Shared by all Windows mounts of this PC. */
+    private readonly smb = new SmbServer(),
   ) {
     if (!/^[a-z0-9]{8,64}$/.test(options.id)) throw new Error('Invalid shared folder id.');
     this.fs = new RemoteFs(transport);
@@ -72,7 +115,7 @@ export class MountedShare {
     await fs.mkdir(dir, { recursive: true, mode: 0o700 });
     this.mountPath = dir;
     const server = new NfsServer(this.fs, this.options.readOnly);
-    this.server = server;
+    this.nfs = server;
     const port = await server.listen();
     const options = [
       'vers=3', 'tcp', `port=${port}`, `mountport=${port}`, 'locallocks', 'nobrowse',
@@ -87,21 +130,16 @@ export class MountedShare {
     if (Number(os.release().split('.')[2]) < MIN_WINDOWS_BUILD) {
       throw new Error('Shared folders need Windows 11 24H2 or later on the other PC.');
     }
-    const server = new SmbServer(this.fs, this.options.readOnly);
-    this.server = server;
-    // Windows allows one port per server name, so every share gets a loopback address of its own.
-    const host = `127.${randomInt(1, 255)}.${randomInt(0, 256)}.${randomInt(1, 255)}`;
-    const port = await server.listen(host);
-    const unc = `\\\\${host}\\${server.shareName}`;
-    const previous = /^([A-Z]:)\\$/.exec(this.options.previousPath ?? '')?.[1];
-    const drive = previous ?? (await freeDriveLetter());
+    const { id } = this.options;
     const dir = sharesDir(this.options.storageDir);
     await fs.mkdir(dir, { recursive: true });
-    await run('net.exe', [
-      'use', drive, unc, server.password, `/user:${server.user}`, `/tcpport:${port}`, '/persistent:no',
-    ]);
+    this.smb.shares.set(id, { fs: this.fs, readOnly: this.options.readOnly });
+    const previous = /^([A-Z]:)\\$/.exec(this.options.previousPath ?? '')?.[1];
+    const { drive, unc } = previous
+      ? { drive: previous, unc: await connectDrive(previous, id, this.smb) }
+      : await connectFreeDrive(id, this.smb);
     this.mountPath = `${drive}\\`;
-    await fs.writeFile(path.join(dir, `${this.options.id}.json`), JSON.stringify({ drive, unc }));
+    await fs.writeFile(path.join(dir, `${id}.json`), JSON.stringify({ drive, unc }));
   }
 
   async unmount(): Promise<void> {
@@ -114,8 +152,9 @@ export class MountedShare {
       await fs.rm(path.join(sharesDir(this.options.storageDir), `${this.options.id}.json`), { force: true });
     }
     this.mounted = false;
-    this.server?.close();
-    this.server = undefined;
+    this.smb.shares.delete(this.options.id);
+    this.nfs?.close();
+    this.nfs = undefined;
   }
 }
 

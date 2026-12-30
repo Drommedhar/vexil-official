@@ -73,7 +73,9 @@ export class WorktreeManager {
     if (!gitDir || !path.isAbsolute(gitDir)) return;
     const relative = path.relative(await fs.realpath(worktreePath), await fs.realpath(gitDir));
     if (path.isAbsolute(relative)) return;
-    await fs.writeFile(pointer, `gitdir: ${relative.split(path.sep).join('/')}\n`);
+    // Git hides this file on Windows, where only opening it without creating it is allowed.
+    await fs.truncate(pointer);
+    await fs.writeFile(pointer, `gitdir: ${relative.split(path.sep).join('/')}\n`, { flag: 'r+' });
   }
 
   getWorktree(runId: string): WorktreeInfo | undefined {
