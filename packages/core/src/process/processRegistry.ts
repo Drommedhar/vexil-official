@@ -121,6 +121,8 @@ export function spawnSafe(
         windowsHide: true,
       });
 
+  // A program that cannot start reports 'error', which throws without a listener. 'close' still follows.
+  child.on('error', () => {});
   registry?.track(child);
   return child;
 }

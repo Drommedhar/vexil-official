@@ -83,16 +83,21 @@ export class JsonRpcStdioClient {
       this.handleLine(line);
     });
 
-    child.once('exit', (code, signal) => {
+    const fail = (err: Error) => {
       this.initialized = false;
-      const err = new Error(
-        `JSON-RPC process exited (code=${String(code)}, signal=${String(signal)}): ${this.stderrBuffer.trim()}`,
-      );
       for (const req of this.pending.values()) {
         clearTimeout(req.timer);
         req.reject(err);
       }
       this.pending.clear();
+    };
+    child.once('error', fail);
+    child.once('exit', (code, signal) => {
+      fail(
+        new Error(
+          `JSON-RPC process exited (code=${String(code)}, signal=${String(signal)}): ${this.stderrBuffer.trim()}`,
+        ),
+      );
     });
 
     await this.request('initialize', {

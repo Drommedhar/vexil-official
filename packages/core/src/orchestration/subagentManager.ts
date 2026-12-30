@@ -1623,6 +1623,12 @@ export class SubagentManager {
       if (run.status === 'cancelled') {
         return run;
       }
+      // A turn that was still being prepared must not start an agent that nobody stops any more.
+      if (this.disposed) {
+        run.status = 'cancelled';
+        run.finishedAt = new Date().toISOString();
+        return run;
+      }
 
       consumePendingProviderSwitch();
 
@@ -1666,6 +1672,7 @@ export class SubagentManager {
         });
 
         this.handles.set(run.id, handle);
+        if (this.disposed) void this.cancelSubagent(run.id);
         const res = await handle.waitForCompletion();
         this.handles.delete(run.id);
 
@@ -2172,6 +2179,7 @@ export class SubagentManager {
         });
 
         this.handles.set(run.id, resumedHandle);
+        if (this.disposed) void this.cancelSubagent(run.id);
         record.status = 'delivered_next_turn';
         record.deliveredAt = new Date().toISOString();
         this.emit();

@@ -615,6 +615,9 @@ export class ClaudeAdapter implements ProviderAdapter {
       turnActive = true;
 
       let stderrBuf = '';
+      spawned.once('error', (err) => {
+        stderrBuf += err.message;
+      });
       spawned.stderr?.setEncoding('utf8');
       spawned.stderr?.on('data', (chunk: string) => {
         stderrBuf = (stderrBuf + chunk).slice(-3000);
