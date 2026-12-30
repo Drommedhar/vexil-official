@@ -1,6 +1,7 @@
 {
   "name": "vexil-monorepo",
   "private": true,
+  "packageManager": "pnpm@11.24.0",
   "version": "0.1.0",
   "description": "Vexil — Multi-provider AI agent harness for VS Code (Codex, Claude Code, Antigravity)",
   "scripts": {
@@ -9,6 +10,7 @@
     "build:vs": "pwsh -NoProfile -File scripts/build-vs2022.ps1",
     "build:installer": "pwsh -NoProfile -File scripts/build-installer.ps1",
     "build:installer:mac": "bash scripts/build-installer-macos.sh",
+    "version:set": "node scripts/set-version.mjs",
     "release:gh": "pwsh -NoProfile -File scripts/release-gh.ps1",
     "release:gh:mac": "bash scripts/release-gh-macos.sh",
     "build": "pnpm --filter @drommedhar/shared build && pnpm --filter @drommedhar/core build && pnpm --filter @drommedhar/webview build && pnpm --filter vexil-harness build && pnpm --filter @drommedhar/desktop build",

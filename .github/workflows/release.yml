@@ -1,0 +1,204 @@
+name: Release
+
+# Start it on GitHub under Actions, or from a terminal:
+#   gh workflow run release.yml -f version=patch -F notes=@notes.md
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Version such as 0.1.39, or patch, minor or major
+        default: patch
+      notes:
+        description: Release notes in Markdown (empty = list of changes from GitHub)
+      prerelease:
+        description: Mark as prerelease (the in-app updater ignores it)
+        type: boolean
+        default: false
+      dry_run:
+        description: Build and test only, publish nothing
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+env:
+  FORCE_COLOR: 0
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: version
+        env:
+          WANTED: ${{ inputs.version }}
+          DRY_RUN: ${{ inputs.dry_run }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ "$DRY_RUN" != true ] && [ "$GITHUB_REF" != refs/heads/main ]; then
+            echo "::error::Releases are made from main. Use dry_run to try another branch."
+            exit 1
+          fi
+          version=$(node scripts/set-version.mjs "$WANTED")
+          tags=$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/v$version" --jq '.[].ref')
+          if grep -qx "refs/tags/v$version" <<<"$tags"; then
+            echo "::error::v$version already exists."
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "### Vexil v$version" >> "$GITHUB_STEP_SUMMARY"
+
+  windows:
+    needs: prepare
+    runs-on: windows-2025
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+      - run: pnpm install --frozen-lockfile
+      - run: node scripts/set-version.mjs $env:VERSION
+      - run: pnpm build
+      - run: pnpm typecheck
+      - run: pnpm test
+      - name: Build extensions and installer
+        run: ./scripts/build-installer.ps1 -Version $env:VERSION -SkipNodeBuild
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows
+          if-no-files-found: error
+          compression-level: 0
+          path: |
+            dist/VexilSetup-*.exe
+            dist/vexil-harness-*.vsix
+            dist/Vexil.VisualStudio.*.vsix
+
+  macos:
+    needs: prepare
+    runs-on: macos-26
+    timeout-minutes: 45
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+      - run: pnpm install --frozen-lockfile
+      - run: node scripts/set-version.mjs "$VERSION"
+      - name: Load the signing certificate, if one is set up
+        env:
+          CERTIFICATE: ${{ secrets.MACOS_CERTIFICATE_P12 }}
+          CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+        run: |
+          if [ -z "$CERTIFICATE" ]; then
+            echo "::notice::MACOS_CERTIFICATE_P12 is not set. The Mac build gets an ad-hoc signature."
+            exit 0
+          fi
+          keychain="$RUNNER_TEMP/signing.keychain-db"
+          password=$(openssl rand -hex 24)
+          base64 -D <<<"$CERTIFICATE" > "$RUNNER_TEMP/certificate.p12"
+          security create-keychain -p "$password" "$keychain"
+          security set-keychain-settings -lut 7200 "$keychain"
+          security unlock-keychain -p "$password" "$keychain"
+          security import "$RUNNER_TEMP/certificate.p12" -P "$CERTIFICATE_PASSWORD" -k "$keychain" -T /usr/bin/codesign
+          rm "$RUNNER_TEMP/certificate.p12"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$password" "$keychain" > /dev/null
+          security list-keychains -d user -s "$keychain" login.keychain-db
+      - run: pnpm build
+      - name: Check the native Mac programs
+        run: test -x packages/extension/dist/VexilTray && test -x packages/desktop/dist/VexilApp
+      - run: pnpm typecheck
+      - run: pnpm test
+      - name: Build extension and installer
+        run: |
+          bash scripts/build-installer-macos.sh --version "$VERSION" --skip-node-build
+          mv "dist/vexil-harness-$VERSION.vsix" "dist/vexil-harness-macos-$VERSION.vsix"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: macos
+          if-no-files-found: error
+          compression-level: 0
+          path: |
+            dist/VexilSetup-macos-*.dmg
+            dist/VexilSetup-macos-*.zip
+            dist/vexil-helper-macos-*.zip
+            dist/vexil-harness-macos-*.vsix
+
+  publish:
+    needs: [prepare, windows, macos]
+    if: ${{ !inputs.dry_run }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: assets
+          merge-multiple: true
+      - name: Check that every file is there
+        working-directory: assets
+        run: |
+          for file in \
+            "VexilSetup-$VERSION.exe" "vexil-harness-$VERSION.vsix" \
+            "Vexil.VisualStudio.2026-$VERSION.vsix" "Vexil.VisualStudio.2022-$VERSION.vsix" \
+            "VexilSetup-macos-$VERSION.dmg" "VexilSetup-macos-$VERSION.zip" \
+            "vexil-helper-macos-$VERSION.zip" "vexil-harness-macos-$VERSION.vsix"; do
+            test -s "$file" || { echo "::error::$file is missing."; exit 1; }
+          done
+          sha256sum -- * | tee "$RUNNER_TEMP/SHA256SUMS.txt"
+          mv "$RUNNER_TEMP/SHA256SUMS.txt" .
+      - name: Commit and tag the version
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          commit_version() {
+            node scripts/set-version.mjs "$VERSION"
+            git diff --quiet || git commit -qam "chore: release v$VERSION"
+          }
+          commit_version
+          git tag "v$VERSION"
+          if ! git push origin HEAD:main; then
+            # main moved on during the build. The tag stays on what was built.
+            git fetch origin main
+            git switch -q --detach origin/main
+            commit_version
+            git push origin HEAD:main
+          fi
+          git push origin "v$VERSION"
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NOTES: ${{ inputs.notes }}
+          PRERELEASE: ${{ inputs.prerelease }}
+        run: |
+          args=(--verify-tag --title "Vexil v$VERSION")
+          if [ -n "$NOTES" ]; then args+=(--notes "$NOTES"); else args+=(--generate-notes); fi
+          if [ "$PRERELEASE" = true ]; then args+=(--prerelease); fi
+          gh release create "v$VERSION" assets/* "${args[@]}" | tee -a "$GITHUB_STEP_SUMMARY"

@@ -4,6 +4,21 @@ Vexil runs Codex, Claude Code and Antigravity in a detached local helper on Wind
 
 See [workspace helper controls and protocol](packages/extension/HELPER.md) for standalone CLI usage, lifecycle limits and integration with other IDEs.
 
+## Download
+
+Get the installer from the [latest release](https://github.com/Drommedhar/Vexil/releases/latest):
+
+- **Windows:** `VexilSetup-<version>.exe`
+- **macOS:** `VexilSetup-macos-<version>.dmg`
+
+Node.js 20 or later must be installed. The VS Code and Visual Studio extensions are also available as separate `.vsix` files. `SHA256SUMS.txt` holds the checksums of all files.
+
+Vexil checks GitHub for new releases and shows a badge when there is one. You need no GitHub account or token. **Settings → Vexil App Auto-Updates** sets how often it checks and whether it installs updates by itself.
+
+### Updating while agents work
+
+Choose **Hot Update**. Vexil saves all running agents, installs the update and continues them. Subagents keep their ID, worktree, checklist and history, and finished ones stay available for follow-ups. Subagents on another PC wait up to 20 minutes for that PC to come back. The same happens after a crash: subagents that were active in the last 30 minutes continue when Vexil starts again.
+
 ## Features
 
 With subagents enabled, give the orchestrator the goal directly. For substantial tasks it is prompted to delegate independent work, such as a separate review or test investigation, through Vexil. It uses model descriptions, saved role hints, available quota and permissions to choose a model. When several models fit, it favors other providers and spreads parallel work across them. Simple tasks can stay with the orchestrator. To limit which providers receive tasks or use quota, adjust **Settings → Orchestrator Subagent Restrictions**.
@@ -17,6 +32,7 @@ With subagents enabled, give the orchestrator the goal directly. For substantial
   - Forward new information into actively running subagents on any provider/model via **Steer** (native Codex `turn/steer` / Claude `stream-json` stdin injection / Antigravity `stream-json`), **Interrupt & Update** (graceful interrupt + session resume with optional model/effort switch), or **Queue Next** — plus one-click **Broadcast Update** to all running subagents.
 - **Live 5h & Weekly Usage + Auto-Detected Split Buckets + Availability HUD**:
   - Always visible directly inside Vexil and the VS Code bottom status bar with hover popovers for per-bucket breakdown and reset countdowns.
+  - For Codex, Claude Code and Antigravity accounts in use, the popover also lists publicly reported resets: announced and forced ones, and banked ones you can still redeem. The data comes from [ResetChatGPT](https://resetchatgpt.com), which Vexil asks at most every ten minutes. It does not show whether your own account still has a banked reset.
 - **Combined Cross-Provider Shared Memory Folder**:
   - Single human-readable Markdown folder (`.vexil/memory/` + optional global `~/.vexil/memory/`) shared across Codex, Claude Code, and Antigravity with automatic `<shared_memory>` briefing injection, file-locked atomic MCP writes, auto-maintained `INDEX.md`, and an in-harness **Memory** tab.
 - **Cross-PC LAN Auto-Discovery & Remote Agent Control (macOS ↔ Windows)**:
@@ -110,7 +126,27 @@ pnpm test
 - **Run in Extension Development Host**: Open the repository folder in VS Code and press `F5`.
 - **Build macOS Installer (`VexilSetup.app` / `.dmg` / `.zip`)**: Run `pnpm run build:installer:mac` on macOS (requires Xcode Command Line Tools / `swiftc` and Node.js 20+).
 - **Deploy Locally on macOS**: Run `pnpm run deploy:mac` on macOS.
-- **Publish a Local Release to GitHub** (no GitHub Actions workflows): Run `pnpm run release:gh` (or `pwsh -File scripts/release-gh.ps1 -SkipBuild` if artifacts are already built in `dist/`) to build locally and upload `VexilSetup`, VS Code VSIX, and Visual Studio 2026/2022 VSIXes via the `gh` CLI.
+
+### Release a new version
+
+The [Release workflow](.github/workflows/release.yml) builds and tests on Windows and macOS. If everything passes, it raises the version number, commits and tags it on `main`, and publishes all files in one release. Start it on GitHub under **Actions → Release → Run workflow**, or from a terminal, which also works for an agent:
+
+```bash
+gh workflow run release.yml -f version=patch -F notes=@notes.md
+gh run watch "$(gh run list --workflow release.yml --limit 1 --json databaseId --jq '.[0].databaseId')" --exit-status
+```
+
+- `version`: `patch` (default), `minor`, `major` or a number such as `0.2.0`.
+- `notes`: release notes in Markdown. Without them, GitHub lists the changes.
+- `dry_run=true`: builds and tests, and keeps the files with the workflow run instead of publishing them.
+- `prerelease=true`: the in-app updater ignores this release.
+
+Only people with write access to the repository can start it. It uses the token GitHub gives each run, so no personal access token is needed.
+
+Mac builds get an ad-hoc signature by default. To sign them with your own certificate, add the repository secrets `MACOS_CERTIFICATE_P12` (the exported certificate, base64-encoded) and `MACOS_CERTIFICATE_PASSWORD`.
+
+To build and upload a release from your own machine instead, set the version with `pnpm version:set 0.2.0`, commit it, then run `pnpm release:gh` on Windows and `pnpm release:gh:mac` on macOS.
+
 ### Install or update on Windows
 
 Run `pnpm run deploy` from the repository root with PowerShell 7.3+, Node.js 20+, pnpm and the VS Code `code` command on PATH. The script installs locked dependencies, builds, typechecks and tests the project, then creates the VSIX and standalone helper ZIP in `dist/`. It uses the manifest version or increments the installed patch version when needed.
