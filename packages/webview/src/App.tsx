@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import {
   EFFORT_LABELS,
   PROVIDER_DISPLAY_NAMES,
@@ -29,7 +29,8 @@ import { DiffViewerModal, type DiffModalData } from './components/DiffViewerModa
 import { SubagentDock } from './components/SubagentDock.js';
 import { ManualDispatchModal } from './components/ManualDispatchModal.js';
 import { MemoryDrawer } from './components/MemoryDrawer.js';
-import { MarkdownContent } from './components/MarkdownContent.js';
+import { ChatMessageItem } from './components/ChatMessageItem.js';
+import { useToolDisplayOptions } from './components/useToolDisplayOptions.js';
 import { HistoryDrawer } from './components/HistoryDrawer.js';
 import { AttachButtons, AttachmentStrip, handleImageTransfer } from './components/AttachmentStrip.js';
 import { AtMentionTextarea } from './components/AtMentionTextarea.js';
@@ -63,6 +64,8 @@ import {
   XIcon,
 } from './components/Icons.js';
 
+const NO_SUBAGENTS: HarnessStateSnapshot['subagents'] = [];
+
 type ActiveView = 'workspace' | 'memory' | 'history' | 'settings';
 
 export const App: React.FC = () => {
@@ -91,6 +94,7 @@ export const App: React.FC = () => {
   const [quickSwitchEffort, setQuickSwitchEffort] = useState<EffortLevel>('high');
   const [quickSwitchNote, setQuickSwitchNote] = useState('');
 
+  const toolDisplayOpts = useToolDisplayOptions(state?.subagents ?? NO_SUBAGENTS);
   const chatScrollRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
@@ -224,6 +228,22 @@ export const App: React.FC = () => {
     observer.observe(el);
     return () => observer.disconnect();
   }, [chatVisible, pinnedToBottom]);
+
+  // Earlier messages are added above; keep the ones being read in place.
+  const distanceFromEnd = useRef<number | undefined>(undefined);
+  const firstMessageId = state?.messages[0]?.id;
+  useLayoutEffect(() => {
+    const el = chatScrollRef.current;
+    if (el && distanceFromEnd.current !== undefined) el.scrollTop = el.scrollHeight - distanceFromEnd.current;
+    distanceFromEnd.current = undefined;
+  }, [firstMessageId]);
+
+  const showEarlierMessages = () => {
+    const el = chatScrollRef.current;
+    if (el) distanceFromEnd.current = el.scrollHeight - el.scrollTop;
+    setPinnedToBottom(false);
+    postToHost({ type: 'show_earlier_messages' });
+  };
 
   const handleChatScroll = () => {
     const el = chatScrollRef.current;
@@ -359,7 +379,6 @@ export const App: React.FC = () => {
       s.status === 'waiting_approval' ||
       s.status === 'waiting_for_quota',
   ).length;
-  const toolDisplayOpts = createToolDisplayOptions(state.subagents);
 
   // Relevant subagents for split workspace: currently live/working OR belonging strictly to the latest message turn
   const latestNonSteerUserMsg = [...state.messages]
@@ -520,7 +539,7 @@ export const App: React.FC = () => {
           </div>
           <WorkspaceBar workspace={standaloneWorkspace} />
           <HostSwitcher remoteState={remoteState} />
-          <UsageHud quotas={state.quotas} displayMode={state.usageDisplayMode} />
+          <UsageHud quotas={state.quotas} resets={state.usageResets ?? []} displayMode={state.usageDisplayMode} />
           {state.vexilUpdateStatus &&
             ((state.vexilUpdateStatus.state === 'update_available' &&
               state.vexilUpdateStatus.latestVersion &&
@@ -736,6 +755,11 @@ export const App: React.FC = () => {
           {/* LEFT PANE: Main Orchestrator Chat */}
           <section className="dh-chat-pane">
             <div className="dh-chat-scroll" ref={chatScrollRef} onScroll={handleChatScroll}>
+              {Boolean(state.earlierMessageCount) && (
+                <button type="button" className="dh-btn" style={{ alignSelf: 'center' }} onClick={showEarlierMessages}>
+                  Show earlier messages ({state.earlierMessageCount} hidden)
+                </button>
+              )}
               {state.messages.length === 0 ? (
                 <div className="vx-welcome">
                   <div className="vx-welcome-badge">
@@ -781,260 +805,15 @@ export const App: React.FC = () => {
                   </div>
                 </div>
               ) : (
-                state.messages.map((msg) => {
-                  const isThinkingLive = Boolean(
-                    msg.isStreaming && msg.thoughts && activity.phase === 'thinking',
-                  );
-                  if (msg.isSteer && msg.steerStatus === 'accepted') {
-                    const preview = msg.content.replace(/\s+/g, ' ').trim();
-                    const deliveryLabel = msg.steerDelivery
-                      ? msg.steerDelivery.replace(/_/g, ' ')
-                      : 'accepted';
-                    return (
-                      <LazyDetails
-                        key={msg.id}
-                        className="dh-msg user is-steer steer-accepted"
-                        summary={
-                          <summary className="vx-steer-summary">
-                            <span className="vx-msg-author">
-                              <span className="vx-avatar-sm steer-ok">
-                                <CheckIcon size={12} />
-                              </span>
-                              <strong>You</strong>
-                              <span
-                                className="dh-pill ok vx-pill-icon"
-                                title={`Live steer ${deliveryLabel}`}
-                              >
-                                <CheckIcon size={10} />
-                                <span>Steer accepted</span>
-                              </span>
-                            </span>
-                            <span className="vx-steer-preview" title={preview}>
-                              {preview}
-                            </span>
-                          </summary>
-                        }
-                      >
-                        {() => (
-                          <>
-                            <div className="vx-steer-expanded">
-                              {msg.attachments && msg.attachments.length > 0 && (
-                                <AttachmentStrip attachments={msg.attachments} />
-                              )}
-                              <div className="dh-msg-body">
-                                <MarkdownContent text={msg.content} />
-                              </div>
-                            </div>
-                          </>
-                        )}
-                      </LazyDetails>
-                    );
-                  }
-                  const steerClass = msg.isSteer
-                    ? msg.steerStatus === 'rejected'
-                      ? 'is-steer steer-rejected'
-                      : 'is-steer'
-                    : '';
-                  return (
-                    <div
-                      key={msg.id}
-                      className={`dh-msg ${msg.role} ${steerClass} ${msg.isStreaming ? 'is-streaming' : ''}`}
-                    >
-                      <div className="dh-msg-header">
-                        <span className="vx-msg-author">
-                          <span
-                            className={`vx-avatar-sm ${msg.role === 'user' ? (msg.steerStatus === 'rejected' ? 'steer-err' : 'user') : msg.provider ?? 'antigravity'}`}
-                          >
-                            {msg.role === 'user' ? (
-                              msg.steerStatus === 'rejected' ? (
-                                <XIcon size={12} />
-                              ) : msg.isSteer ? (
-                                <SteerIcon size={12} />
-                              ) : (
-                                <UserIcon size={12} />
-                              )
-                            ) : msg.provider ? (
-                              <ProviderIcon provider={msg.provider} size={12} />
-                            ) : (
-                              <VexilLogo size={12} />
-                            )}
-                          </span>
-                          <strong>{msg.role === 'user' ? 'You' : 'Orchestrator'}</strong>
-                          {msg.isSteer && msg.steerStatus === 'rejected' ? (
-                            <span className="dh-pill err vx-pill-icon">
-                              <XIcon size={10} />
-                              <span>Steer rejected</span>
-                            </span>
-                          ) : msg.isSteer && msg.steerStatus === 'pending' ? (
-                            <span className="dh-pill warn vx-pill-icon">
-                              <SpinnerIcon size={10} />
-                              <span>Steering…</span>
-                            </span>
-                          ) : msg.isSteer ? (
-                            <span className="dh-pill warn vx-pill-icon">
-                              <SteerIcon size={10} />
-                              <span>Steered live</span>
-                            </span>
-                          ) : null}
-                          {msg.provider && (
-                            <span className="vx-msg-model-meta">
-                              {PROVIDER_DISPLAY_NAMES[msg.provider]} · {msg.model}
-                              {msg.effort && msg.effort !== 'default'
-                                ? ` · ${EFFORT_LABELS[msg.effort]}`
-                                : ''}
-                            </span>
-                          )}
-                        </span>
-                        {msg.isStreaming && (
-                          <span className="dh-activity-inline">
-                            <SpinnerIcon size={12} className="vx-ico-accent" />
-                            <span>{activity.label}</span>
-                            {elapsedSec > 0 && <span className="vx-elapsed">{elapsedSec}s</span>}
-                          </span>
-                        )}
-                      </div>
-
-                      {msg.thoughts && (() => {
-                        const latestThought = isThinkingLive
-                          ? previewLatestLine(msg.thoughts, 110)
-                          : '';
-                        return (
-                          <LazyDetails
-                            className="dh-thinking-box"
-                            open={isThinkingLive}
-                            style={{ marginBottom: 8 }}
-                            summary={
-                              <summary className="dh-thinking-summary">
-                                <SparklesIcon
-                                  size={12}
-                                  className={isThinkingLive ? 'vx-pulse-ico' : ''}
-                                />
-                                <span className="vx-collapsible-label">
-                                  {isThinkingLive ? 'Thinking…' : 'Thought process'} (
-                                  {msg.thoughts.length} chars)
-                                </span>
-                                {latestThought && (
-                                  <span className="vx-collapsible-preview">{latestThought}</span>
-                                )}
-                              </summary>
-                            }
-                          >
-                            {() => (
-                              <>
-                                <pre className="dh-thinking-body">{msg.thoughts}</pre>
-                              </>
-                            )}
-                          </LazyDetails>
-                        );
-                      })()}
-
-                      {msg.toolCalls && msg.toolCalls.length > 0 && (() => {
-                        const latestTool = previewLatestToolCall(
-                          msg.toolCalls,
-                          110,
-                          toolDisplayOpts,
-                        );
-                        return (
-                          <LazyDetails
-                            className="dh-details vx-tool-box"
-                            style={{ marginBottom: 8 }}
-                            summary={
-                              <summary className="vx-tool-summary">
-                                <TerminalIcon size={12} />
-                                <span className="vx-collapsible-label">
-                                  Tool activity ({msg.toolCalls.length}
-                                  {msg.toolCalls.some((t) => t.status === 'running')
-                                    ? ' · running'
-                                    : ''}
-                                  )
-                                </span>
-                                {latestTool && (
-                                  <span className="vx-collapsible-preview">{latestTool}</span>
-                                )}
-                              </summary>
-                            }
-                          >
-                            {() => (
-                              <>
-                                {msg.toolCalls?.map((t) => {
-                                  const formatted = formatToolCallDisplay(t, toolDisplayOpts);
-                                  return (
-                                    <div key={t.id} className="vx-tool-row">
-                                      {t.status === 'running' ? (
-                                        <SpinnerIcon size={11} />
-                                      ) : t.status === 'failed' ? (
-                                        <XIcon size={11} className="vx-ico-err" />
-                                      ) : (
-                                        <CheckIcon size={11} className="vx-ico-ok" />
-                                      )}
-                                      {formatted.isInternal ? (
-                                        <strong>{formatted.label}</strong>
-                                      ) : (
-                                        <code>{formatted.label}</code>
-                                      )}
-                                      {formatted.detail && (
-                                        <span className="vx-tool-args">{formatted.detail}</span>
-                                      )}
-                                    </div>
-                                  );
-                                })}
-                              </>
-                            )}
-                          </LazyDetails>
-                        );
-                      })()}
-
-                      {msg.attachments && msg.attachments.length > 0 && (
-                        <AttachmentStrip attachments={msg.attachments} />
-                      )}
-
-                      <div className="dh-msg-body">
-                        {msg.content ? (
-                          <MarkdownContent text={msg.content} />
-                        ) : msg.isStreaming ? (
-                          <span style={{ color: 'var(--dh-muted)', fontStyle: 'italic' }}>
-                            {activity.label}
-                            {activity.detail ? ` — ${activity.detail}` : ''}
-                          </span>
-                        ) : (
-                          ''
-                        )}
-                      </div>
-
-                      {msg.isSteer && msg.steerStatus === 'rejected' && (
-                        <div className="vx-error-inline" style={{ marginTop: 6 }}>
-                          <XIcon size={13} />
-                          <span>
-                            Steer rejected:{' '}
-                            {msg.steerError || 'The orchestrator could not accept this live steer.'}
-                          </span>
-                        </div>
-                      )}
-
-                      {msg.error && (
-                        <div className="vx-error-inline">
-                          <XIcon size={13} />
-                          <span>{msg.error}</span>
-                        </div>
-                      )}
-
-                      {msg.isStreaming && (
-                        <div className="dh-latest-step-line">
-                          <SpinnerIcon size={12} className="vx-ico-accent" />
-                          <span className="dh-latest-step-text">
-                            {activity.latestStep ||
-                              (activity.detail
-                                ? `${activity.label} — ${activity.detail}`
-                                : activity.label)}
-                          </span>
-                          {elapsedSec > 0 && (
-                            <span className="dh-latest-step-time">{elapsedSec}s</span>
-                          )}
-                        </div>
-                      )}
-                    </div>
-                  );
-                })
+                state.messages.map((msg) => (
+                  <ChatMessageItem
+                    key={msg.id}
+                    msg={msg}
+                    activity={msg.isStreaming ? activity : undefined}
+                    elapsedSec={msg.isStreaming ? elapsedSec : 0}
+                    toolDisplayOpts={toolDisplayOpts}
+                  />
+                ))
               )}
 
               {/* Interactive Model Questions (Orchestrator or Escalated from Subagent) */}

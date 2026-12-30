@@ -117,6 +117,16 @@ enum SessionInspector {
         return (resp["type"] as? String) == "stopping"
     }
 
+    /// Saves the running agents and stops the helper. The updated helper continues them.
+    /// Returns an error message, or nil on success.
+    static func requestHandoff(_ session: WorkspaceSessionInfo) -> String? {
+        guard let resp = sendCommand(port: session.port, key: session.key, commandType: "prepare_handoff", timeoutSec: 60) else {
+            return "The helper did not answer."
+        }
+        if (resp["type"] as? String) == "handoff_ready" { return nil }
+        return (resp["error"] as? String) ?? "Unexpected answer from the helper."
+    }
+
     static func findRunningVexilProcesses() -> [RunningVexilProcess] {
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: "/bin/ps")
@@ -285,8 +295,14 @@ enum SessionInspector {
         }
 
         guard writeJsonLine(fd, ["type": commandType]) else { return nil }
-        guard let replyLine = readLineFromSocket(fd, buffer: &readBuf) else { return nil }
-        return parseJson(replyLine)
+        // The helper reports status changes while it stops agents.
+        let deadline = Date().addingTimeInterval(timeoutSec)
+        while Date() < deadline {
+            guard let replyLine = readLineFromSocket(fd, buffer: &readBuf), let reply = parseJson(replyLine) else { return nil }
+            let type = reply["type"] as? String
+            if type != "status" && type != "preference" { return reply }
+        }
+        return nil
     }
 
     private static func readLineFromSocket(_ fd: Int32, buffer: inout Data) -> String? {

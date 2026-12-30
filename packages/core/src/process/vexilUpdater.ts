@@ -14,7 +14,6 @@ interface PersistedVexilUpdateFile {
   mode?: VexilUpdateMode;
   repo?: string;
   checkIntervalMinutes?: number;
-  githubToken?: string;
   dismissedVersion?: string;
 }
 
@@ -91,7 +90,6 @@ export class VexilSelfUpdater {
   private mode: VexilUpdateMode = DEFAULT_VEXIL_UPDATE_CONFIG.mode;
   private repo: string = DEFAULT_VEXIL_UPDATE_CONFIG.repo;
   private checkIntervalMinutes: number = DEFAULT_VEXIL_UPDATE_CONFIG.checkIntervalMinutes;
-  private githubToken: string | undefined;
   private dismissedVersion: string | undefined;
 
   private status: VexilUpdateStatus;
@@ -150,7 +148,6 @@ export class VexilSelfUpdater {
       mode: this.mode,
       repo: this.repo,
       checkIntervalMinutes: this.checkIntervalMinutes,
-      hasGithubToken: Boolean(this.resolveEffectiveToken()),
     };
   }
 
@@ -162,7 +159,6 @@ export class VexilSelfUpdater {
     mode?: VexilUpdateMode;
     repo?: string;
     checkIntervalMinutes?: number;
-    githubToken?: string | null;
   }): Promise<VexilUpdateConfig> {
     if (patch.mode !== undefined) {
       const parsed = VexilUpdateModeSchema.safeParse(patch.mode);
@@ -183,11 +179,6 @@ export class VexilSelfUpdater {
       Number.isFinite(patch.checkIntervalMinutes)
     ) {
       this.checkIntervalMinutes = Math.max(15, Math.min(10080, Math.round(patch.checkIntervalMinutes)));
-    }
-    if (patch.githubToken === null) {
-      this.githubToken = undefined;
-    } else if (typeof patch.githubToken === 'string' && patch.githubToken.trim()) {
-      this.githubToken = patch.githubToken.trim();
     }
 
     await this.saveConfig();
@@ -214,25 +205,22 @@ export class VexilSelfUpdater {
     this.emit();
 
     try {
-      const token = this.resolveEffectiveToken();
       const headers: Record<string, string> = {
         Accept: 'application/vnd.github+json',
         'X-GitHub-Api-Version': '2022-11-28',
         'User-Agent': `Vexil-Updater/${this.status.currentVersion}`,
       };
-      if (token) {
-        headers.Authorization = `Bearer ${token}`;
-      }
 
       const resp = await fetch(`${this.apiBaseUrl}/repos/${this.repo}/releases/latest`, {
         method: 'GET',
         headers,
       });
 
-      if (resp.status === 401 || resp.status === 403 || resp.status === 404) {
-        const hint = !token
-          ? `Cannot access ${this.repo} releases (HTTP ${resp.status}). If this repo is private, add a GitHub PAT with Contents/repo read access in Settings → Vexil App Updates.`
-          : `GitHub API returned HTTP ${resp.status} for ${this.repo}/releases/latest. Verify your GitHub PAT has access to ${this.repo} and that a release exists.`;
+      if (resp.status === 403 || resp.status === 404 || resp.status === 429) {
+        const hint =
+          resp.status === 404
+            ? `No published release found for ${this.repo}. Check the repository name in Settings → Vexil App Updates. It must be public.`
+            : `GitHub is limiting update checks from this network (HTTP ${resp.status}). Vexil will try again at the next check.`;
         this.status = {
           ...this.status,
           state: 'error',
@@ -394,34 +382,9 @@ export class VexilSelfUpdater {
     const targetPath = path.join(this.updatesDir, safeName);
     const partPath = `${targetPath}.part`;
 
-    const token = this.resolveEffectiveToken();
-    const apiHeaders: Record<string, string> = {
-      Accept: 'application/octet-stream',
-      'X-GitHub-Api-Version': '2022-11-28',
-      'User-Agent': `Vexil-Updater/${this.status.currentVersion}`,
-    };
-    if (token) {
-      apiHeaders.Authorization = `Bearer ${token}`;
-    }
-
-    // Use GitHub asset API URL with manual redirect so the PAT is NEVER forwarded to signed S3/Blob URLs.
-    let downloadResp = await fetch(asset.url, {
-      method: 'GET',
-      headers: apiHeaders,
-      redirect: 'manual',
+    const downloadResp = await fetch(asset.browser_download_url, {
+      headers: { 'User-Agent': `Vexil-Updater/${this.status.currentVersion}` },
     });
-
-    if (
-      downloadResp.status >= 300 &&
-      downloadResp.status < 400 &&
-      downloadResp.headers.get('location')
-    ) {
-      const redirectUrl = downloadResp.headers.get('location')!;
-      downloadResp = await fetch(redirectUrl, {
-        method: 'GET',
-        headers: { 'User-Agent': `Vexil-Updater/${this.status.currentVersion}` },
-      });
-    }
 
     if (!downloadResp.ok || !downloadResp.body) {
       throw new Error(`Failed to download ${asset.name} (HTTP ${downloadResp.status})`);
@@ -486,13 +449,6 @@ export class VexilSelfUpdater {
     throw new Error(`Automatic installer launch is not supported on ${this.platform}. Downloaded to ${filePath}`);
   }
 
-  private resolveEffectiveToken(): string | undefined {
-    const direct = this.githubToken?.trim();
-    if (direct) return direct;
-    const envTok = (process.env.VEXIL_GITHUB_TOKEN || process.env.GITHUB_TOKEN || '').trim();
-    return envTok || undefined;
-  }
-
   private async loadConfig(): Promise<void> {
     try {
       const raw = JSON.parse(await fs.readFile(this.configFile, 'utf8')) as PersistedVexilUpdateFile;
@@ -505,12 +461,11 @@ export class VexilSelfUpdater {
       if (typeof raw.checkIntervalMinutes === 'number' && Number.isFinite(raw.checkIntervalMinutes)) {
         this.checkIntervalMinutes = Math.max(15, Math.min(10080, Math.round(raw.checkIntervalMinutes)));
       }
-      if (typeof raw.githubToken === 'string' && raw.githubToken.trim()) {
-        this.githubToken = raw.githubToken.trim();
-      }
       if (typeof raw.dismissedVersion === 'string' && raw.dismissedVersion.trim()) {
         this.dismissedVersion = raw.dismissedVersion.trim();
       }
+      // Versions up to 0.1.38 could store a GitHub token here. Remove it from disk.
+      if ('githubToken' in raw) await this.saveConfig();
     } catch {
       // Fresh config — keep defaults.
     }
@@ -521,7 +476,6 @@ export class VexilSelfUpdater {
       mode: this.mode,
       repo: this.repo,
       checkIntervalMinutes: this.checkIntervalMinutes,
-      githubToken: this.githubToken,
       dismissedVersion: this.dismissedVersion,
     };
     await fs.mkdir(path.dirname(this.configFile), { recursive: true, mode: 0o700 });

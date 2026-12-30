@@ -21,15 +21,15 @@ describe('VexilSelfUpdater', () => {
     expect(compareSemver('0.2.0', '0.1.99')).toBeGreaterThan(0);
   });
 
-  it('checks private GitHub releases with PAT, strips auth header on CDN redirect, and runs hot-handoff installer', async () => {
-    const expectedPat = 'github_pat_test_secret_123';
+  it('checks public GitHub releases without credentials, drops a stored token, and runs hot-handoff installer', async () => {
     const fakeInstallerBytes = Buffer.from('MZ-fake-vexil-installer-binary-payload');
-    let cdnSawAuthHeader = false;
-    let apiAssetSawAuth = false;
+    let sawAuthHeader = false;
+    let released = false;
 
     const server = http.createServer((req, res) => {
+      if (req.headers.authorization) sawAuthHeader = true;
       if (req.url === '/repos/Drommedhar/Vexil/releases/latest') {
-        if (req.headers.authorization !== `Bearer ${expectedPat}`) {
+        if (!released) {
           res.writeHead(404, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({ message: 'Not Found' }));
           return;
@@ -46,7 +46,7 @@ describe('VexilSelfUpdater', () => {
                 id: 99,
                 name: 'VexilSetup-0.1.30.exe',
                 url: `http://${host}/repos/Drommedhar/Vexil/releases/assets/99`,
-                browser_download_url: `http://${host}/cdn/VexilSetup-0.1.30.exe`,
+                browser_download_url: `http://${host}/download/VexilSetup-0.1.30.exe`,
                 size: fakeInstallerBytes.length,
               },
             ],
@@ -55,23 +55,13 @@ describe('VexilSelfUpdater', () => {
         return;
       }
 
-      if (req.url === '/repos/Drommedhar/Vexil/releases/assets/99') {
-        if (req.headers.authorization !== `Bearer ${expectedPat}`) {
-          res.writeHead(401);
-          res.end();
-          return;
-        }
-        apiAssetSawAuth = true;
-        const host = req.headers.host;
-        res.writeHead(302, { Location: `http://${host}/cdn/VexilSetup-0.1.30.exe` });
+      if (req.url === '/download/VexilSetup-0.1.30.exe') {
+        res.writeHead(302, { Location: `http://${req.headers.host}/cdn/VexilSetup-0.1.30.exe` });
         res.end();
         return;
       }
 
       if (req.url === '/cdn/VexilSetup-0.1.30.exe') {
-        if (req.headers.authorization) {
-          cdnSawAuthHeader = true;
-        }
         res.writeHead(200, {
           'Content-Type': 'application/octet-stream',
           'Content-Length': String(fakeInstallerBytes.length),
@@ -92,7 +82,13 @@ describe('VexilSelfUpdater', () => {
     const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'vexil-updater-test-'));
     cleanups.push(() => fs.rm(tmpDir, { recursive: true, force: true }));
 
+    const configFile = path.join(tmpDir, 'vexil-update-config.json');
+    await fs.writeFile(
+      configFile,
+      JSON.stringify({ mode: 'notify', checkIntervalMinutes: 180, githubToken: 'old-token' }),
+    );
     const launched: Array<{ filePath: string; args: string[]; showUi: boolean }> = [];
+    const previousToken = process.env.GITHUB_TOKEN;
     const updater = new VexilSelfUpdater({
       storageDir: tmpDir,
       currentVersion: '0.1.29',
@@ -102,17 +98,22 @@ describe('VexilSelfUpdater', () => {
         launched.push({ filePath, args, showUi });
       },
     });
+    process.env.GITHUB_TOKEN = 'env-token';
+    cleanups.push(async () => {
+      if (previousToken === undefined) delete process.env.GITHUB_TOKEN;
+      else process.env.GITHUB_TOKEN = previousToken;
+    });
     await updater.initialize();
+    expect(updater.getConfig().checkIntervalMinutes).toBe(180);
+    expect(await fs.readFile(configFile, 'utf8')).not.toContain('oken');
 
-    // 1. Without PAT, private repo returns 404 with actionable PAT hint
-    const noAuth = await updater.checkForUpdate({ allowAutoInstall: false });
-    expect(noAuth.state).toBe('error');
-    expect(noAuth.error).toContain('GitHub PAT');
+    // 1. No release yet
+    const missing = await updater.checkForUpdate({ allowAutoInstall: false });
+    expect(missing.state).toBe('error');
+    expect(missing.error).toContain('No published release');
 
-    // 2. Save PAT -> notify mode detects update without installing yet
-    const cfg = await updater.updateConfig({ mode: 'notify', githubToken: expectedPat });
-    expect(cfg.hasGithubToken).toBe(true);
-    expect(JSON.stringify(cfg)).not.toContain(expectedPat);
+    // 2. Notify mode detects the update without installing yet
+    released = true;
 
     const notifyRes = await updater.checkForUpdate({ allowAutoInstall: true });
     expect(notifyRes.state).toBe('update_available');
@@ -120,12 +121,11 @@ describe('VexilSelfUpdater', () => {
     expect(notifyRes.assetName).toBe('VexilSetup-0.1.30.exe');
     expect(launched).toHaveLength(0);
 
-    // 3. Auto-install mode downloads asset (without leaking PAT to CDN) and launches --quiet --handoff
+    // 3. Auto-install mode downloads the asset and launches --quiet --handoff
     await updater.updateConfig({ mode: 'auto_install' });
     const autoRes = await updater.checkForUpdate({ allowAutoInstall: true });
     expect(autoRes.state).toBe('installing');
-    expect(apiAssetSawAuth).toBe(true);
-    expect(cdnSawAuthHeader).toBe(false);
+    expect(sawAuthHeader).toBe(false);
     expect(launched).toHaveLength(1);
     expect(launched[0]!.args).toEqual(['--quiet', '--handoff']);
     const downloaded = await fs.readFile(launched[0]!.filePath);

@@ -11,7 +11,7 @@ import {
 } from '@drommedhar/core';
 import type { ProviderId } from '@drommedhar/shared';
 import { HarnessSession } from '../src/harnessSession.js';
-import type { HelperEvent } from '../src/transport.js';
+import { workspaceHash, type HelperEvent } from '../src/transport.js';
 
 const tempDirs: string[] = [];
 
@@ -39,13 +39,12 @@ afterEach(async () => {
   );
 });
 
-describe('Hot-Update Session Handoff and Resume', () => {
-  it.each(['running', 'unavailable', 'absent'])('restores a session with worker %s', async (workerState) => {
-    const hasWorker = workerState !== 'absent';
-    const failWorker = workerState === 'unavailable';
+type Session = InstanceType<typeof HarnessSession>;
+const managerOf = (session: Session) => (session as unknown as { subagentManager: SubagentManager }).subagentManager;
+
+function mockAdapters() {
     const startedRuns: Array<{ provider: ProviderId; opts: StartRunOptions }> = [];
     const resolvers = new Map<string, (out: { outputText: string; sessionId?: string }) => void>();
-
     for (const [Cls, provider] of [
       [CodexAdapter, 'codex'],
       [ClaudeAdapter, 'claude'],
@@ -90,26 +89,37 @@ describe('Hot-Update Session Handoff and Resume', () => {
         };
       });
     }
+    return { startedRuns, resolvers };
+}
 
+function sessionOptions(root: string, storageDir = path.join(root, 'storage')) {
+  return {
+    workspaceRoot: root,
+    storageDir,
+    memoryDir: '.vexil/memory',
+    enableGlobalMemory: false,
+    usageDisplayMode: 'remaining' as const,
+    usagePollIntervalSeconds: 3600,
+    cliPaths: {},
+    preferences: {
+      orchestratorConfig: {
+        provider: 'claude' as const,
+        model: 'claude-m',
+        effort: 'high' as const,
+        permissionMode: 'accept-edits' as const,
+      },
+    },
+  };
+}
+
+describe('Hot-Update Session Handoff and Resume', () => {
+  it.each(['running', 'unavailable', 'absent'])('restores a session with worker %s', async (workerState) => {
+    const hasWorker = workerState !== 'absent';
+    const failWorker = workerState === 'unavailable';
+    const { startedRuns, resolvers } = mockAdapters();
     const root = await makeTempDir('vexil-handoff-');
     const storageDir = path.join(root, 'storage');
-    const baseOpts = {
-      workspaceRoot: root,
-      storageDir,
-      memoryDir: '.vexil/memory',
-      enableGlobalMemory: false,
-      usageDisplayMode: 'remaining' as const,
-      usagePollIntervalSeconds: 3600,
-      cliPaths: {},
-      preferences: {
-        orchestratorConfig: {
-          provider: 'claude' as const,
-          model: 'claude-m',
-          effort: 'high' as const,
-          permissionMode: 'accept-edits' as const,
-        },
-      },
-    };
+    const baseOpts = sessionOptions(root);
 
     const events1: HelperEvent[] = [];
     const session1 = new HarnessSession(baseOpts, (ev) => events1.push(ev));
@@ -218,6 +228,110 @@ describe('Hot-Update Session Handoff and Resume', () => {
       resolvers.get(resumedOrch.opts.runId)?.({ outputText: 'All resumed cleanly.' });
     } finally {
       session2.dispose();
+    }
+  });
+
+  const worker = (manager: SubagentManager, role: string) => manager.spawnSubagent({
+    role, provider: 'codex', model: 'codex-m', effort: 'high', prompt: `Task of ${role}`,
+    permissionMode: 'accept-edits', workspaceMode: 'shared', targetHost: 'local',
+  });
+
+  it('keeps ids, finished subagents and unseen results across an update', async () => {
+    const { startedRuns, resolvers } = mockAdapters();
+    const opts = sessionOptions(await makeTempDir('vexil-handoff-'));
+    const session1 = new HarnessSession(opts, () => {});
+    await session1.initialize();
+    const first = managerOf(session1);
+    const [busy, seen, unseen] = [await worker(first, 'Busy'), await worker(first, 'Seen'), await worker(first, 'Unseen')];
+    await waitFor(() => startedRuns.length === 3);
+    resolvers.get(seen.id)!({ outputText: 'seen result' });
+    await first.waitForCompletion(seen.id);
+    first.markRunReported(seen.id);
+    resolvers.get(unseen.id)!({ outputText: 'unseen result' });
+    await first.waitForCompletion(unseen.id);
+    await session1.prepareForHotUpdateHandoff();
+    session1.dispose();
+
+    const session2 = new HarnessSession(opts, () => {});
+    await session2.initialize();
+    try {
+      const second = managerOf(session2);
+      const roles = second.getRuns().filter((r) => r.role !== 'Orchestrator');
+      expect(roles.map((r) => r.id).sort()).toEqual([busy.id, seen.id, unseen.id].sort());
+      expect(second.getRun(busy.id)).toMatchObject({ status: 'running', prompt: 'Task of Busy', sessionId: 'sess-codex-1' });
+      expect(second.getRun(seen.id)).toMatchObject({ status: 'completed', outputText: 'seen result' });
+
+      // Only the unseen result wakes the orchestrator.
+      await waitFor(() => startedRuns.length === 5);
+      expect(startedRuns[4]).toMatchObject({ provider: 'claude', opts: { model: 'claude-m' } });
+      const wake = startedRuns[4]!.opts.prompt;
+      expect(wake).toContain('unseen result');
+      expect(wake).not.toContain(seen.id);
+
+      const before = startedRuns.length;
+      await second.updateSubagent({ runId: seen.id, message: 'follow-up', mode: 'steer', source: 'orchestrator' });
+      expect(startedRuns[before]!.opts).toMatchObject({ runId: seen.id, resumeSessionId: 'sess-codex-2' });
+    } finally {
+      session2.dispose();
+    }
+  });
+
+  it('continues subagents after the helper was killed without a handoff', async () => {
+    const { startedRuns } = mockAdapters();
+    const root = await makeTempDir('vexil-killed-');
+    const session1 = new HarnessSession(sessionOptions(root), () => {});
+    await session1.initialize();
+    const run = await worker(managerOf(session1), 'Busy');
+    const copy = path.join(root, 'storage-after-kill');
+    try {
+      const saved = async () => (await fs.readdir(path.join(root, 'storage'), { recursive: true }).catch(() => [] as string[])).some((f) => f.endsWith(`${run.id}.json`));
+      const deadline = Date.now() + 8000;
+      while (!(await saved())) {
+        if (Date.now() > deadline) throw new Error('Run was not saved');
+        await new Promise((r) => setTimeout(r, 100));
+      }
+      await fs.cp(path.join(root, 'storage'), copy, { recursive: true });
+    } finally {
+      session1.dispose();
+    }
+
+    const session2 = new HarnessSession(sessionOptions(root, copy), () => {});
+    await session2.initialize();
+    try {
+      expect(managerOf(session2).getRun(run.id)).toMatchObject({ status: 'running' });
+      expect(startedRuns.at(-1)!.opts).toMatchObject({ runId: run.id, resumeSessionId: 'sess-codex-1' });
+    } finally {
+      session2.dispose();
+    }
+  }, 20_000);
+
+  it('continues subagents from a checkpoint of version 0.1.38', async () => {
+    const { startedRuns } = mockAdapters();
+    const root = await makeTempDir('vexil-old-');
+    const opts = sessionOptions(root);
+    const dir = path.join(opts.storageDir, 'helpers', workspaceHash(root));
+    await fs.mkdir(dir, { recursive: true });
+    const saved = {
+      role: 'Old', provider: 'codex', model: 'codex-m', effort: 'high', permissionMode: 'read-only',
+      workspaceMode: 'shared', cwd: root, sessionId: 'old-session', prompt: 'Old task', todos: [], outputTail: 'progress',
+    };
+    await fs.writeFile(path.join(dir, 'handoff-resume.json'), JSON.stringify({
+      version: 1, createdAt: new Date().toISOString(), workspaceRoot: root, conversationId: 'conv-x',
+      orchestrator: { wasBusy: false }, queuedMessages: [], waitingForQuotaRecovery: false,
+      activeSubagents: [
+        { previousRunId: 'run-old', ...saved },
+        // Belongs to a coordinator on another PC, which continues it itself.
+        { previousRunId: 'run-foreign', ...saved, conversationId: 'conv-of-other-pc' },
+      ],
+    }));
+    const session = new HarnessSession(opts, () => {});
+    await session.initialize();
+    try {
+      expect(startedRuns).toHaveLength(1);
+      expect(startedRuns[0]!.opts).toMatchObject({ runId: 'run-old', resumeSessionId: 'old-session' });
+      expect(managerOf(session).getRun('run-old')).toMatchObject({ prompt: 'Old task', outputText: 'progress' });
+    } finally {
+      session.dispose();
     }
   });
 });

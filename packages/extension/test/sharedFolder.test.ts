@@ -132,7 +132,8 @@ describe('SmbServer', () => {
 
   it.runIf(process.platform === 'darwin')('works with a real SMB client, also beyond 4 GiB', async () => {
     folder.allowWrites(['']);
-    const smb = new SmbServer(new RemoteFs(send), false);
+    const smb = new SmbServer();
+    smb.shares.set('vexil', { fs: new RemoteFs(send), readOnly: false });
     const port = await smb.listen();
     const dir = path.join(tmp, 'mnt');
     await fs.mkdir(dir);
@@ -266,7 +267,7 @@ describe('subagents on another PC', () => {
       },
     };
     const workerStorage = path.join(tmp, 'worker');
-    const gateway = new RemoteGateway(workerStorage, {
+    const delegate: ConstructorParameters<typeof RemoteGateway>[1] = {
       version: 'test',
       listWorkspaces: async () => (opts.workerWorkspaces ?? []).map((name) => ({
         id: name, name, workspaceRoot: path.join(tmp, 'elsewhere', name), running: true, busy: false,
@@ -282,9 +283,19 @@ describe('subagents on another PC', () => {
       },
       getClusterCapabilities: async () => ({ providers: [], activeSubagents: active, maxConcurrentSubagents: opts.limit }),
       shareServerScript: 'script' in opts ? opts.script : shareServerScript,
-    }, { enabled: true, port: 0 });
+    };
+    let gateway = new RemoteGateway(workerStorage, delegate, { enabled: true, port: 0 });
     await gateway.start();
     cleanups.push(() => gateway.close());
+    /** The worker PC's Vexil stops and starts again, as during an update. */
+    const restartWorker = async (whileDown: () => unknown) => {
+      const { port } = gateway;
+      await gateway.close();
+      await whileDown();
+      active = 0;
+      gateway = new RemoteGateway(workerStorage, delegate, { enabled: true, port });
+      await gateway.start();
+    };
 
     const paired = await pairWithHost('127.0.0.1', gateway.port, (await gateway.getStatus()).pairingCode, 'coord');
     const coordStorage = path.join(tmp, 'coord');
@@ -355,7 +366,7 @@ describe('subagents on another PC', () => {
       role, provider: 'codex', model: 'm', effort: 'default', prompt: role,
       permissionMode: 'read-only', workspaceMode: 'shared', ...extra,
     }, { enforcePolicy: true });
-    return { spawn, manager, hosted, resolved, clusterManager, localPrompts, callTool, git };
+    return { spawn, manager, hosted, resolved, clusterManager, localPrompts, callTool, git, restartWorker };
   }
 
   it('uses only the limit of the PC a subagent runs on', async () => {
@@ -377,6 +388,62 @@ describe('subagents on another PC', () => {
     await vi.waitFor(() => expect(manager.getRuns().filter((r) => r.status === 'running')).toHaveLength(2));
     expect((await spawn('Overflow')).hostname).toBe('worker-pc');
   });
+
+  it('continues a subagent under the same id once its restarted PC is back', async () => {
+    const { spawn, clusterManager, hosted, manager, restartWorker } = await setup({ limit: 2, workerWorkspaces: ['host'] });
+    const hostId = clusterManager.listNodes()[1]!.hostId;
+    await clusterManager.updateConfig({ enabled: true, autoSpread: true, nodeOverrides: { [hostId]: { shareWorkspace: false } } });
+    const run = await spawn('Mapper', { targetHost: 'worker-pc' });
+    const { id } = run;
+    hosted[0]!.run.outputText = 'half done';
+    hosted[0]!.state();
+    await vi.waitFor(() => expect(run.outputText).toBe('half done'));
+
+    let ended = false;
+    void manager.waitForCompletion(id).then(() => { ended = true; });
+    await restartWorker(async () => {
+      await vi.waitFor(() => expect(run.status).toBe('queued'));
+      await expect(manager.updateSubagent({ runId: id, message: 'x', mode: 'steer', source: 'user' }))
+        .resolves.toMatchObject({ status: 'failed' });
+    });
+    await vi.waitFor(() => expect(hosted).toHaveLength(2), { timeout: 15_000 });
+    expect(hosted[1]!.options.resumeRunId).toBe('remote-0');
+    expect(hosted[1]!.prompt).toContain('Original task:\nMapper');
+    expect(hosted[1]!.prompt).toContain('half done');
+    await vi.waitFor(() => expect(manager.getRun(id)!.remoteRunId).toBe('remote-1'));
+    expect(ended).toBe(false);
+    expect(manager.getRuns()).toHaveLength(1);
+
+    hosted[1]!.run.outputText = 'all done';
+    hosted[1]!.finish();
+    await manager.waitForCompletion(id);
+    expect(manager.getRun(id)).toMatchObject({ status: 'completed', prompt: 'Mapper', outputText: 'half done\nall done' });
+    expect(clusterManager.listNodes()[1]!.activeSubagents).toBe(0);
+
+    // A finished subagent whose PC restarted since takes a follow-up, too.
+    await restartWorker(() => {});
+    expect(await manager.updateSubagent({ runId: id, message: 'one more', mode: 'steer', source: 'user' }))
+      .toMatchObject({ status: 'delivered_next_turn' });
+    await vi.waitFor(() => expect(hosted).toHaveLength(3), { timeout: 15_000 });
+    expect(hosted[2]!.prompt).toContain('[LIVE UPDATE]\none more');
+    await vi.waitFor(() => expect(manager.getRun(id)!.remoteRunId).toBe('remote-2'));
+    await manager.cancelSubagent(id);
+    expect(manager.getRun(id)!.status).toBe('cancelled');
+  }, 60_000);
+
+  it('stops waiting for an absent PC when the subagent is cancelled', async () => {
+    const { spawn, clusterManager, hosted, manager, restartWorker } = await setup({ limit: 2, workerWorkspaces: ['host'] });
+    const hostId = clusterManager.listNodes()[1]!.hostId;
+    await clusterManager.updateConfig({ enabled: true, autoSpread: true, nodeOverrides: { [hostId]: { shareWorkspace: false } } });
+    const run = await spawn('R', { targetHost: 'worker-pc' });
+    await restartWorker(async () => {
+      await vi.waitFor(() => expect(run.status).toBe('queued'));
+      await manager.cancelSubagent(run.id);
+      expect((await manager.waitForSubagents([run.id])).runs[0]!.status).toBe('cancelled');
+    });
+    await new Promise((r) => setTimeout(r, 6000));
+    expect(hosted).toHaveLength(1);
+  }, 30_000);
 
   it('lets the worker PC refuse subagents beyond its own limit', async () => {
     const { spawn, clusterManager } = await setup({ limit: 1, workerWorkspaces: ['host'] });
@@ -518,6 +585,35 @@ describe('subagents on another PC', () => {
     await expect(refuse([{ path: root, access: 'read-write' }])).rejects.toThrow('overlaps the project');
     await expect(refuse([{ path: data, access: 'read-write' }], { permissionMode: 'read-only' })).rejects.toThrow('read-only subagent');
   }, 60_000);
+
+  it.runIf(process.platform === 'win32' && Number(os.release().split('.')[2]) >= 26100)(
+    'mounts the host folder for several subagents at once on Windows', async () => {
+      const { spawn, hosted, manager } = await setup({ limit: 4 });
+      const mountRecords = () => fs.readdir(path.join(tmp, 'worker/shares'));
+      const read = (i: number) => fs.readFile(path.join(hosted[i]!.options.sharedCwd!, 'src/a.txt'), 'utf8');
+      const runs = await Promise.all(['A', 'B', 'C'].map((role) => spawn(role, { targetHost: 'worker-pc' })));
+      expect(runs.map((r) => r.fallbackNotice)).toEqual([undefined, undefined, undefined]);
+      expect(new Set(hosted.map((h) => h.options.sharedRoot)).size).toBe(3);
+      expect(await Promise.all([0, 1, 2].map(read))).toEqual(['hello', 'hello', 'hello']);
+      await expect(fs.writeFile(path.join(hosted[0]!.options.sharedCwd!, 'x'), 'x')).rejects.toThrow();
+
+      // Ending one leaves the others mounted.
+      hosted[0]!.finish();
+      await vi.waitFor(async () => expect(await mountRecords()).toHaveLength(2), 10_000);
+      expect(await Promise.all([1, 2].map(read))).toEqual(['hello', 'hello']);
+      hosted[1]!.finish();
+      hosted[2]!.finish();
+      await vi.waitFor(async () => expect(await mountRecords()).toEqual([]), 10_000);
+
+      // The next one starts a new share process on another port.
+      const again = await spawn('D', { targetHost: 'worker-pc', permissionMode: 'accept-edits', workspaceMode: 'worktree' });
+      expect(again.fallbackNotice).toBeUndefined();
+      await fs.writeFile(path.join(hosted[3]!.options.sharedCwd!, 'new.txt'), 'new');
+      expect(await fs.readFile(path.join(again.worktreePath!, 'new.txt'), 'utf8')).toBe('new');
+      hosted[3]!.finish();
+      await manager.waitForCompletion(again.id);
+      await vi.waitFor(async () => expect(await mountRecords()).toEqual([]), 10_000);
+    }, 60_000);
 
   it('does not start without a requested folder', async () => {
     const { spawn, hosted } = await setup({ limit: 4, script: undefined, workerWorkspaces: ['host'] });

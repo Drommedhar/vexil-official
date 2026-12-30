@@ -17,7 +17,7 @@ import {
   VexilUpdateStatusSchema,
   WorkspaceModeSchema,
 } from './types/provider.js';
-import { ProviderQuotaSnapshotSchema, UsageDisplayModeSchema } from './types/quota.js';
+import { ProviderQuotaSnapshotSchema, UsageDisplayModeSchema, UsageResetSchema } from './types/quota.js';
 import {
   LiveUpdateModeSchema,
   SpawnSubagentRequestSchema,
@@ -54,6 +54,7 @@ export const HarnessStateSnapshotSchema = z.object({
       fetchedAt: new Date(0).toISOString(), source: 'cache', isStale: true,
     }),
   }),
+  usageResets: z.array(UsageResetSchema).optional(),
   models: z.array(ModelDescriptorSchema),
   colabModelCheck: ColabModelCheckSchema.optional(),
   lmStudioConfig: LmStudioConfigSchema,
@@ -69,6 +70,8 @@ export const HarnessStateSnapshotSchema = z.object({
   activeConversationId: z.string(),
   conversations: z.array(ChatConversationMetaSchema),
   messages: z.array(ChatMessageSchema),
+  /** Older messages of the conversation that `messages` leaves out. */
+  earlierMessageCount: z.number().int().min(0).optional(),
   queuedMessages: z.array(QueuedChatMessageSchema),
   subagents: z.array(SubagentRunSchema),
   presets: z.array(SubagentPresetSchema),
@@ -136,6 +139,7 @@ export const WebviewToHostMessageSchema = z.discriminatedUnion('type', [
     attachments: z.array(AttachmentRefSchema).optional(),
     queuedMessageId: z.string().optional(),
   }),
+  z.object({ type: z.literal('show_earlier_messages') }),
   z.object({
     type: z.literal('remove_queued_message'),
     id: z.string().min(1),
@@ -311,7 +315,6 @@ export const WebviewToHostMessageSchema = z.discriminatedUnion('type', [
     mode: VexilUpdateModeSchema.optional(),
     repo: z.string().min(1).optional(),
     checkIntervalMinutes: z.number().int().min(15).max(10080).optional(),
-    githubToken: z.union([z.string(), z.null()]).optional(),
   }),
   z.object({
     type: z.literal('check_vexil_update'),

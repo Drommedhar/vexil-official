@@ -1,4 +1,4 @@
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { createReadStream } from 'node:fs';
 import fs from 'node:fs/promises';
 import type { Socket } from 'node:net';
@@ -451,11 +451,12 @@ export class ClusterManager implements ClusterExecutor {
     req: SpawnSubagentRequest,
     callbacks: RemoteSubagentCallbacks,
     sharedFolder?: SharedFolderPlan,
+    resumeRemoteRunId?: string,
   ): Promise<RemoteClusterRunHandle> {
     // Take the slot before the first await, so parallel spawns cannot exceed the limit together.
     const slot = this.takeRemoteSlot(node.hostId);
     try {
-      return await this.startRemoteSubagent(node, localRunId, req, callbacks, slot, sharedFolder);
+      return await this.startRemoteSubagent(node, localRunId, req, callbacks, slot, sharedFolder, resumeRemoteRunId);
     } catch (err) {
       slot.release();
       throw err;
@@ -469,6 +470,7 @@ export class ClusterManager implements ClusterExecutor {
     callbacks: RemoteSubagentCallbacks,
     slot: { take: () => void; release: () => void },
     sharedFolder?: SharedFolderPlan,
+    resumeRemoteRunId?: string,
   ): Promise<RemoteClusterRunHandle> {
     if (req.sharedFolders?.length && !node.shareWorkspace) {
       throw new Error(`The user turned off folder sharing with ${node.hostname}.`);
@@ -615,11 +617,12 @@ export class ClusterManager implements ClusterExecutor {
         pendingRpcs.delete(id);
       }
       this.activeConnections.delete(localRunId);
-      if (!terminalSent) {
-        finishTerminal({
-          status: 'failed',
-          error: `Connection to worker PC ${node.hostname} closed before subagent finished.`,
-        });
+      // Before the run exists there, the request itself fails and reports this.
+      if (!terminalSent && connRef) {
+        terminalSent = true;
+        slot.release();
+        share?.close();
+        callbacks.onConnectionLost();
       }
     });
 
@@ -639,7 +642,7 @@ export class ClusterManager implements ClusterExecutor {
         const project = root === undefined ? undefined : await HostFolder.open(root);
         const projectName = project && tree.add(project);
         // Folders the orchestrator asked for exist only here, so the worker's own copy cannot replace them.
-        const opened = await this.openShare(node, creds, req, tree, grants.length === 0);
+        const opened = await this.openShare(node, creds, localRunId, req, tree, grants.length === 0);
         if ('share' in opened) {
           share = opened.share;
           const mountPath = share.mountPath!;
@@ -685,6 +688,7 @@ export class ClusterManager implements ClusterExecutor {
           gitRemoteUrl: this.localGitRemoteUrl,
           request,
           share: sharePayload,
+          resumeRunId: resumeRemoteRunId,
           toolRelay: true,
           inlineAttachments,
         },
@@ -742,6 +746,7 @@ export class ClusterManager implements ClusterExecutor {
       remoteRunId,
       remoteWorkspaceRoot,
       sharedFolder: projectShared,
+      isConnected: () => !socket.destroyed,
       update: async (params: {
         message: string;
         mode: LiveUpdateMode;
@@ -899,6 +904,7 @@ export class ClusterManager implements ClusterExecutor {
   private async openShare(
     node: ClusterNodeInfo,
     creds: RemoteHostCredentials,
+    localRunId: string,
     req: SpawnSubagentRequest,
     tree: SharedTree,
     mayUseOwnCopy: boolean,
@@ -906,7 +912,8 @@ export class ClusterManager implements ClusterExecutor {
     const share = new HostShare(
       creds,
       tree,
-      randomBytes(8).toString('hex'),
+      // The same id again gives a continued run the same path on a Mac.
+      createHash('sha256').update(localRunId).digest('hex').slice(0, 16),
       (req.permissionMode ?? 'read-only') === 'read-only',
     );
     try {

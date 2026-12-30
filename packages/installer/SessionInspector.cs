@@ -143,7 +143,7 @@ namespace Vexil.Installer
             WorkspaceSessionInfo session,
             CancellationToken ct)
         {
-            var resp = await SendCommandAsync(session.Port, session.Key, "prepare_handoff", 15000, ct).ConfigureAwait(false);
+            var resp = await SendCommandAsync(session.Port, session.Key, "prepare_handoff", 60000, ct).ConfigureAwait(false);
             if (resp == null)
             {
                 return (false, 0, false, 0, "Helper did not respond to prepare_handoff (older version).");

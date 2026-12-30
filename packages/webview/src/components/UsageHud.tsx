@@ -10,12 +10,15 @@ import {
   type QuotaForecast,
   type QuotaWindow,
   type UsageDisplayMode,
+  type UsageReset,
 } from '@drommedhar/shared';
 import { postToHost } from '../vscodeApi.js';
 import { ProviderIcon, RefreshIcon } from './Icons.js';
+import { resetHeadline, UsageResets } from './UsageResets.js';
 
 interface UsageHudProps {
   quotas: Record<ProviderId, ProviderQuotaSnapshot>;
+  resets: readonly UsageReset[];
   displayMode: UsageDisplayMode;
 }
 
@@ -216,7 +219,7 @@ function WindowBar({
   );
 }
 
-export const UsageHud: React.FC<UsageHudProps> = ({ quotas, displayMode }) => {
+export const UsageHud: React.FC<UsageHudProps> = ({ quotas, resets, displayMode }) => {
   const [hoveredProvider, setHoveredProvider] = useState<ProviderId | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const closeTimerRef = useRef<number | null>(null);
@@ -268,6 +271,9 @@ export const UsageHud: React.FC<UsageHudProps> = ({ quotas, displayMode }) => {
                 : snap.availability === 'error'
                   ? 'Unavailable'
                   : null;
+
+        const providerResets = resets.filter((r) => r.provider === provider);
+        const headline = resetHeadline(providerResets, nowMs);
 
         const bucketsWithData = snap.buckets.filter((b) => b.window5h || b.windowWeekly);
 
@@ -356,6 +362,7 @@ export const UsageHud: React.FC<UsageHudProps> = ({ quotas, displayMode }) => {
                   })}
                 </span>
               )}
+              {headline && <span className="dh-pill ok">{headline}</span>}
             </button>
 
             {isOpen && (
@@ -473,6 +480,7 @@ export const UsageHud: React.FC<UsageHudProps> = ({ quotas, displayMode }) => {
                     </div>
                   ))
                 )}
+                <UsageResets resets={providerResets} nowMs={nowMs} />
               </div>
             )}
           </div>

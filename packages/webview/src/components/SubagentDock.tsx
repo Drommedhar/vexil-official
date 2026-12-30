@@ -1,9 +1,8 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import {
   ALL_PROVIDERS,
   EFFORT_LABELS,
   PROVIDER_DISPLAY_NAMES,
-  createToolDisplayOptions,
   formatToolCallDisplay,
   modelSupportsEffort,
   type EffortLevel,
@@ -14,6 +13,7 @@ import {
   type ToolDisplayOptions,
 } from '@drommedhar/shared';
 import { postToHost } from '../vscodeApi.js';
+import { useToolDisplayOptions } from './useToolDisplayOptions.js';
 import { LazyDetails } from './LazyDetails.js';
 import { MarkdownContent } from './MarkdownContent.js';
 import { AttachmentStrip } from './AttachmentStrip.js';
@@ -84,7 +84,7 @@ function isThoughtFresh(thoughtsUpdatedAt: string | undefined, nowMs: number): b
   return !Number.isNaN(parsed) && nowMs - parsed <= THOUGHT_FRESHNESS_MS;
 }
 
-function SubagentCard({
+const SubagentCard = React.memo(function SubagentCard({
   run,
   models,
   toolDisplayOpts,
@@ -99,7 +99,7 @@ function SubagentCard({
   nowMs: number;
   compact?: boolean;
   expandedInCompact?: boolean;
-  onToggleExpand?: () => void;
+  onToggleExpand?: (runId: string) => void;
 }) {
   const [updateText, setUpdateText] = useState('');
   const [updateMode, setUpdateMode] = useState<LiveUpdateMode>('steer');
@@ -166,7 +166,7 @@ function SubagentCard({
         <button
           type="button"
           className="vx-compact-row-btn"
-          onClick={onToggleExpand}
+          onClick={() => onToggleExpand?.(run.id)}
           title={`${run.role} (${run.provider}/${run.model}) — Click to expand`}
         >
           <span className="vx-compact-caret" aria-hidden="true">▸</span>
@@ -217,7 +217,7 @@ function SubagentCard({
             <button
               type="button"
               className="dh-btn dh-btn-ghost dh-btn-icon-only"
-              onClick={onToggleExpand}
+              onClick={() => onToggleExpand?.(run.id)}
               title="Collapse back to one line"
               aria-label="Collapse subagent card"
             >
@@ -368,7 +368,7 @@ function SubagentCard({
               <summary className="vx-tool-summary">
                 <TerminalIcon size={12} />
                 <span className="vx-collapsible-label">
-                  Tool activity ({run.toolCalls.length}
+                  Tool activity ({run.toolCallCount ?? run.toolCalls.length}
                   {run.toolCalls.some((t) => t.status === 'running') ? ' · running' : ''})
                 </span>
                 {latestTool && <span className="vx-collapsible-preview">{latestTool}</span>}
@@ -377,6 +377,9 @@ function SubagentCard({
           >
             {() => (
               <>
+                {(run.toolCallCount ?? 0) > run.toolCalls.length && (
+                  <div className="vx-tool-row">Latest {run.toolCalls.length} calls</div>
+                )}
                 {run.toolCalls.map((t) => {
                   const formatted = formatToolCallDisplay(t, toolDisplayOpts);
                   return (
@@ -620,7 +623,7 @@ function SubagentCard({
       )}
     </div>
   );
-}
+});
 
 export const SubagentDock: React.FC<SubagentDockProps> = ({
   subagents,
@@ -646,11 +649,11 @@ export const SubagentDock: React.FC<SubagentDockProps> = ({
     return () => window.clearInterval(id);
   }, [hasActiveThinking]);
 
-  const toggleCompactCard = (id: string) => {
+  const toggleCompactCard = useCallback((id: string) => {
     setExpandedInCompact((prev) => ({ ...prev, [id]: !prev[id] }));
-  };
+  }, []);
 
-  const toolDisplayOpts: ToolDisplayOptions = createToolDisplayOptions(subagents);
+  const toolDisplayOpts = useToolDisplayOptions(subagents);
 
   const runningCount = subagents.filter(
     (s) =>
@@ -755,7 +758,7 @@ export const SubagentDock: React.FC<SubagentDockProps> = ({
           nowMs={nowMs}
           compact={compact}
           expandedInCompact={Boolean(expandedInCompact[run.id])}
-          onToggleExpand={() => toggleCompactCard(run.id)}
+          onToggleExpand={toggleCompactCard}
         />
       ))}
     </div>

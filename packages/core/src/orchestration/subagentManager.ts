@@ -141,6 +141,9 @@ const LIVE_STATUSES: ReadonlySet<SubagentRun['status']> = new Set([
   'waiting_for_quota',
 ]);
 const MAX_FINISHED_PEERS = 10;
+/** How long a run waits for its PC to come back, for example from an update. */
+const REMOTE_RETURN_TIMEOUT_MS = 20 * 60_000;
+const REMOTE_RETRY_MS = 5000;
 
 export class SubagentManager {
   /** Orchestrator sessions whose history holds the full policy block, and how many turns ago it was sent. */
@@ -173,6 +176,7 @@ export class SubagentManager {
     }
   >();
   private readonly listeners = new Set<() => void>();
+  private disposed = false;
 
   constructor(private readonly options: SubagentManagerOptions) {}
 
@@ -318,6 +322,104 @@ export class SubagentManager {
 
   isRunReported(runId: string): boolean {
     return this.reportedTerminalRunIds.has(runId);
+  }
+
+  /** Brings back runs of an earlier helper process. Active ones continue with `resumeRun`. */
+  async restoreRuns(stored: ReadonlyArray<{ run: SubagentRun; reported: boolean }>): Promise<void> {
+    for (const { run, reported } of stored) {
+      if (this.runs.has(run.id)) continue;
+      this.runs.set(run.id, run);
+      if (reported) this.reportedTerminalRunIds.add(run.id);
+      if (run.worktreePath && (!run.hostId || run.sharedFolder)) {
+        await this.options.worktreeManager.reattachWorktree(run.id, run.worktreePath, this.options.defaultCwd);
+      }
+    }
+    this.emit();
+  }
+
+  /**
+   * Continues a run whose agent process is gone, under the same id and in the same worktree.
+   * A run on another PC waits in the background until that PC is reachable.
+   */
+  async resumeRun(run: SubagentRun, message?: string): Promise<SubagentRun> {
+    this.runs.set(run.id, run);
+    this.reportedTerminalRunIds.delete(run.id);
+    if (run.hostId) {
+      this.resumeRemoteRun(run, message);
+      return run;
+    }
+    try {
+      return await this.spawnSubagent(
+        {
+          ...resumeRequest(run, Boolean(run.sessionId), message),
+          cwd: run.worktreePath ? this.options.defaultCwd : run.cwd,
+          targetHost: 'local',
+        },
+        { resumeRun: run, resumeSessionId: run.sessionId, existingWorktreePath: run.worktreePath },
+      );
+    } catch (err) {
+      run.status = 'failed';
+      run.error = `Could not continue after the restart: ${err instanceof Error ? err.message : String(err)}`;
+      run.latestStep = `✕ ${run.error.slice(0, 90)}`;
+      run.finishedAt = new Date().toISOString();
+      this.emit();
+      throw err;
+    }
+  }
+
+  private resumeRemoteRun(run: SubagentRun, message: string | undefined): void {
+    const hostname = run.hostname ?? run.hostId!;
+    this.remoteHandles.delete(run.id);
+    Object.assign(run, {
+      status: 'queued',
+      finishedAt: undefined,
+      error: undefined,
+      latestStep: `Waiting for ${hostname} to continue…`,
+    });
+    if (!this.remoteCompletions.has(run.id)) this.expectRemoteCompletion(run.id);
+    this.emit();
+
+    const request: SpawnSubagentRequest = {
+      // Only the other PC knows whether the agent's session can continue there.
+      ...resumeRequest(run, false, message),
+      targetHost: run.hostId,
+      cwd: run.sharedFolder && !run.worktreePath ? run.cwd : undefined,
+      targetWorkspaceRoot: run.sharedFolder ? undefined : run.remoteWorkspaceRoot,
+    };
+    const waiting = () => !this.disposed && this.runs.get(run.id) === run && run.status === 'queued';
+    void (async () => {
+      const deadline = Date.now() + REMOTE_RETURN_TIMEOUT_MS;
+      for (;;) {
+        try {
+          await this.spawnSubagent(request, { resumeRun: run, existingWorktreePath: run.worktreePath });
+          return;
+        } catch (err) {
+          if (!waiting()) return;
+          if (Date.now() >= deadline) {
+            const reason = err instanceof Error ? err.message : String(err);
+            run.status = 'failed';
+            run.error = `Could not continue on ${hostname}: ${reason}`;
+            run.latestStep = `✕ ${run.error.slice(0, 90)}`;
+            run.finishedAt = new Date().toISOString();
+            this.settleRemoteRun(run);
+            return;
+          }
+        }
+        await new Promise<void>((resolve) => setTimeout(resolve, REMOTE_RETRY_MS).unref());
+        if (!waiting()) return;
+      }
+    })();
+  }
+
+  private settleRemoteRun(run: SubagentRun): void {
+    this.notifyRunTerminal(run);
+    this.emit();
+    this.remoteCompletions.get(run.id)?.(run);
+    this.remoteCompletions.delete(run.id);
+  }
+
+  unmarkRunReported(runId: string): void {
+    this.reportedTerminalRunIds.delete(runId);
   }
 
   markRunReported(runId: string): void {
@@ -761,6 +863,8 @@ export class SubagentManager {
       resumeSessionId?: string;
       enforcePolicy?: boolean;
       existingWorktreePath?: string;
+      /** Earlier run that this one continues: same id, history and worktree. */
+      resumeRun?: SubagentRun;
       /** More directories the agent's tools may access. */
       addDirs?: string[];
     },
@@ -919,7 +1023,8 @@ export class SubagentManager {
       : (effectiveReq.effort ?? 'default');
     effectiveReq = { ...effectiveReq, effort: normalizedEffort };
 
-    const runId = `run-${Date.now().toString(36)}-${crypto.randomBytes(3).toString('hex')}`;
+    const previous = extra?.resumeRun;
+    const runId = previous?.id ?? newRunId();
     const baseCwd = effectiveReq.cwd || this.options.defaultCwd;
     let effectiveCwd = baseCwd;
     let worktreePath: string | undefined;
@@ -933,6 +1038,9 @@ export class SubagentManager {
       if (reattached) {
         effectiveCwd = reattached.worktreePath;
         worktreePath = reattached.worktreePath;
+      } else if (previous) {
+        // Without this, the agent would continue in the main checkout.
+        throw new Error(`Worktree ${extra.existingWorktreePath} no longer exists.`);
       }
     } else if (effectiveReq.workspaceMode === 'worktree' && effectiveReq.permissionMode !== 'read-only') {
       const wt = await this.options.worktreeManager.createWorktree(baseCwd, runId);
@@ -951,7 +1059,7 @@ export class SubagentManager {
       ? 'read-only'
       : (effectiveReq.permissionMode ?? 'read-only');
 
-    const run: SubagentRun = {
+    const run = continueRun(previous, {
       id: runId,
       parentRunId: effectiveReq.parentRunId,
       sharedFolders: effectiveReq.sharedFolders,
@@ -988,7 +1096,8 @@ export class SubagentManager {
         text: item.text.trim(),
         status: item.status ?? 'pending',
       })),
-    };
+    });
+    const earlierOutput = run.outputText;
 
     this.runs.set(runId, run);
     if (extra?.addDirs) this.extraDirs.set(runId, extra.addDirs);
@@ -1112,7 +1221,10 @@ export class SubagentManager {
     const completionPromise = this.executeRunLifecycle({
       run,
       initialPrompt: effectivePrompt,
-      basePromptWithAttachments: promptWithAttachments,
+      basePromptWithAttachments: previous
+        ? [attachmentsBlock, previous.prompt].filter(Boolean).join('\n\n')
+        : promptWithAttachments,
+      earlierOutput,
       systemPrompt: fullSystemPrompt,
       addDirs,
       attachments: effectiveReq.attachments,
@@ -1136,7 +1248,7 @@ export class SubagentManager {
     req: SpawnSubagentRequest,
     parentRun: SubagentRun | undefined,
     policy: OrchestratorPolicy,
-    extra?: { enforcePolicy?: boolean; existingWorktreePath?: string },
+    extra?: { enforcePolicy?: boolean; existingWorktreePath?: string; resumeRun?: SubagentRun },
   ): Promise<SubagentRun> {
     if (extra?.enforcePolicy && !policy.allowSubagents) {
       throw new Error('Orchestrator policy blocked subagent spawn: subagents are disabled.');
@@ -1150,10 +1262,12 @@ export class SubagentManager {
         ? 'worktree'
         : (req.workspaceMode ?? 'shared');
 
-    const runId = `run-${Date.now().toString(36)}-${crypto.randomBytes(3).toString('hex')}`;
+    const previous = extra?.resumeRun;
+    const resumeRemoteRunId = previous?.remoteRunId;
+    const runId = previous?.id ?? newRunId();
     const targetWorkspaceRoot = req.targetWorkspaceRoot || node.mappedWorkspaceRoot;
 
-    const run: SubagentRun = {
+    const run = continueRun(previous, {
       id: runId,
       parentRunId: req.parentRunId,
       conversationId: req.conversationId ?? parentRun?.conversationId,
@@ -1187,16 +1301,15 @@ export class SubagentManager {
         text: item.text.trim(),
         status: item.status ?? 'pending',
       })),
-    };
+    });
+    // The other PC reports only what the continued run does there.
+    const earlier = { outputText: run.outputText, thoughtsText: run.thoughtsText, toolCalls: run.toolCalls };
+    const withEarlier = (text: string, before: string) => (before && text ? `${before}\n${text}` : before + text);
 
     this.runs.set(runId, run);
     this.emit();
 
-    const resolveTerminal = (finalRun: SubagentRun) => {
-      this.remoteCompletions.get(runId)?.(finalRun);
-      this.remoteCompletions.delete(runId);
-    };
-    this.expectRemoteCompletion(runId);
+    if (!this.remoteCompletions.has(runId)) this.expectRemoteCompletion(runId);
     // Set once the run works in this PC's folder, where paths reported by the other PC mean nothing.
     let inSharedFolder = false;
 
@@ -1215,16 +1328,16 @@ export class SubagentManager {
         effectiveReq,
         {
           onRunUpdate: (patch) => {
-            if (patch.status !== undefined) run.status = patch.status;
+            if (patch.status !== undefined && run.status !== 'cancelled') run.status = patch.status;
             if (patch.provider !== undefined) run.provider = patch.provider;
             if (patch.model !== undefined) run.model = patch.model;
             if (patch.effort !== undefined) run.effort = patch.effort;
-            if (patch.outputText !== undefined) run.outputText = patch.outputText;
-            if (patch.thoughtsText !== undefined) run.thoughtsText = patch.thoughtsText;
+            if (patch.outputText !== undefined) run.outputText = withEarlier(patch.outputText, earlier.outputText);
+            if (patch.thoughtsText !== undefined) run.thoughtsText = withEarlier(patch.thoughtsText, earlier.thoughtsText);
             if (patch.latestStep !== undefined) run.latestStep = patch.latestStep;
             if (patch.lastActivityKind !== undefined) run.lastActivityKind = patch.lastActivityKind;
             if (patch.thoughtsUpdatedAt !== undefined) run.thoughtsUpdatedAt = patch.thoughtsUpdatedAt;
-            if (patch.toolCalls !== undefined) run.toolCalls = patch.toolCalls;
+            if (patch.toolCalls !== undefined) run.toolCalls = [...earlier.toolCalls, ...patch.toolCalls];
             if (patch.todos !== undefined) run.todos = patch.todos;
             if (!inSharedFolder) {
               if (patch.changedFiles !== undefined) run.changedFiles = patch.changedFiles;
@@ -1284,9 +1397,9 @@ export class SubagentManager {
             return this.options.callToolForRemoteAgent(tool, args, runId);
           },
           onTerminal: (finalPatch) => {
-            if (finalPatch.outputText !== undefined) run.outputText = finalPatch.outputText;
-            if (finalPatch.thoughtsText !== undefined) run.thoughtsText = finalPatch.thoughtsText;
-            if (finalPatch.toolCalls !== undefined) run.toolCalls = finalPatch.toolCalls;
+            if (finalPatch.outputText !== undefined) run.outputText = withEarlier(finalPatch.outputText, earlier.outputText);
+            if (finalPatch.thoughtsText !== undefined) run.thoughtsText = withEarlier(finalPatch.thoughtsText, earlier.thoughtsText);
+            if (finalPatch.toolCalls !== undefined) run.toolCalls = [...earlier.toolCalls, ...finalPatch.toolCalls];
             if (finalPatch.todos !== undefined) run.todos = finalPatch.todos;
             if (!inSharedFolder) {
               if (finalPatch.changedFiles !== undefined) run.changedFiles = finalPatch.changedFiles;
@@ -1303,11 +1416,7 @@ export class SubagentManager {
                   ? `Cancelled on ${node.hostname}`
                   : `Failed on ${node.hostname}`);
             this.markPendingUpdatesAcknowledged(run);
-            const finish = () => {
-              this.notifyRunTerminal(run);
-              this.emit();
-              resolveTerminal(run);
-            };
+            const finish = () => this.settleRemoteRun(run);
             if (inSharedFolder && run.worktreePath) {
               void this.options.worktreeManager
                 .getChangedFiles(run.worktreePath)
@@ -1318,12 +1427,20 @@ export class SubagentManager {
               finish();
             }
           },
+          onConnectionLost: () => {
+            if (this.disposed || !LIVE_STATUSES.has(run.status)) return;
+            for (const [id, { request }] of this.pendingApprovals) {
+              if (request.runId === runId) this.pendingApprovals.delete(id);
+            }
+            this.resumeRemoteRun(run, undefined);
+          },
         },
         node.shareWorkspace && !req.targetWorkspaceRoot
           ? this.planSharedFolder(run, req, enforcedWorkspaceMode, extra?.existingWorktreePath, () => {
               inSharedFolder = true;
             })
           : undefined,
+        resumeRemoteRunId,
       );
 
       run.remoteRunId = handle.remoteRunId;
@@ -1334,9 +1451,18 @@ export class SubagentManager {
         run.cwd = handle.remoteWorkspaceRoot;
       }
       this.remoteHandles.set(runId, handle);
+      if ((run.status as SubagentRun['status']) === 'cancelled') await handle.cancel().catch(() => {});
       this.emit();
       return run;
     } catch (err: unknown) {
+      if (previous) {
+        // The caller tries again until the PC is back.
+        if (run.status !== 'cancelled') {
+          run.status = 'queued';
+          run.latestStep = `Waiting for ${node.hostname} to continue…`;
+        }
+        throw err;
+      }
       const message = err instanceof Error ? err.message : String(err);
       run.status = 'failed';
       run.error = `Remote spawn on ${node.hostname} failed: ${message}`;
@@ -1346,9 +1472,7 @@ export class SubagentManager {
         await this.options.worktreeManager.removeWorktree(runId).catch(() => {});
         run.worktreePath = undefined;
       }
-      this.notifyRunTerminal(run);
-      this.emit();
-      resolveTerminal(run);
+      this.settleRemoteRun(run);
       throw err;
     }
   }
@@ -1391,6 +1515,7 @@ export class SubagentManager {
             : workspaceMode === 'worktree'
               ? await worktreeManager.createWorktree(cwd, run.id)
               : undefined;
+          if (existingWorktreePath && !worktree) throw new Error(`Worktree ${existingWorktreePath} no longer exists.`);
           if (worktree) {
             const worktreePath = await fs.realpath(worktree.worktreePath);
             run.worktreePath = worktreePath;
@@ -1421,6 +1546,8 @@ export class SubagentManager {
     run: SubagentRun;
     initialPrompt: string;
     basePromptWithAttachments: string;
+    /** Output of the run before it was continued. */
+    earlierOutput: string;
     systemPrompt: string;
     addDirs: string[];
     attachments?: AttachmentRef[];
@@ -1547,8 +1674,8 @@ export class SubagentManager {
         }
 
         if (res.sessionId) run.sessionId = res.sessionId;
-        if (!run.outputText && res.outputText) {
-          run.outputText = res.outputText;
+        if (run.outputText === ctx.earlierOutput && res.outputText) {
+          run.outputText = [ctx.earlierOutput, res.outputText].filter(Boolean).join('\n');
         }
 
         // Check if the run silently ended with a mid-run rate-limit error event
@@ -1850,8 +1977,27 @@ export class SubagentManager {
     const attBlock = formatAttachmentsBlock(params.attachments);
     let fullUpdateMessage = attBlock ? `${attBlock}\n\n${params.message}` : params.message;
 
-    // Forward live updates for remote cluster subagents directly to their worker PC
     const remoteHandle = this.remoteHandles.get(params.runId);
+    if (run.hostId && !remoteHandle?.isConnected()) {
+      // The PC or this helper restarted since: start the run there again, with this message.
+      if (run.status === 'queued') {
+        record.status = 'failed';
+        record.error = `${run.role} is waiting for ${run.hostname ?? 'its PC'} to come back and cannot accept updates until then.`;
+      } else {
+        recordFolders();
+        if (params.newProvider) run.provider = params.newProvider;
+        if (params.newModel) run.model = params.newModel;
+        if (normalizedNewEffort) run.effort = normalizedNewEffort;
+        if (params.attachments?.length) run.attachments = [...(run.attachments ?? []), ...params.attachments];
+        await this.resumeRun(run, fullUpdateMessage);
+        record.status = 'delivered_next_turn';
+        record.deliveredAt = new Date().toISOString();
+      }
+      this.emit();
+      return record;
+    }
+
+    // Forward live updates for remote cluster subagents directly to their worker PC
     if (remoteHandle) {
       const finished = LIVE_STATUSES.has(run.status)
         ? undefined
@@ -2332,9 +2478,7 @@ export class SubagentManager {
     }
     const shouldMarkCancelled = Boolean(
       run &&
-        (run.status === 'running' ||
-          run.status === 'waiting_approval' ||
-          run.status === 'waiting_for_quota'),
+        LIVE_STATUSES.has(run.status),
     );
     if (shouldMarkCancelled && run) {
       run.status = 'cancelled';
@@ -2355,8 +2499,11 @@ export class SubagentManager {
       }
     }
     if (shouldMarkCancelled && run) {
-      this.notifyRunTerminal(run);
-      this.emit();
+      if (run.hostId && !remoteHandle) this.settleRemoteRun(run);
+      else {
+        this.notifyRunTerminal(run);
+        this.emit();
+      }
     }
   }
 
@@ -2482,6 +2629,7 @@ export class SubagentManager {
   }
 
   async disposeAll(): Promise<void> {
+    this.disposed = true;
     for (const abort of this.quotaWaitAborters.values()) {
       abort();
     }
@@ -2515,6 +2663,54 @@ export class SubagentManager {
       listener();
     }
   }
+}
+
+function newRunId(): string {
+  return `run-${Date.now().toString(36)}-${crypto.randomBytes(3).toString('hex')}`;
+}
+
+/** A continued run stays the same object and keeps its task and history. */
+function continueRun(previous: SubagentRun | undefined, fresh: SubagentRun): SubagentRun {
+  if (!previous) return fresh;
+  const { prompt, attachments, startedAt, outputText, thoughtsText, toolCalls, updates, parentRunId } = previous;
+  return Object.assign(previous, fresh, {
+    prompt, attachments, startedAt, outputText, thoughtsText, updates, parentRunId,
+    toolCalls: toolCalls.map((call) => (call.status === 'running' ? { ...call, status: 'failed' as const } : call)),
+    finishedAt: undefined,
+    error: undefined,
+  });
+}
+
+function resumeRequest(run: SubagentRun, sessionContinues: boolean, message?: string): SpawnSubagentRequest {
+  const place = run.worktreePath ?? run.cwd;
+  const checklist = run.todos.length > 0
+    ? `Current checklist:\n${run.todos.map((t, i) => `${i + 1}. [${t.status}] ${t.text}`).join('\n')}`
+    : '';
+  const output = run.outputText.trim().slice(-3500);
+  const parts = sessionContinues
+    ? [`Vexil restarted and continues your session. Your folder (${place}), files and checklist are intact. Continue where you left off without redoing completed work.`]
+    : [
+        `Vexil restarted and hands your task back to you. Your folder (${place}) and files are intact. Check what is already done there and continue without redoing it.`,
+        `Original task:\n${run.prompt}`,
+        output && `Your progress before the restart:\n${output}`,
+      ];
+  return {
+    role: run.role,
+    provider: run.provider,
+    model: run.model,
+    effort: run.effort,
+    prompt: ['[VEXIL HOT-UPDATE RESUME]', ...parts, checklist, message && `[LIVE UPDATE]\n${message}`]
+      .filter(Boolean)
+      .join('\n\n'),
+    permissionMode: run.permissionMode,
+    workspaceMode: run.workspaceMode,
+    parentRunId: undefined,
+    conversationId: run.conversationId,
+    turnMessageId: run.turnMessageId,
+    attachments: run.attachments,
+    todos: run.todos,
+    sharedFolders: run.sharedFolders,
+  };
 }
 
 function localFoldersNote(folders: readonly SharedFolderGrant[] | undefined): string {

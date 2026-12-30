@@ -2,6 +2,7 @@ import Foundation
 
 enum BusyResolutionStrategy {
     case abort
+    case hotHandoff
     case waitUntilIdle
     case force
 }
@@ -93,6 +94,7 @@ final class InstallerEngine {
 
         var busySessions = sessions.filter { $0.busy }
         var forceMode = false
+        var handoffMode = false
 
         if !busySessions.isEmpty {
             log("Detected \(busySessions.count) busy Vexil workspace(s):")
@@ -106,7 +108,9 @@ final class InstallerEngine {
                 return InstallResult(succeeded: false, cancelled: true, summary: "Cancelled while workspaces were busy.", warnings: [])
             }
 
-            if strategy == .force {
+            if strategy == .hotHandoff {
+                handoffMode = true
+            } else if strategy == .force {
                 forceMode = true
             } else if strategy == .waitUntilIdle {
                 log("Waiting for all active Vexil sessions to finish and become idle…")
@@ -149,6 +153,22 @@ final class InstallerEngine {
             return InstallResult(succeeded: false, cancelled: true, summary: "Cancelled by user.", warnings: [])
         }
 
+        // Before the LaunchAgent is unloaded, which ends a helper it started.
+        if handoffMode {
+            report(18, "Saving active agent sessions…")
+            for s in sessions {
+                log("Saving agents of \(s.workspace)…")
+                if let error = SessionInspector.requestHandoff(s) {
+                    return InstallResult(
+                        succeeded: false,
+                        cancelled: false,
+                        summary: "Could not save the agents of \(s.workspace): \(error)",
+                        warnings: warnings
+                    )
+                }
+            }
+        }
+
         // Stop existing LaunchAgent temporarily if installed so launchd doesn't respawn mid-update
         let plistPath = Self.launchAgentPlistPath()
         if FileManager.default.fileExists(atPath: plistPath) {
@@ -163,7 +183,7 @@ final class InstallerEngine {
             pids.append(contentsOf: runningProcs.map { $0.pid })
 
             if !forceMode {
-                for s in sessions {
+                for s in sessions where !handoffMode {
                     log("Stopping session for \(s.workspace)…")
                     SessionInspector.requestGracefulShutdown(s)
                 }

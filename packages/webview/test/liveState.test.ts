@@ -3,6 +3,7 @@ import type { HarnessStateSnapshot } from '@drommedhar/shared';
 import {
   applyLiveMessage,
   enqueueLiveMessage,
+  reuseUnchanged,
   type LiveStateMessage,
 } from '../src/liveState.js';
 
@@ -23,6 +24,16 @@ const delta = (text: string): LiveStateMessage => ({
 });
 
 describe('live state batching', () => {
+  it('keeps unchanged objects across snapshots, also when the list moves on', () => {
+    const state = (messages: object[], extra: object = {}) => ({ messages, ...extra });
+    const before = state([{ id: 'a', n: [1] }, { id: 'b', n: [2] }, { id: 'c', text: 'x' }], { gone: 1 });
+    const after = reuseUnchanged(before, state([{ id: 'b', n: [2] }, { id: 'c', text: 'xy' }, { id: 'd' }]));
+    expect(after).toEqual({ messages: [{ id: 'b', n: [2] }, { id: 'c', text: 'xy' }, { id: 'd' }] });
+    expect(after.messages[0]).toBe(before.messages[1]);
+    expect(after.messages[1]).not.toBe(before.messages[2]);
+    expect(reuseUnchanged(after, structuredClone(after))).toBe(after);
+  });
+
   it('drops messages a newer snapshot supersedes and applies later deltas in order', () => {
     const queue: LiveStateMessage[] = [];
     for (const msg of [snapshot('old'), delta('lost'), snapshot('new'), delta(' a'), delta(' b')]) {

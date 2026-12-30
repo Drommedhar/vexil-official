@@ -149,6 +149,8 @@ export const SubagentRunSchema = z.object({
   latestStep: z.string().optional(),
   fallbackNotice: z.string().optional(),
   toolCalls: z.array(ToolCallRecordSchema),
+  /** Set where toolCalls holds only the latest ones. */
+  toolCallCount: z.number().int().min(0).optional(),
   updates: z.array(LiveUpdateRecordSchema),
   todos: z.array(SubagentTodoItemSchema).default([]),
   error: z.string().optional(),

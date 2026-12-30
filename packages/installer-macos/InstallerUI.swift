@@ -355,6 +355,7 @@ final class InstallerWindowController: NSObject, NSApplicationDelegate, NSWindow
     }
 
     private func promptBusyResolution(_ busySessions: [WorkspaceSessionInfo]) -> BusyResolutionStrategy {
+        if cliOptions.handoff { return .hotHandoff }
         if cliOptions.force { return .force }
         if cliOptions.wait { return .waitUntilIdle }
 
@@ -365,13 +366,16 @@ final class InstallerWindowController: NSObject, NSApplicationDelegate, NSWindow
             alert.messageText = "Active Vexil Agents Detected"
             let details = busySessions.map { "• \($0.workspace)\n  \($0.formatSummary())" }.joined(separator: "\n\n")
             alert.informativeText = "Vexil currently has active work running in \(busySessions.count) workspace(s):\n\n\(details)\n\nHow would you like to proceed?"
-            alert.addButton(withTitle: "Wait Until Idle (Recommended)")
+            alert.addButton(withTitle: "Hot Update (Agents Continue)")
+            alert.addButton(withTitle: "Wait Until Idle")
             alert.addButton(withTitle: "Force Stop & Update")
             alert.addButton(withTitle: "Cancel")
             let resp = alert.runModal()
             if resp == .alertFirstButtonReturn {
-                chosen = .waitUntilIdle
+                chosen = .hotHandoff
             } else if resp == .alertSecondButtonReturn {
+                chosen = .waitUntilIdle
+            } else if resp == .alertThirdButtonReturn {
                 chosen = .force
             } else {
                 chosen = .abort

@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import { constants } from 'node:fs';
+import { constants, existsSync } from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import type { HelperOptions, HelperEvent } from './transport.js';
@@ -11,6 +11,7 @@ import {
   type WorkspaceFileItem,
 } from './workspaceFileSearch.js';
 import {
+  CLI_PROVIDERS,
   CliProviderIdSchema,
   DEFAULT_CLI_UPDATE_CONFIG,
   DEFAULT_LMSTUDIO_CONFIG,
@@ -44,8 +45,10 @@ import {
   type SpawnSubagentRequest,
   type SubagentPreset,
   type SubagentRun,
+  type ToolCallRecord,
   type UsageCapPolicy,
   type UsageDisplayMode,
+  type UsageReset,
   type WebviewToHostMessage,
 } from '@drommedhar/shared';
 import {
@@ -65,7 +68,11 @@ import {
   PEER_TOOLS,
   ProcessRegistry,
   QuotaAggregator,
+  activeUsageResets,
+  fetchUsageResets,
+  isProviderInUse,
   SharedMemoryManager,
+  RunStore,
   SubagentManager,
   VexilSelfUpdater,
   WorktreeManager,
@@ -94,6 +101,10 @@ const USAGE_CAP_POLICY_STORAGE_KEY = 'vexil.usageCapPolicy.v1';
 const SHOW_HIDDEN_MODELS_KEY = 'vexil.showHiddenModels.v1';
 const LMSTUDIO_CONFIG_STORAGE_KEY = 'vexil.lmStudioConfig.v1';
 const CLI_UPDATE_CONFIG_STORAGE_KEY = 'vexil.cliUpdateConfig.v1';
+
+/** After a crash, subagents continue by themselves only if they were active this recently. */
+const CRASH_RESUME_MS = 30 * 60_000;
+const HANDOFF_MAX_AGE_MS = 24 * 60 * 60_000;
 
 const DEFAULT_PRESETS: SubagentPreset[] = [
   {
@@ -142,6 +153,9 @@ export class HarnessSession {
   private readonly worktreeManager = new WorktreeManager();
   private readonly clusterManager: ClusterManager;
   private readonly subagentManager: SubagentManager;
+  private readonly runStore: RunStore;
+  /** Runs that a coordinator on another PC started here. */
+  private readonly hostedRunIds = new Set<string>();
   private readonly clusterWorkerListeners = new Map<
     string,
     {
@@ -189,6 +203,7 @@ export class HarnessSession {
   private persistChain: Promise<void> = Promise.resolve();
   private startingTurn = false;
   private manualStopRequested = false;
+  private handingOver = false;
   private pendingForcedSwitch:
     | {
         provider: ProviderId;
@@ -202,6 +217,8 @@ export class HarnessSession {
       }
     | undefined;
   private initialQuotaSyncDone = false;
+  private usageResets: UsageReset[] = [];
+  private shownMessages?: { conversationId: string; count: number };
   private pollTimer: NodeJS.Timeout | undefined;
   private pushTimer: NodeJS.Timeout | undefined;
   private pushPending = false;
@@ -423,6 +440,15 @@ export class HarnessSession {
           : undefined,
     });
 
+    this.runStore = new RunStore(path.join(path.dirname(this.getHandoffFilePath()), 'runs'), () =>
+      this.subagentManager.getRuns()
+        .filter((run) => run.role !== 'Orchestrator')
+        .map((run) => ({
+          run,
+          reported: this.subagentManager.isRunReported(run.id),
+          hosted: this.hostedRunIds.has(run.id),
+        })));
+
     this.controlBridge = new ControlBridgeServer({
       quotaAggregator: this.quotaAggregator,
       subagentManager: this.subagentManager,
@@ -453,6 +479,7 @@ export class HarnessSession {
     this.subagentManager.onChange(() => {
       this.syncActiveOrchestratorMessage();
       this.syncClusterWorkerWatchers();
+      this.runStore.schedule();
       this.pushState();
     });
   }
@@ -483,11 +510,15 @@ export class HarnessSession {
 
     await Promise.all([this.quotaAggregator.refreshAll(), this.reloadMemoryEntries()]);
     this.initialQuotaSyncDone = true;
+    this.syncOrchestratorModelFallback();
     this.pushState();
     this.cliUpdateManager.startScheduler();
     this.vexilUpdater.startScheduler();
+    void this.refreshUsageResets();
 
     this.pollTimer = setInterval(() => {
+      this.runStore.schedule();
+      void this.refreshUsageResets();
       let allowProbe = false;
       if (this.pendingQuotaRecovery?.earliestResetIso) {
         const resetMs = Date.parse(this.pendingQuotaRecovery.earliestResetIso);
@@ -503,7 +534,7 @@ export class HarnessSession {
       void this.quotaAggregator.refreshAll({ allowProbe });
     }, Math.max(15, this.options.usagePollIntervalSeconds) * 1000);
 
-    await this.resumeFromHotUpdateHandoffIfPresent();
+    await this.restoreSubagents();
   }
 
   isWaitingForQuotaRecovery(): boolean {
@@ -530,6 +561,8 @@ export class HarnessSession {
     queuedMessages: number;
   }> {
     this.manualStopRequested = true;
+    this.handingOver = true;
+    const unreportedRunIds = [...this.pendingWakeSubagentIds];
     this.clearPendingSubagentWake();
 
     const activeOrchRun = this.activeOrchestratorRunId
@@ -571,27 +604,8 @@ export class HarnessSession {
               originalPrompt: activeOrchRun?.prompt.slice(0, 2000) || undefined,
             }
           : { wasBusy: false },
-      activeSubagents: liveSubagents.map((r) => ({
-        previousRunId: r.id,
-        role: r.role,
-        provider: r.provider,
-        model: r.model,
-        effort: r.effort,
-        permissionMode: r.permissionMode,
-        workspaceMode: r.workspaceMode,
-        cwd: r.cwd,
-        worktreePath: r.worktreePath,
-        sessionId: r.sessionId,
-        prompt: r.prompt,
-        attachments: r.attachments,
-        todos: r.todos,
-        outputTail: r.outputText.trim().slice(-3500) || undefined,
-        hostId: r.hostId,
-        hostname: r.hostname,
-        remoteWorkspaceRoot: r.remoteWorkspaceRoot,
-        conversationId: r.conversationId,
-        turnMessageId: r.turnMessageId,
-      })),
+      activeSubagents: liveSubagents.map((r) => ({ previousRunId: r.id })),
+      unreportedRunIds,
       queuedMessages: [...this.queuedMessages],
       waitingForQuotaRecovery: waitingForQuota,
       quotaRecoveryReason: quotaReason,
@@ -606,6 +620,12 @@ export class HarnessSession {
     await fs.mkdir(path.dirname(handoffPath), { recursive: true, mode: 0o700 });
     await atomicWriteFile(handoffPath, JSON.stringify(handoffPayload, null, 2), { mode: 0o600 });
 
+    // From here on, stopping the agents must not look like the end of their runs, neither on disk nor to
+    // the PC that started them.
+    await this.runStore.close();
+    for (const watcher of this.clusterWorkerListeners.values()) watcher.terminalEmitted = true;
+    this.clusterWorkerListeners.clear();
+
     // Stop live child processes cleanly while keeping all Git worktrees and handoff-resume.json intact
     await this.subagentManager.disposeAll();
     this.activeOrchestratorRunId = undefined;
@@ -618,23 +638,84 @@ export class HarnessSession {
     };
   }
 
-  private async resumeFromHotUpdateHandoffIfPresent(): Promise<void> {
-    const handoffPath = this.getHandoffFilePath();
-    let handoff: HotUpdateHandoffState | undefined;
+  /** Brings back the runs of the previous helper and continues those that were active. */
+  private async restoreSubagents(): Promise<void> {
+    const handoff = await this.readHandoff();
+    const stored = await this.runStore.load();
+    const known = new Set(stored.map(({ run }) => run.id));
+    for (const saved of handoff?.activeSubagents ?? []) {
+      // Versions up to 0.1.38 kept active runs only here, including those started by other PCs.
+      if (known.has(saved.previousRunId) || !saved.role) continue;
+      if (saved.conversationId && !this.conversationList.some((c) => c.id === saved.conversationId)) continue;
+      stored.push({ run: runFromOldHandoff(saved, handoff!.createdAt), reported: false, hosted: false, savedAt: handoff!.createdAt });
+    }
+
+    const active: SubagentRun[] = [];
+    for (const { run, hosted, savedAt } of stored) {
+      if (hosted) this.hostedRunIds.add(run.id);
+      if (run.finishedAt) continue;
+      if (!hosted && (handoff || Date.now() - Date.parse(savedAt) < CRASH_RESUME_MS)) {
+        active.push(run);
+        continue;
+      }
+      run.status = hosted ? 'cancelled' : 'failed';
+      run.error = hosted ? undefined : 'Interrupted because Vexil stopped. Its folder and files are kept.';
+      run.latestStep = hosted ? 'Waiting for the other PC to continue' : 'Interrupted';
+      run.finishedAt = savedAt;
+    }
+    await this.subagentManager.restoreRuns(stored);
+
+    const resumed: SubagentRun[] = [];
+    const failed: SubagentRun[] = [];
+    await Promise.all(active.map(async (run) => {
+      try {
+        await this.subagentManager.resumeRun(run);
+        resumed.push(run);
+      } catch (err) {
+        failed.push(run);
+        this.subagentManager.markRunReported(run.id);
+        console.warn(`[vexil-handoff] Could not resume subagent ${run.role}:`, err);
+      }
+    }));
+
+    if (handoff) {
+      await this.resumeOrchestrator(handoff, resumed, failed);
+      return;
+    }
+    if (active.length > 0) {
+      this.toast(
+        failed.length ? 'warning' : 'info',
+        `Vexil stopped unexpectedly. Continuing ${resumed.length} of ${active.length} subagent(s).`,
+      );
+      for (const run of failed) this.handleInterruptedRun(run);
+    }
+    this.pushState();
+  }
+
+  private handleInterruptedRun(run: SubagentRun): void {
+    this.subagentManager.unmarkRunReported(run.id);
+    this.handleSubagentTerminalEvent(run);
+  }
+
+  private async readHandoff(): Promise<HotUpdateHandoffState | undefined> {
     try {
-      const raw = await fs.readFile(handoffPath, 'utf8');
-      handoff = JSON.parse(raw) as HotUpdateHandoffState;
+      const handoff = JSON.parse(await fs.readFile(this.getHandoffFilePath(), 'utf8')) as HotUpdateHandoffState;
+      const ageMs = Date.now() - Date.parse(handoff.createdAt);
+      return handoff.version === 1 && ageMs < HANDOFF_MAX_AGE_MS ? handoff : undefined;
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
         console.warn('[vexil-handoff] Cannot read checkpoint:', error);
       }
-      return;
+      return undefined;
     }
+  }
 
-    if (!handoff || handoff.version !== 1) return;
-    const ageMs = Date.now() - Date.parse(handoff.createdAt);
-    if (!Number.isFinite(ageMs) || ageMs > 30 * 60_000) return;
-
+  private async resumeOrchestrator(
+    handoff: HotUpdateHandoffState,
+    resumedRuns: SubagentRun[],
+    failed: SubagentRun[],
+  ): Promise<void> {
+    const handoffPath = this.getHandoffFilePath();
     this.manualStopRequested = false;
 
     if (handoff.conversationId && handoff.conversationId !== this.activeConversation.meta.id) {
@@ -648,65 +729,22 @@ export class HarnessSession {
       this.queuedMessages = [...handoff.queuedMessages];
     }
 
-    const resumedRuns: SubagentRun[] = [];
-    const failed: HotUpdateHandoffSubagent[] = [];
-    for (const saved of handoff.activeSubagents ?? []) {
-      const hasSession = Boolean(saved.sessionId);
-      const todoSummary =
-        saved.todos && saved.todos.length > 0
-          ? `\n\nCurrent checklist:\n${saved.todos.map((t, i) => `${i + 1}. [${t.status}] ${t.text}`).join('\n')}`
-          : '';
-      const resumePrompt = hasSession
-        ? `[VEXIL HOT-UPDATE RESUME]\nVexil just updated in place and handed your session back over. Your worktree (${saved.worktreePath ?? saved.cwd}), files, and checklist are completely intact. Continue seamlessly from where you left off without redoing completed work.${todoSummary}`
-        : `[VEXIL HOT-UPDATE RESUME]\nVexil just updated in place and handed your task back over. Your workspace/worktree (${saved.worktreePath ?? saved.cwd}) and files are intact. Continue from the progress below without redoing completed work.\n\nOriginal task:\n${saved.prompt}${
-            saved.outputTail ? `\n\nProgress produced before update:\n${saved.outputTail}` : ''
-          }${todoSummary}`;
-
-      try {
-        const run = await this.subagentManager.spawnSubagent(
-          {
-            role: saved.role,
-            provider: saved.provider,
-            model: saved.model,
-            effort: saved.effort,
-            prompt: resumePrompt,
-            permissionMode: saved.permissionMode,
-            workspaceMode: saved.workspaceMode,
-            cwd: saved.worktreePath ? this.workspaceRoot : saved.cwd,
-            targetHost: saved.hostId,
-            targetWorkspaceRoot: saved.remoteWorkspaceRoot,
-            conversationId: saved.conversationId ?? this.activeConversation.meta.id,
-            turnMessageId: saved.turnMessageId,
-            attachments: saved.attachments,
-            todos: saved.todos,
-          },
-          {
-            resumeSessionId: saved.sessionId,
-            existingWorktreePath: saved.worktreePath,
-            enforcePolicy: false,
-          },
-        );
-        if (run.status === 'failed') throw new Error(run.error ?? 'Worker failed to start');
-        resumedRuns.push(run);
-      } catch (err) {
-        failed.push(saved);
-        console.warn(`[vexil-handoff] Could not resume subagent ${saved.role}:`, err);
-      }
-    }
-
     const currentFailures = failed.filter(
       worker => !worker.conversationId || worker.conversationId === this.activeConversation.meta.id,
     );
     const restartOrchestrator = handoff.orchestrator.wasBusy ||
       (currentFailures.length > 0 && !handoff.waitingForQuotaRecovery);
     const recoveryPath = handoffPath + '.recovery-' + crypto.randomUUID();
-    if (failed.length || restartOrchestrator) {
-      await fs.rename(handoffPath, recoveryPath);
-      if (failed.length) {
-        this.toast('warning', `Could not restart ${failed.length} worker(s). Checkpoint saved at ${recoveryPath}`);
-      }
-    } else {
-      await fs.unlink(handoffPath);
+    if (failed.length) {
+      await fs.copyFile(handoffPath, recoveryPath);
+      this.toast('warning', `Could not restart ${failed.length} worker(s). Checkpoint saved at ${recoveryPath}`);
+    }
+    // Kept while the orchestrator catches up, so a helper stopped again during the update loses nothing.
+    if (!restartOrchestrator) await fs.rm(handoffPath, { force: true });
+
+    for (const id of handoff.unreportedRunIds ?? []) {
+      const run = this.subagentManager.getRun(id);
+      if (run?.finishedAt) this.pendingWakeSubagentIds.add(id);
     }
 
     if (resumedRuns.length) {
@@ -723,7 +761,7 @@ export class HarnessSession {
           ? `\n\nActive subagents resumed automatically in their preserved worktrees:\n${resumedRuns
               .map(
                 (r) =>
-                  `- ${r.role} (new runId=${r.id}, ${r.provider}/${r.model}${
+                  `- ${r.role} (runId=${r.id}, ${r.provider}/${r.model}${
                     r.worktreePath ? `, worktree=${r.worktreePath}` : ''
                   })`,
               )
@@ -736,8 +774,9 @@ export class HarnessSession {
           ? `Your partial output right before the update:\n${orch.partialOutput}`
           : '',
         resumedList,
+        'All run ids are unchanged. Finished subagents are still available, and you can continue them with `update_subagent`.',
         ...currentFailures.map(worker =>
-          `Failed to restart ${worker.role} in ${worker.worktreePath ?? worker.cwd}. Review the existing work and take over or reassign this task:\n${worker.prompt}\n${worker.outputTail ?? ''}`,
+          `Failed to restart ${worker.role} (runId=${worker.id}) in ${worker.worktreePath ?? worker.cwd}. Review the existing work and take over or reassign this task:\n${worker.prompt}\n${worker.outputText.slice(-3500)}`,
         ),
         resumedRuns.length > 0 && !failed.length
           ? 'The subagents above are already running again. Acknowledge briefly and yield cleanly (Vexil will ping you as each subagent stops) unless immediate coordination is needed.'
@@ -759,11 +798,10 @@ export class HarnessSession {
         permissionMode,
         recordUserMessage: false,
       }).then((outcome) => {
-        if (outcome.completed && !failed.length) {
-          void fs.unlink(recoveryPath).catch(error => console.warn('[vexil-handoff] Cleanup failed:', error));
-        } else if (!outcome.completed) {
-          this.toast('warning', `Orchestrator did not finish. Checkpoint saved at ${recoveryPath}`);
-        }
+        // Another update may already have written a new checkpoint.
+        if (this.handingOver) return;
+        void fs.rm(handoffPath, { force: true }).catch(error => console.warn('[vexil-handoff] Cleanup failed:', error));
+        if (!outcome.completed) this.toast('warning', 'Orchestrator did not finish its turn after the update.');
         this.drainAfterOrchestratorTurn(outcome.convIdAtStart);
       });
       this.pushState();
@@ -777,7 +815,9 @@ export class HarnessSession {
     }
 
     this.pushState();
-    if (resumedRuns.length === 0 && this.queuedMessages.length > 0) {
+    if (this.pendingWakeSubagentIds.size > 0) {
+      void this.flushSubagentEventWake();
+    } else if (this.queuedMessages.length > 0) {
       this.sendNextQueuedMessage();
     }
   }
@@ -952,15 +992,8 @@ export class HarnessSession {
             mode: msg.mode,
             repo: msg.repo,
             checkIntervalMinutes: msg.checkIntervalMinutes,
-            githubToken: msg.githubToken,
           });
           this.pushState();
-          if (msg.githubToken) {
-            this.toast('info', 'Saved GitHub PAT for Vexil updates. Checking latest release…');
-            void this.vexilUpdater.checkForUpdate({ allowAutoInstall: false });
-          } else if (msg.githubToken === null) {
-            this.toast('info', 'Cleared saved GitHub PAT.');
-          }
           return;
 
         case 'check_vexil_update':
@@ -1017,6 +1050,14 @@ export class HarnessSession {
 
         case 'steer_orchestrator':
           await this.handleSteerOrchestrator(msg);
+          return;
+
+        case 'show_earlier_messages':
+          this.shownMessages = {
+            conversationId: this.activeConversation.meta.id,
+            count: this.shownMessageCount() + SNAPSHOT_MESSAGES,
+          };
+          this.pushState();
           return;
 
         case 'remove_queued_message':
@@ -3056,6 +3097,8 @@ export class HarnessSession {
   }
 
   private syncOrchestratorModelFallback(): void {
+    // Until every provider has answered, a missing model only means that its list is still loading.
+    if (!this.initialQuotaSyncDone) return;
     const state = this.quotaAggregator.getState();
     const currentSnap = state.quotas[this.orchestratorConfig.provider];
     const currentModel = state.models.find(
@@ -3179,10 +3222,24 @@ export class HarnessSession {
       cwd: options.sharedCwd ?? this.workspaceRoot,
       attachments: attachments ?? req.attachments,
     };
+    const previous = options.resumeRunId ? this.subagentManager.getRun(options.resumeRunId) : undefined;
+    let resume: { resumeSessionId?: string; existingWorktreePath?: string } = {};
+    if (previous && this.hostedRunIds.has(previous.id)) {
+      if (!previous.finishedAt) await this.subagentManager.cancelSubagent(previous.id);
+      // The session belongs to its folder. A shared folder may have been mounted at another path.
+      const sameFolder = !options.sharedCwd || previous.cwd === options.sharedCwd;
+      const worktree = options.sharedCwd ? undefined : previous.worktreePath;
+      resume = {
+        resumeSessionId: sameFolder && previous.provider === req.provider ? previous.sessionId : undefined,
+        existingWorktreePath: worktree && existsSync(worktree) ? worktree : undefined,
+      };
+    }
     const run = await this.subagentManager.spawnSubagent(localReq, {
       enforcePolicy: false,
       addDirs: options.sharedRoot ? [options.sharedRoot] : undefined,
+      ...resume,
     });
+    this.hostedRunIds.add(run.id);
     if (options.callCoordinatorTool) {
       // Peers live with the coordinator. In a shared folder, so does the project's memory.
       this.subagentManager.setToolRelay(run.id, {
@@ -3357,16 +3414,36 @@ export class HarnessSession {
     }
   }
 
+  private async refreshUsageResets(): Promise<void> {
+    if (process.env.VEXIL_DISABLE_NETWORK === '1' || process.env.VITEST) return;
+    const { quotas } = this.quotaAggregator.getState();
+    if (!CLI_PROVIDERS.some((p) => isProviderInUse(quotas[p]))) return;
+    const resets = await fetchUsageResets();
+    if (resets === this.usageResets) return;
+    this.usageResets = resets;
+    this.pushState();
+  }
+
   private async reloadMemoryEntries(): Promise<void> {
     this.memoryEntries = await this.memoryManager.listEntries();
     this.pushState();
   }
 
+  private shownMessageCount(): number {
+    const { shownMessages } = this;
+    return shownMessages?.conversationId === this.activeConversation.meta.id ? shownMessages.count : SNAPSHOT_MESSAGES;
+  }
+
   private buildStateSnapshot(): HarnessStateSnapshot {
+    const messages = this.activeConversation.messages.slice(-this.shownMessageCount());
     const agg = this.quotaAggregator.getState();
     const allRuns = this.subagentManager.getRuns();
     // Hide the internal orchestrator run from the Subagent Dock list unless it's not the main chat turn
-    const subagents = allRuns.filter((r) => r.role !== 'Orchestrator');
+    const subagents = allRuns.filter((r) => r.role !== 'Orchestrator').map((r) => ({
+      ...r,
+      toolCalls: snapshotToolCalls(r.toolCalls),
+      toolCallCount: r.toolCallCount ?? r.toolCalls.length,
+    }));
 
     const activeOrch = this.activeOrchestratorRunId
       ? this.subagentManager.getRun(this.activeOrchestratorRunId)
@@ -3374,6 +3451,7 @@ export class HarnessSession {
 
     return {
       quotas: agg.quotas,
+      usageResets: activeUsageResets(this.usageResets, agg.quotas),
       models: agg.models,
       colabModelCheck: this.colabAdapter.modelCheck,
       lmStudioConfig: this.lmStudioAdapter.getConfig(),
@@ -3384,7 +3462,8 @@ export class HarnessSession {
       vexilUpdateStatus: this.vexilUpdater.getStatus(),
       activeConversationId: this.activeConversation.meta.id,
       conversations: [...this.conversationList],
-      messages: [...this.activeConversation.messages],
+      messages: messages.map((m) => (m.toolCalls ? { ...m, toolCalls: snapshotToolCalls(m.toolCalls) } : m)),
+      earlierMessageCount: this.activeConversation.messages.length - messages.length,
       queuedMessages: [...this.queuedMessages],
       subagents,
       presets: [...this.presets],
@@ -3480,6 +3559,7 @@ export class HarnessSession {
   }
 
   dispose(): void {
+    void this.runStore.close();
     this.manualStopRequested = true;
     this.pendingForcedSwitch = undefined;
     this.cliUpdateManager.stopScheduler();
@@ -3501,26 +3581,26 @@ export class HarnessSession {
   }
 }
 
-interface HotUpdateHandoffSubagent {
-  previousRunId: string;
-  role: string;
-  provider: ProviderId;
-  model: string;
-  effort: EffortLevel;
-  permissionMode: PermissionMode;
-  workspaceMode: 'shared' | 'worktree';
-  cwd: string;
-  worktreePath?: string;
-  sessionId?: string;
-  prompt: string;
-  attachments?: AttachmentRef[];
-  todos?: SubagentRun['todos'];
-  outputTail?: string;
-  hostId?: string;
-  hostname?: string;
-  remoteWorkspaceRoot?: string;
-  conversationId?: string;
-  turnMessageId?: string;
+/** Only the id since 0.1.39, which stores the runs themselves; older versions wrote all fields. */
+type HotUpdateHandoffSubagent = { previousRunId: string } & Partial<Pick<SubagentRun,
+  'role' | 'provider' | 'model' | 'effort' | 'permissionMode' | 'workspaceMode' | 'cwd' | 'worktreePath' |
+  'sessionId' | 'prompt' | 'attachments' | 'todos' | 'hostId' | 'hostname' | 'remoteWorkspaceRoot' |
+  'conversationId' | 'turnMessageId'>> & { outputTail?: string };
+
+function runFromOldHandoff({ previousRunId, outputTail, ...saved }: HotUpdateHandoffSubagent, createdAt: string): SubagentRun {
+  return {
+    ...(saved as SubagentRun),
+    id: previousRunId,
+    todos: saved.todos ?? [],
+    status: 'running',
+    startedAt: createdAt,
+    outputText: outputTail ?? '',
+    thoughtsText: '',
+    toolCalls: [],
+    updates: [],
+    // Its worktree was in the shared folder exactly when it lies on this PC.
+    sharedFolder: saved.hostId && saved.worktreePath && existsSync(saved.worktreePath) ? true : undefined,
+  };
 }
 
 interface HotUpdateHandoffState {
@@ -3539,6 +3619,8 @@ interface HotUpdateHandoffState {
     originalPrompt?: string;
   };
   activeSubagents: HotUpdateHandoffSubagent[];
+  /** Finished runs whose result the orchestrator has not seen yet. */
+  unreportedRunIds?: string[];
   queuedMessages: QueuedChatMessage[];
   waitingForQuotaRecovery: boolean;
   quotaRecoveryReason?: string;
@@ -3624,6 +3706,21 @@ function formatSubagentCompletionEventPrompt(
     'Check whether you want to act on the stopped subagent(s) above (e.g. inspect/merge results, retry or reassign if one failed, was cancelled, or returned no output, steer remaining workers, or spawn follow-up work — do NOT run merges, builds, tests, or edits yourself). If other subagents are still running and no action is needed yet, reply briefly and yield cleanly — Vexil will ping you again whenever another subagent stops or asks a question.',
   );
   return sections.join('\n\n');
+}
+
+const SNAPSHOT_MESSAGES = 50;
+const SNAPSHOT_TOOL_CALLS = 50;
+const SNAPSHOT_ARGS_CHARS = 300;
+
+/**
+ * Snapshots repeat the whole session several times a second, and long sessions collect thousands of tool
+ * calls. They carry what the UI displays: the latest calls, shortened, without results.
+ */
+function snapshotToolCalls(calls: readonly ToolCallRecord[]): ToolCallRecord[] {
+  const start = calls.length - SNAPSHOT_TOOL_CALLS;
+  return calls
+    .filter((call, i) => i >= start || call.status === 'running')
+    .map(({ resultPreview: _, ...call }) => ({ ...call, argsPreview: call.argsPreview.slice(0, SNAPSHOT_ARGS_CHARS) }));
 }
 
 function formatQuotaResetEventPrompt(

@@ -37,6 +37,8 @@ export interface RemoteSubagentCallbacks {
   /** Peer messaging and shared memory calls from the remote agent, answered by this coordinator. */
   onToolCall: (tool: string, args: Record<string, unknown>) => Promise<unknown>;
   onTerminal: (finalRun: Partial<SubagentRun> & { status: SubagentRun['status'] }) => void;
+  /** The other PC went away while the run was active, for example because its Vexil is being updated. */
+  onConnectionLost: () => void;
 }
 
 /** Lets the executor run a remote subagent inside a folder of this PC. All paths are local. */
@@ -52,6 +54,8 @@ export interface RemoteClusterRunHandle {
   hostname: string;
   remoteRunId: string;
   remoteWorkspaceRoot?: string;
+  /** False once the connection of the run is gone; a finished run then has to be started again. */
+  isConnected: () => boolean;
   /** The subagent works in this PC's folder instead of a copy on the remote PC. */
   sharedFolder?: boolean;
   update: (params: {
@@ -83,5 +87,7 @@ export interface ClusterExecutor {
     req: SpawnSubagentRequest,
     callbacks: RemoteSubagentCallbacks,
     sharedFolder?: SharedFolderPlan,
+    /** Earlier run on that PC which this one continues. */
+    resumeRemoteRunId?: string,
   ): Promise<RemoteClusterRunHandle>;
 }

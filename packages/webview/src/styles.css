@@ -1060,6 +1060,26 @@ body,
   margin-top: 7px;
 }
 
+.dh-reset {
+  font-size: 12px;
+  margin-top: 5px;
+}
+
+.dh-reset-summary {
+  color: var(--dh-muted);
+  font-size: 11px;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+}
+
+.dh-reset-note {
+  color: var(--dh-muted);
+  font-size: 10.5px;
+  margin-top: 6px;
+}
+
 .dh-bucket-title {
   display: flex;
   justify-content: space-between;

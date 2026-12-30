@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { ProviderIdSchema } from './provider.js';
+import { CliProviderIdSchema, ProviderIdSchema } from './provider.js';
 
 export const ProviderAvailabilitySchema = z.enum([
   'loading',
@@ -105,6 +105,29 @@ export const ProviderQuotaSnapshotSchema = z.object({
   isStale: z.boolean(),
 });
 export type ProviderQuotaSnapshot = z.infer<typeof ProviderQuotaSnapshotSchema>;
+
+/** A publicly reported limit reset; whether an account received it is not known. */
+export const UsageResetSchema = z.object({
+  id: z.string(),
+  provider: CliProviderIdSchema,
+  /** Forced resets apply by themselves, banked ones are redeemed by the user. */
+  kind: z.enum(['forced', 'banked']),
+  stage: z.enum(['landed', 'announced']),
+  at: z.string(),
+  expiresAt: z.string().optional(),
+  scope: z.string().optional(),
+  title: z.string(),
+  summary: z.string(),
+  sourceLabel: z.string(),
+  sourceUrl: z.string(),
+  credits: z.array(z.object({
+    label: z.string(),
+    url: z.string(),
+    license: z.string().optional(),
+    licenseUrl: z.string().optional(),
+  })),
+});
+export type UsageReset = z.infer<typeof UsageResetSchema>;
 
 export const UsageDisplayModeSchema = z.enum(['used', 'remaining']);
 export type UsageDisplayMode = z.infer<typeof UsageDisplayModeSchema>;

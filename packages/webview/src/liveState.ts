@@ -13,11 +13,35 @@ export function enqueueLiveMessage(queue: LiveStateMessage[], msg: LiveStateMess
   queue.push(msg);
 }
 
+/** Copies `next`, keeping objects of `prev` that are equal, so that components showing them can skip rendering. */
+export function reuseUnchanged<T>(prev: unknown, next: T): T {
+  if (Object.is(prev, next)) return next;
+  if (typeof prev !== 'object' || typeof next !== 'object' || !prev || !next) return next;
+  if (Array.isArray(prev) !== Array.isArray(next)) return next;
+  if (Array.isArray(prev) && Array.isArray(next)) {
+    // Lists of messages and tool calls drop entries at the start, so match by id.
+    const byId = new Map(prev.map((item) => [item?.id, item]));
+    const list = next.map((item, i) => reuseUnchanged(item?.id === undefined ? prev[i] : byId.get(item.id), item));
+    const unchanged = list.length === prev.length && list.every((item, i) => Object.is(item, prev[i]));
+    return (unchanged ? prev : list) as T;
+  }
+  const before = prev as Record<string, unknown>;
+  const after = next as Record<string, unknown>;
+  const keys = Object.keys(after);
+  let same = keys.length === Object.keys(before).length;
+  const merged = {} as Record<string, unknown>;
+  for (const key of keys) {
+    merged[key] = reuseUnchanged(before[key], after[key]);
+    if (!(key in before) || !Object.is(merged[key], before[key])) same = false;
+  }
+  return (same ? prev : merged) as T;
+}
+
 export function applyLiveMessage(
   prev: HarnessStateSnapshot | null,
   msg: LiveStateMessage,
 ): HarnessStateSnapshot | null {
-  if (msg.type === 'state_snapshot') return msg.state;
+  if (msg.type === 'state_snapshot') return prev ? reuseUnchanged(prev, msg.state) : msg.state;
   if (!prev) return prev;
   if (msg.target === 'orchestrator') {
     const messages = prev.messages.map((m) => {

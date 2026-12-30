@@ -51,6 +51,8 @@ export interface WorkerSpawnOptions {
   sharedRoot?: string;
   /** Sends a tool call of the run to the coordinator; missing when it runs an older version. */
   callCoordinatorTool?: (tool: string, args: Record<string, unknown>) => Promise<unknown>;
+  /** Earlier run here that the new one continues. */
+  resumeRunId?: string;
 }
 
 export interface RemoteWorkspaceClusterApi {
@@ -810,6 +812,7 @@ export class RemoteGateway {
               {
                 sharedCwd,
                 sharedRoot,
+                resumeRunId: typeof msg.resumeRunId === 'string' ? msg.resumeRunId : undefined,
                 callCoordinatorTool:
                   msg.toolRelay === true
                     ? (tool, args) => this.callCoordinatorTool(conn, tool, args)

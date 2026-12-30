@@ -45,7 +45,6 @@ function formatPill(st?: VexilUpdateStatus): { label: string; tone: string } {
 export const VexilUpdateCard: React.FC<VexilUpdateCardProps> = ({ config, status }) => {
   const cfg = config ?? DEFAULT_VEXIL_UPDATE_CONFIG;
   const [repoInput, setRepoInput] = useState(cfg.repo);
-  const [tokenInput, setTokenInput] = useState('');
 
   useEffect(() => {
     setRepoInput(cfg.repo);
@@ -61,7 +60,6 @@ export const VexilUpdateCard: React.FC<VexilUpdateCardProps> = ({ config, status
     mode?: VexilUpdateMode;
     repo?: string;
     checkIntervalMinutes?: number;
-    githubToken?: string | null;
   }) => {
     postToHost({
       type: 'update_vexil_update_config',
@@ -128,7 +126,7 @@ export const VexilUpdateCard: React.FC<VexilUpdateCardProps> = ({ config, status
       <div className="dh-settings-row" style={{ gap: 8, flexWrap: 'wrap' }}>
         <div style={{ flex: 1, minWidth: 160 }}>
           <strong style={{ fontSize: 12 }}>GitHub Repository</strong>
-          <div style={{ fontSize: 11, color: 'var(--dh-muted)' }}>owner/repo format</div>
+          <div style={{ fontSize: 11, color: 'var(--dh-muted)' }}>Public repository, owner/repo</div>
         </div>
         <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
           <input
@@ -147,50 +145,6 @@ export const VexilUpdateCard: React.FC<VexilUpdateCardProps> = ({ config, status
           >
             Save
           </button>
-        </div>
-      </div>
-
-      <div className="dh-settings-row" style={{ gap: 8, flexWrap: 'wrap' }}>
-        <div style={{ flex: 1, minWidth: 160 }}>
-          <strong style={{ fontSize: 12 }}>
-            GitHub PAT (for private repo){' '}
-            {cfg.hasGithubToken && <span className="dh-pill ok">Saved</span>}
-          </strong>
-          <div style={{ fontSize: 11, color: 'var(--dh-muted)' }}>
-            Stored locally with 0600 permissions (never echoed back). Fine-grained PAT with
-            Contents: Read-only (or classic <code>repo</code>).
-          </div>
-        </div>
-        <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
-          <input
-            type="password"
-            className="dh-input"
-            style={{ width: 200 }}
-            value={tokenInput}
-            onChange={(e) => setTokenInput(e.target.value)}
-            placeholder={cfg.hasGithubToken ? 'Enter new token to replace…' : 'github_pat_… / ghp_…'}
-          />
-          <button
-            type="button"
-            className="dh-btn dh-btn-primary"
-            disabled={!tokenInput.trim()}
-            onClick={() => {
-              saveConfig({ githubToken: tokenInput.trim() });
-              setTokenInput('');
-            }}
-          >
-            Save PAT
-          </button>
-          {cfg.hasGithubToken && (
-            <button
-              type="button"
-              className="dh-btn"
-              onClick={() => saveConfig({ githubToken: null })}
-              title="Remove saved GitHub token"
-            >
-              Clear
-            </button>
-          )}
         </div>
       </div>
 

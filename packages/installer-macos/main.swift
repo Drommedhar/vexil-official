@@ -7,6 +7,7 @@ struct CliOptions {
     var quiet = false
     var wait = false
     var force = false
+    var handoff = false
     var installService = true
     var installVsCode = true
     var createAppLauncher = true
@@ -29,6 +30,8 @@ struct CliOptions {
                 opts.quiet = true
             case "--wait":
                 opts.wait = true
+            case "--handoff":
+                opts.handoff = true
             case "--force":
                 opts.force = true
             case "--no-service":
@@ -70,6 +73,7 @@ func runCli(_ opts: CliOptions) -> Int32 {
         print("  --check              Inspect installed versions and active sessions without modifying anything")
         print("  --quiet              Run headless installation without GUI")
         print("  --wait               Wait until all running Vexil sessions are idle before updating")
+        print("  --handoff            Save running agents, update, and continue them afterwards")
         print("  --force              Force-stop running Vexil sessions and update immediately")
         print("  --no-service         Skip installing standalone Vexil service & menu bar tray")
         print("  --no-vscode          Skip installing VS Code extension")
@@ -109,7 +113,7 @@ func runCli(_ opts: CliOptions) -> Int32 {
         startOnLogin: opts.startOnLogin
     )
 
-    let strategy: BusyResolutionStrategy = opts.force ? .force : (opts.wait ? .waitUntilIdle : .abort)
+    let strategy: BusyResolutionStrategy = opts.handoff ? .hotHandoff : opts.force ? .force : (opts.wait ? .waitUntilIdle : .abort)
     let result = engine.execute(
         plan: plan,
         resolveBusy: { busySessions in
@@ -118,7 +122,7 @@ func runCli(_ opts: CliOptions) -> Int32 {
             for s in busySessions {
                 fputs("  - \(s.workspace): \(s.formatSummary())\n", stderr)
             }
-            fputs("Re-run with --wait to wait until idle, or --force to stop active runs immediately.\n", stderr)
+            fputs("Re-run with --handoff to update now and continue the agents afterwards, --wait to wait until idle, or --force to stop active runs immediately.\n", stderr)
             return .abort
         },
         log: { line in print(line) },
