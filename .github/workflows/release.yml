@@ -123,13 +123,13 @@ jobs:
             if [ -z "${!name}" ]; then missing="$missing $name"; fi
           done
           if [ -n "$missing" ]; then
-            if [ "$DRY_RUN" = true ]; then
-              echo "::warning::Apple signing secrets are missing ($missing ). This test build is neither signed nor notarized."
-              exit 0
+            if [ "$DRY_RUN" != true ]; then
+              echo "::error::Apple signing secrets are missing ($missing ). See 'Release a new version' in the README."
+              exit 1
             fi
-            echo "::error::Apple signing secrets are missing ($missing ). See 'Release a new version' in the README."
-            exit 1
+            echo "::warning::Apple signing secrets are missing ($missing ). This test build is not notarized."
           fi
+          if [ -z "$CERTIFICATE" ] || [ -z "$CERTIFICATE_PASSWORD" ]; then exit 0; fi
           keychain="$RUNNER_TEMP/signing.keychain-db"
           password=$(openssl rand -hex 24)
           base64 -D <<<"$CERTIFICATE" > "$RUNNER_TEMP/certificate.p12"
@@ -142,6 +142,7 @@ jobs:
           security list-keychains -d user -s "$keychain" login.keychain-db
           security find-identity -v -p codesigning "$keychain" | grep -q 'Developer ID Application' ||
             { echo "::error::The certificate is not a Developer ID Application certificate."; exit 1; }
+          if [ -n "$missing" ]; then exit 0; fi
           base64 -D <<<"$API_KEY_BASE64" > "$RUNNER_TEMP/AuthKey.p8"
           {
             echo "APPLE_API_KEY=$RUNNER_TEMP/AuthKey.p8"

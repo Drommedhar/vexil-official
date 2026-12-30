@@ -143,7 +143,7 @@ gh run watch "$(gh run list --workflow release.yml --limit 1 --json databaseId -
 
 Only people with write access to the repository can start it. It uses the token GitHub gives each run, so no personal access token is needed.
 
-Mac builds are signed and notarized by Apple. This needs these repository secrets, the same ones Novalist uses. Without them, only a `dry_run` works, and its Mac build is unsigned.
+Mac builds are signed and notarized by Apple. This needs these repository secrets, the same ones Novalist uses. Without them, only a `dry_run` works.
 
 | Secret | Content |
 | --- | --- |
