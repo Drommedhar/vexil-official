@@ -9,7 +9,7 @@ See [workspace helper controls and protocol](packages/extension/HELPER.md) for s
 Get the installer from the [latest release](https://github.com/Drommedhar/vexil-official/releases/latest):
 
 - **Windows:** `VexilSetup-<version>.exe`
-- **macOS:** `VexilSetup-macos-<version>.dmg`
+- **macOS:** `VexilSetup-macos-<version>.dmg`. If macOS blocks the installer, allow it once under **System Settings → Privacy & Security**.
 
 Node.js 20 or later must be installed. The VS Code and Visual Studio extensions are also available as separate `.vsix` files. `SHA256SUMS.txt` holds the checksums of all files.
 
@@ -143,7 +143,7 @@ gh run watch "$(gh run list --workflow release.yml --limit 1 --json databaseId -
 
 Only people with write access to the repository can start it. It uses the token GitHub gives each run, so no personal access token is needed.
 
-Mac builds are signed and notarized by Apple. This needs these repository secrets, the same ones Novalist uses. Without them, only a `dry_run` works.
+Mac builds are signed with a Developer ID certificate. This needs the first two of these repository secrets. With the other three, Apple also notarizes the build, so macOS opens it without asking. The names are the same as in Novalist.
 
 | Secret | Content |
 | --- | --- |
