@@ -40,7 +40,7 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
-  await fs.rm(tmp, { recursive: true, force: true });
+  await fs.rm(tmp, { recursive: true, force: true, maxRetries: 10 });
 });
 
 /** JSON round trip, as over the encrypted channel. */
@@ -63,6 +63,19 @@ describe('HostFolder', () => {
     folder.allowWrites(['']);
     await expect(folder.handle({ op: 'symlink', path: 'evil', to: '../secret.txt' })).rejects.toMatchObject({ code: 'EACCES' });
     await expect(folder.handle({ op: 'create', path: 'up/new.txt' })).rejects.toThrow();
+    await fs.symlink(path.join(tmp, 'planted.txt'), path.join(root, 'dangling'));
+    for (const req of [
+      { op: 'write', path: 'link', data: 'eA==' },
+      { op: 'write', path: 'link', data: 'eA==', follow: true },
+      { op: 'create', path: 'link', size: 0 },
+      { op: 'create', path: 'dangling' },
+      { op: 'create', path: 'dangling', follow: true },
+    ]) {
+      await expect(folder.handle(req), JSON.stringify(req)).rejects.toThrow();
+    }
+    await folder.handle({ op: 'setattr', path: 'link', size: 0 });
+    expect(await fs.readFile(path.join(tmp, 'secret.txt'), 'utf8')).toBe('secret');
+    await expect(fs.stat(path.join(tmp, 'planted.txt'))).rejects.toMatchObject({ code: 'ENOENT' });
     await folder.handle({ op: 'symlink', path: 'ok', to: 'src/a.txt' });
   });
 
@@ -193,6 +206,7 @@ describe('subagents on another PC', () => {
     await fs.writeFile(path.join(root, 'run.sh'), '#!/bin/sh\necho ran\n', { mode: 0o755 });
     await fs.writeFile(path.join(root, '.gitignore'), '.vexil/\n');
     git('init', '-q');
+    git('config', 'core.autocrlf', 'false');
     git('add', '.');
     git('commit', '-qm', 'init');
 

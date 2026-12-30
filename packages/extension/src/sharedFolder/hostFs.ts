@@ -68,6 +68,33 @@ function toAttr(st: Stats): ShareAttr {
 }
 
 /**
+ * Opens a file but never through a symlink in its last path component. Windows has no O_NOFOLLOW, so
+ * there the path is checked before opening, and again afterwards in case it was swapped meanwhile.
+ */
+async function openNoFollow(target: string, flags: number, mode?: number): Promise<fs.FileHandle> {
+  if (constants.O_NOFOLLOW !== undefined) return fs.open(target, flags | constants.O_NOFOLLOW, mode);
+  const refuseLink = (st: { isSymbolicLink(): boolean } | undefined) => {
+    if (st?.isSymbolicLink()) throw shareError('ELOOP', 'Symlinks are not followed');
+  };
+  refuseLink(
+    await fs.lstat(target).catch((err: NodeJS.ErrnoException) => {
+      if (err.code === 'ENOENT') return undefined;
+      throw err;
+    }),
+  );
+  const file = await fs.open(target, flags, mode);
+  try {
+    const [named, opened] = await Promise.all([fs.lstat(target, { bigint: true }), file.stat({ bigint: true })]);
+    refuseLink(named);
+    if (named.ino !== opened.ino) throw shareError('EACCES', 'File was replaced while opening');
+    return file;
+  } catch (err) {
+    await file.close();
+    throw err;
+  }
+}
+
+/**
  * Serves one folder of this PC to a paired worker PC.
  *
  * Every path is resolved through the real filesystem and must stay inside the folder, and writes are
@@ -102,9 +129,9 @@ export class HostFolder {
         return fs.readlink(await this.resolve(req.path));
       case 'read': {
         const length = Math.min(Math.max(0, req.length ?? 0), SHARE_CHUNK_BYTES);
-        const file = await fs.open(
+        const file = await openNoFollow(
           await this.resolve(req.path, req.follow),
-          constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0),
+          constants.O_RDONLY | (constants.O_NONBLOCK ?? 0),
         );
         try {
           const buf = Buffer.allocUnsafe(length);
@@ -130,12 +157,9 @@ export class HostFolder {
       }
       case 'create': {
         const target = await this.resolveWritable(req.path, req.follow);
-        const file = await fs.open(
+        const file = await openNoFollow(
           target,
-          constants.O_RDWR |
-            constants.O_CREAT |
-            (constants.O_NOFOLLOW ?? 0) |
-            (req.exclusive ? constants.O_EXCL : 0),
+          constants.O_RDWR | constants.O_CREAT | (req.exclusive ? constants.O_EXCL : 0),
           req.mode ?? 0o644,
         );
         try {
@@ -214,9 +238,9 @@ export class HostFolder {
    * may create a read-only file and write through the handle it already holds, like git does.
    */
   private async openForWrite(target: string): Promise<fs.FileHandle> {
-    const flags = constants.O_WRONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0);
+    const flags = constants.O_WRONLY | (constants.O_NONBLOCK ?? 0);
     try {
-      return await fs.open(target, flags);
+      return await openNoFollow(target, flags);
     } catch (err) {
       if (!['EACCES', 'EPERM'].includes((err as NodeJS.ErrnoException).code ?? '')) throw err;
     }
@@ -225,7 +249,7 @@ export class HostFolder {
       if (!st.isFile()) throw shareError('EACCES');
       await fs.chmod(target, st.mode | 0o200);
       try {
-        return await fs.open(target, flags);
+        return await openNoFollow(target, flags);
       } finally {
         await fs.chmod(target, st.mode);
       }

@@ -41,6 +41,16 @@ try {
         if (-not $SkipTests) {
             pnpm test -- --maxWorkers=2
         }
+        # build-installer.ps1 -SkipNodeBuild reuses existing packages, so drop any from an earlier build.
+        @(
+            "VexilSetup-$cleanVersion.exe",
+            "vexil-harness-$cleanVersion.vsix",
+            "vexil-helper-win-$cleanVersion.zip",
+            "Vexil.VisualStudio.2026-$cleanVersion.vsix",
+            "Vexil.VisualStudio.2022-$cleanVersion.vsix"
+        ) | ForEach-Object { Join-Path $outDir $_ } |
+            Where-Object { Test-Path -LiteralPath $_ } |
+            Remove-Item -Force
         & (Join-Path $PSScriptRoot 'build-installer.ps1') -Version $cleanVersion -SkipNodeBuild
     }
 
