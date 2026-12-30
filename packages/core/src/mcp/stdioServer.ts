@@ -88,6 +88,19 @@ const ORCHESTRATION_TOOLS = [
             },
           },
         },
+        sharedFolders: {
+          type: 'array',
+          description:
+            'Folders outside the project that the subagent needs. On another PC, Vexil mounts them there next to the shared project and tells the subagent where. Share the narrowest folder that works; use read-write only if files there must change.',
+          items: {
+            type: 'object',
+            required: ['path'],
+            properties: {
+              path: { type: 'string', description: 'Folder on this PC' },
+              access: { type: 'string', enum: ['read-only', 'read-write'], default: 'read-only' },
+            },
+          },
+        },
         todos: {
           type: 'array',
           description: 'Optional initial checklist of concrete steps for the subagent to work through and update live in the UI',
@@ -149,6 +162,19 @@ const ORCHESTRATION_TOOLS = [
           type: 'string',
           enum: ['default', 'none', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
           description: 'Optional new thinking effort on resume',
+        },
+        sharedFolders: {
+          type: 'array',
+          description:
+            'More folders outside the project to give this subagent, also while it runs. Also raises a folder to read-write or lowers it to read-only.',
+          items: {
+            type: 'object',
+            required: ['path'],
+            properties: {
+              path: { type: 'string', description: 'Folder on this PC' },
+              access: { type: 'string', enum: ['read-only', 'read-write'], default: 'read-only' },
+            },
+          },
         },
         attachments: {
           type: 'array',

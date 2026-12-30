@@ -45,3 +45,17 @@ When `vexil.network.enabled` is true (default), the service binds a multiplexed 
 2. First-time pairing uses an ephemeral X25519 key exchange plus an HMAC-SHA256 proof of the host's 8-character pairing code (rate-limited per IP). The host issues a dedicated 256-bit `clientKey` encrypted with the ECDH-derived AES-256-GCM key and stores the client record in `<storageDir>/network/clients.json` (mode `0600`).
 3. Authenticated connections perform HMAC-SHA256 mutual challenge-response (`vexil/2/client/` and `vexil/2/server/`) and upgrade all subsequent frames to directional AES-256-GCM encryption derived via HKDF-SHA256.
 4. All agent processes, MCP tools, git worktrees, `@` workspace file searches, pasted image uploads, and shared memory operations execute on the remote host machine — the connecting IDE does not need local access to the remote workspace.
+
+### Subagents on other PCs
+
+The coordinator opens one connection per remote subagent and, unless sharing is off for that PC, a second one to the same gateway port for the shared folder.
+
+- **Limits:** a remote subagent never uses a local slot. The worker PC reports its limit and enforces it when a subagent starts. The limit is the highest **Max concurrent subagents** among its open workspaces, or the most recently saved one if none is open. Its own subagents count too.
+- **Shared folder:** the worker's helper hands the second connection to a separate process (`helper.js --share-server`), which mounts the coordinator's project folder below `<storageDir>/shares` on macOS (loopback NFS) or on a free drive letter on Windows 11 24H2 or later (loopback SMB with a random password per mount). Neither needs admin rights. No additional port is opened on the network, and all file traffic uses the encrypted connection. The folder is unmounted when the subagent finishes or either side disconnects, and mounted again if the subagent gets a follow-up.
+- **Access:** the share covers the workspace's git repository, or the workspace folder outside git. This includes ignored files such as `.env`. Paths and links that leave it are refused. Read-only subagents get a read-only mount. Worktree subagents can write only to their worktree and git data. Git hooks and git configuration can never be changed remotely.
+- **Fallback:** if mounting fails, the subagent uses the worker's own copy of the same project (same git remote or folder name, or the configured path) and says so. Without such a copy, or if the orchestrator asked for folders outside the project, the start fails.
+- **Folders outside the project:** the orchestrator can share more folders with `sharedFolders` in `spawn_subagent`, or in `update_subagent` while the subagent runs. They appear next to the project in the same mount. Each is read-only unless requested as read-write. Read-only subagents never get write access, and folders that overlap the project can only be shared read-only. The home folder as a whole, and anything above it, is refused. There is no extra prompt to the user; the subagent view lists the folders. If sharing is off for a PC, these requests are refused too.
+- **File sizes:** there is no size limit. The mounts use 64-bit sizes, and attachments and patches above 4 MB are sent in 1 MB steps.
+- **Peers and memory:** peer messages, and memory tools in a shared folder, are answered by the coordinator, so all its subagents see each other wherever they run.
+
+Older Windows versions and Linux workers cannot mount folders and use the fallback.

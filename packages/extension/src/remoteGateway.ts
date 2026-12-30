@@ -1,6 +1,8 @@
+import fs from 'node:fs/promises';
 import { randomBytes } from 'node:crypto';
 import net, { type Server, type Socket } from 'node:net';
 import os from 'node:os';
+import path from 'node:path';
 import type {
   ClusterNodeProviderSummary,
   EffortLevel,
@@ -33,11 +35,22 @@ import {
   generateEphemeralX25519,
   timingSafeHexEqual,
 } from './remoteCrypto.js';
+import { SHARE_CHUNK_BYTES } from './sharedFolder/hostFs.js';
+import { launchShareServer } from './sharedFolder/shareServer.js';
 import type { HelperEvent } from './transport.js';
 
 export interface RemoteWorkspaceSubscription {
   setSubscribed: (enabled: boolean) => void;
   detach: () => void;
+}
+
+export interface WorkerSpawnOptions {
+  /** Mounted folder of the coordinator PC to work in, instead of this workspace. */
+  sharedCwd?: string;
+  /** Where the coordinator's folders are mounted; more may appear there while the run works. */
+  sharedRoot?: string;
+  /** Sends a tool call of the run to the coordinator; missing when it runs an older version. */
+  callCoordinatorTool?: (tool: string, args: Record<string, unknown>) => Promise<unknown>;
 }
 
 export interface RemoteWorkspaceClusterApi {
@@ -51,6 +64,7 @@ export interface RemoteWorkspaceClusterApi {
     req: SpawnSubagentRequest,
     inlineAttachments: InlineClusterAttachment[] | undefined,
     onEvent: (event: Record<string, unknown>) => void,
+    options?: WorkerSpawnOptions,
   ) => Promise<{ run: SubagentRun; detach: () => void }>;
   updateWorkerSubagent: (params: {
     remoteRunId: string;
@@ -95,11 +109,16 @@ export interface RemoteGatewayDelegate {
     workspaceRoot?: string;
     workspaceName?: string;
     gitRemoteUrl?: string;
+    /** The run brings its own shared folder, so use the neutral scratch session. */
+    scratch?: boolean;
   }) => Promise<RemoteWorkspaceHandle>;
   getClusterCapabilities?: () => Promise<{
     providers: ClusterNodeProviderSummary[];
     activeSubagents: number;
+    maxConcurrentSubagents?: number;
   }>;
+  /** Script that runs `runShareServer` when started with `SHARE_SERVER_ARG`. */
+  shareServerScript?: string;
   discoveryPort?: number;
   multicastAddr?: string;
 }
@@ -112,7 +131,25 @@ interface AuthenticatedConnection {
   serviceSubscribed: boolean;
   attachedWorkspace?: RemoteWorkspaceHandle;
   workspaceSub?: RemoteWorkspaceSubscription;
-  clusterRunDetachers: Map<string, { workspace: RemoteWorkspaceHandle; detach: () => void }>;
+  clusterRunDetachers: Map<
+    string,
+    { workspace: RemoteWorkspaceHandle; detach: () => void; shareId?: string }
+  >;
+  /** Tool calls waiting for the coordinator's answer. */
+  pendingToolCalls: Map<string, { resolve: (value: unknown) => void; reject: (err: Error) => void }>;
+  /** Attachments being received in steps, by upload id. */
+  uploads: Map<string, string>;
+  /** Files of patch bundles that the coordinator may fetch in steps. */
+  exports: Map<string, string>;
+  /** Removed when the connection ends. */
+  tempPaths: string[];
+}
+
+interface ActiveShare {
+  clientId: string;
+  path?: string;
+  stop: () => void;
+  exited: Promise<void>;
 }
 
 const PAIR_WINDOW_MS = 5 * 60_000;
@@ -127,9 +164,12 @@ export class RemoteGateway {
   private readonly connections = new Set<AuthenticatedConnection>();
   private readonly pairFailures = new Map<string, number[]>();
   private closed = false;
+  private readonly shares = new Map<string, ActiveShare>();
+  /** Runs being started, which the sessions do not count yet. */
+  private startingRuns = 0;
 
   constructor(
-    storageDir: string,
+    private readonly storageDir: string,
     private readonly delegate: RemoteGatewayDelegate,
     private readonly initialDefaults?: { enabled?: boolean; port?: number },
   ) {
@@ -282,6 +322,8 @@ export class RemoteGateway {
   }
 
   private async stopListener(): Promise<void> {
+    const shares = [...this.shares.values()];
+    for (const share of shares) share.stop();
     this.announcer?.close();
     this.announcer = undefined;
     for (const conn of this.connections) {
@@ -289,17 +331,18 @@ export class RemoteGateway {
       conn.socket.destroy();
     }
     this.connections.clear();
+    await Promise.race([
+      Promise.all(shares.map((s) => s.exited)),
+      new Promise((resolve) => setTimeout(resolve, 5000).unref()),
+    ]);
     const server = this.server;
     this.server = undefined;
     this.boundPort = 0;
     if (server) {
-      await new Promise<void>((resolve) => {
-        try {
-          server.close(() => resolve());
-        } catch {
-          resolve();
-        }
-      });
+      // This stops listening at once and all connections are already destroyed. Node never reports
+      // completion after a socket was handed to a share process, so do not wait for it.
+      server.close();
+      await new Promise((resolve) => setImmediate(resolve));
     }
   }
 
@@ -350,9 +393,16 @@ export class RemoteGateway {
     socket.on('close', () => {
       if (authedConn) {
         authedConn.workspaceSub?.detach();
-        for (const entry of authedConn.clusterRunDetachers.values()) {
+        for (const [runId, entry] of authedConn.clusterRunDetachers) {
           entry.detach();
+          // Its files live on the PC that just disconnected, so the run cannot go on.
+          if (entry.shareId) this.stopSharedRun(entry.workspace, runId);
         }
+        for (const call of authedConn.pendingToolCalls.values()) {
+          call.reject(new Error('Lost connection to the coordinator PC'));
+        }
+        authedConn.pendingToolCalls.clear();
+        for (const temp of authedConn.tempPaths) void fs.rm(temp, { recursive: true, force: true }).catch(() => {});
         authedConn.clusterRunDetachers.clear();
         this.connections.delete(authedConn);
       }
@@ -504,6 +554,10 @@ export class RemoteGateway {
         clientName: record.clientName,
         serviceSubscribed: false,
         clusterRunDetachers: new Map(),
+        pendingToolCalls: new Map(),
+        uploads: new Map(),
+        exports: new Map(),
+        tempPaths: [],
       };
       onAuthed(conn);
       return;
@@ -663,7 +717,53 @@ export class RemoteGateway {
             workspaces,
             providers: caps.providers,
             activeSubagents: caps.activeSubagents,
+            maxConcurrentSubagents: caps.maxConcurrentSubagents,
           });
+          return;
+        }
+
+        case 'cluster_open_share': {
+          await this.openShare(conn, msg);
+          return;
+        }
+
+        case 'cluster_upload_chunk': {
+          const id = String(msg.uploadId ?? '');
+          if (!/^[0-9a-f]{16}$/.test(id)) throw new Error('Invalid upload id.');
+          let file = conn.uploads.get(id);
+          if (!file) {
+            const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'vexil-upload-'));
+            conn.tempPaths.push(dir);
+            file = path.join(dir, 'data');
+            conn.uploads.set(id, file);
+          }
+          await fs.appendFile(file, Buffer.from(String(msg.data ?? ''), 'base64'), { mode: 0o600 });
+          conn.channel.send({ type: 'cluster_upload_ok', reqId });
+          return;
+        }
+
+        case 'cluster_read_export': {
+          const file = conn.exports.get(String(msg.id ?? ''));
+          if (!file) throw new Error('Unknown patch file.');
+          const handle = await fs.open(file, 'r');
+          try {
+            const buf = Buffer.allocUnsafe(SHARE_CHUNK_BYTES);
+            const { bytesRead } = await handle.read(buf, 0, buf.length, Number(msg.offset) || 0);
+            conn.channel.send({
+              type: 'cluster_export_data', reqId, data: buf.subarray(0, bytesRead).toString('base64'),
+            });
+          } finally {
+            await handle.close();
+          }
+          return;
+        }
+
+        case 'agent_tool_result': {
+          const pending = reqId ? conn.pendingToolCalls.get(reqId) : undefined;
+          if (!pending) return;
+          conn.pendingToolCalls.delete(reqId!);
+          if (typeof msg.error === 'string') pending.reject(new Error(msg.error));
+          else pending.resolve(msg.result);
           return;
         }
 
@@ -676,37 +776,63 @@ export class RemoteGateway {
           if (!reqObj || typeof reqObj !== 'object') {
             throw new Error('Missing subagent request payload.');
           }
-          const wsHandle = await this.delegate.resolveClusterWorkspace({
-            workspaceRoot: typeof msg.workspaceRoot === 'string' ? msg.workspaceRoot : undefined,
-            workspaceName: typeof msg.workspaceName === 'string' ? msg.workspaceName : undefined,
-            gitRemoteUrl: typeof msg.gitRemoteUrl === 'string' ? msg.gitRemoteUrl : undefined,
-          });
-          if (!wsHandle.cluster) {
-            throw new Error('Workspace does not expose cluster execution API.');
+          const { shareId, sharedCwd, sharedRoot } = this.resolveShare(conn, msg.share);
+
+          // This PC's own limit always wins, whatever the coordinator believes.
+          const caps = await this.delegate.getClusterCapabilities?.();
+          const limit = caps?.maxConcurrentSubagents;
+          if (caps && limit !== undefined && caps.activeSubagents + this.startingRuns >= limit) {
+            throw new Error(`${os.hostname()} already runs its maximum of ${limit} concurrent subagents.`);
           }
-          const inlineAttachments = Array.isArray(msg.inlineAttachments)
-            ? (msg.inlineAttachments as InlineClusterAttachment[])
-            : undefined;
-          const { run, detach } = await wsHandle.cluster.spawnWorkerSubagent(
-            reqObj,
-            inlineAttachments,
-            (ev) => {
-              conn.channel.send({
-                type: 'cluster_run_event',
-                localRunId,
-                remoteRunId: run.id,
-                ...ev,
-              });
-            },
-          );
-          conn.clusterRunDetachers.set(run.id, { workspace: wsHandle, detach });
-          conn.channel.send({
-            type: 'cluster_spawned',
-            reqId,
-            remoteRunId: run.id,
-            workspaceRoot: wsHandle.workspaceRoot,
-            run,
-          });
+          this.startingRuns++;
+          try {
+            const wsHandle = await this.delegate.resolveClusterWorkspace({
+              workspaceRoot: typeof msg.workspaceRoot === 'string' ? msg.workspaceRoot : undefined,
+              workspaceName: typeof msg.workspaceName === 'string' ? msg.workspaceName : undefined,
+              gitRemoteUrl: typeof msg.gitRemoteUrl === 'string' ? msg.gitRemoteUrl : undefined,
+              scratch: sharedCwd !== undefined,
+            });
+            if (!wsHandle.cluster) {
+              throw new Error('Workspace does not expose cluster execution API.');
+            }
+            const inlineAttachments = this.receivedAttachments(conn, msg.inlineAttachments);
+            const { run, detach } = await wsHandle.cluster.spawnWorkerSubagent(
+              reqObj,
+              inlineAttachments,
+              (ev) => {
+                conn.channel.send({
+                  type: 'cluster_run_event',
+                  localRunId,
+                  remoteRunId: run.id,
+                  ...ev,
+                });
+              },
+              {
+                sharedCwd,
+                sharedRoot,
+                callCoordinatorTool:
+                  msg.toolRelay === true
+                    ? (tool, args) => this.callCoordinatorTool(conn, tool, args)
+                    : undefined,
+              },
+            );
+            conn.clusterRunDetachers.set(run.id, { workspace: wsHandle, detach, shareId });
+            const shareLost = shareId !== undefined && !this.shares.has(shareId);
+            if (conn.socket.destroyed || shareLost) {
+              if (shareId) this.stopSharedRun(wsHandle, run.id);
+              if (shareLost) throw new Error('The shared folder was disconnected.');
+              return;
+            }
+            conn.channel.send({
+              type: 'cluster_spawned',
+              reqId,
+              remoteRunId: run.id,
+              workspaceRoot: wsHandle.workspaceRoot,
+              run,
+            });
+          } finally {
+            this.startingRuns--;
+          }
           return;
         }
 
@@ -721,9 +847,7 @@ export class RemoteGateway {
             newProvider: msg.newProvider as ProviderId | undefined,
             newModel: typeof msg.newModel === 'string' ? msg.newModel : undefined,
             newEffort: msg.newEffort as EffortLevel | undefined,
-            inlineAttachments: Array.isArray(msg.inlineAttachments)
-              ? (msg.inlineAttachments as InlineClusterAttachment[])
-              : undefined,
+            inlineAttachments: this.receivedAttachments(conn, msg.inlineAttachments),
           });
           conn.channel.send({ type: 'cluster_updated', reqId, status });
           return;
@@ -778,7 +902,23 @@ export class RemoteGateway {
           const wsHandle = this.findClusterWorkspaceForRun(conn, remoteRunId, msg.workspaceRoot);
           if (!wsHandle?.cluster) throw new Error(`Remote subagent ${remoteRunId} not found.`);
           const bundle = await wsHandle.cluster.exportWorkerPatchBundle(remoteRunId);
-          conn.channel.send({ type: 'cluster_patch_bundle', reqId, bundle });
+          if (bundle.tempDir) conn.tempPaths.push(bundle.tempDir);
+          const offer = (file: string) => {
+            const id = randomBytes(8).toString('hex');
+            conn.exports.set(id, file);
+            return id;
+          };
+          conn.channel.send({
+            type: 'cluster_patch_bundle',
+            reqId,
+            bundle: {
+              diff: bundle.diff,
+              diffExport: bundle.diffFile && offer(bundle.diffFile),
+              changedFiles: bundle.changedFiles,
+              untrackedFiles: bundle.untrackedFiles.map(({ sourcePath, ...file }) =>
+                sourcePath ? { ...file, exportId: offer(sourcePath) } : file),
+            },
+          });
           return;
         }
 
@@ -810,6 +950,96 @@ export class RemoteGateway {
         error: err instanceof Error ? err.message : String(err),
       });
     }
+  }
+
+  private async openShare(conn: AuthenticatedConnection, msg: Record<string, unknown>): Promise<void> {
+    const script = this.delegate.shareServerScript;
+    if (!script) throw new Error('This Vexil host does not support shared folders.');
+    const id = typeof msg.shareId === 'string' ? msg.shareId : '';
+    if (!/^[a-z0-9]{8,64}$/.test(id)) throw new Error('Invalid shared folder id.');
+
+    const previous = this.shares.get(id);
+    if (previous) {
+      if (previous.clientId !== conn.clientId) throw new Error('Shared folder id is already in use.');
+      previous.stop();
+      await previous.exited;
+    }
+    if (conn.socket.destroyed || this.shares.has(id)) return;
+
+    let exited!: () => void;
+    const share: ActiveShare = {
+      clientId: conn.clientId,
+      stop: () => {},
+      exited: new Promise((resolve) => { exited = resolve; }),
+    };
+    this.shares.set(id, share);
+    this.connections.delete(conn);
+    share.stop = launchShareServer(
+      script,
+      conn.socket,
+      conn.channel.detach(),
+      {
+        id,
+        storageDir: this.storageDir,
+        readOnly: msg.readOnly !== false,
+        previousPath: typeof msg.previousPath === 'string' ? msg.previousPath : undefined,
+      },
+      (mountPath) => { share.path = mountPath; },
+      () => {
+        this.shares.delete(id);
+        exited();
+        for (const other of this.connections) {
+          for (const [runId, entry] of other.clusterRunDetachers) {
+            if (entry.shareId === id) this.stopSharedRun(entry.workspace, runId);
+          }
+        }
+      },
+    ).stop;
+  }
+
+  private receivedAttachments(conn: AuthenticatedConnection, raw: unknown): InlineClusterAttachment[] | undefined {
+    if (!Array.isArray(raw)) return undefined;
+    return (raw as InlineClusterAttachment[]).map((item) => {
+      const { uploadId } = item;
+      const uploadedPath = uploadId ? conn.uploads.get(uploadId) : undefined;
+      if (uploadId && !uploadedPath) throw new Error(`Attachment ${item.name} did not arrive.`);
+      // Set here only: a path sent by the other PC must never be used.
+      return { ...item, uploadedPath };
+    });
+  }
+
+  private resolveShare(
+    conn: AuthenticatedConnection,
+    raw: unknown,
+  ): { shareId?: string; sharedCwd?: string; sharedRoot?: string } {
+    if (!raw || typeof raw !== 'object') return {};
+    const { id, cwd } = raw as { id?: unknown; cwd?: unknown };
+    const share = typeof id === 'string' ? this.shares.get(id) : undefined;
+    if (!share?.path || share.clientId !== conn.clientId) throw new Error('The shared folder is not mounted.');
+    const found = { shareId: id as string, sharedRoot: share.path };
+    if (typeof cwd !== 'string') return found; // Only extra folders; the run works in this PC's own copy.
+    const parts = cwd.split('/').filter(Boolean);
+    if (parts.includes('..')) throw new Error('Invalid shared working directory.');
+    return { ...found, sharedCwd: path.join(share.path, ...parts) };
+  }
+
+  private stopSharedRun(workspace: RemoteWorkspaceHandle, runId: string): void {
+    void workspace.cluster?.cancelWorkerSubagent(runId).catch((err) => {
+      console.warn('[vexil-remote] Could not stop subagent after losing its shared folder:', err);
+    });
+  }
+
+  private callCoordinatorTool(
+    conn: AuthenticatedConnection,
+    tool: string,
+    args: Record<string, unknown>,
+  ): Promise<unknown> {
+    if (conn.socket.destroyed) return Promise.reject(new Error('Lost connection to the coordinator PC'));
+    const reqId = randomBytes(8).toString('hex');
+    return new Promise((resolve, reject) => {
+      conn.pendingToolCalls.set(reqId, { resolve, reject });
+      conn.channel.send({ type: 'agent_tool_call', reqId, tool, args });
+    });
   }
 
   private findClusterWorkspaceForRun(

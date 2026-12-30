@@ -1,4 +1,6 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
 import {
   createToolDisplayOptions,
@@ -21,6 +23,7 @@ import {
   type PendingUserQuestion,
   type PermissionMode,
   type ProviderId,
+  type SharedFolderGrant,
   type SpawnSubagentRequest,
   type SubagentPreset,
   type SubagentRun,
@@ -34,7 +37,7 @@ import type { LiveRunHandle, ProviderAdapter, ProviderDiscoveryResult, StreamedR
 import { sessionOwner } from '../providers/accounts.js';
 import type { QuotaAggregator } from '../quota/quotaAggregator.js';
 import {
-  activeWorkers,
+  localActiveWorkers,
   formatPolicyForPrompt,
   formatPolicyStatusForPrompt,
   policyFingerprint,
@@ -46,7 +49,7 @@ import {
   pickFallbackModel,
 } from './usageCapRecovery.js';
 import type { WorktreeManager } from './worktreeManager.js';
-import type { ClusterExecutor, RemoteClusterRunHandle } from './clusterTypes.js';
+import type { ClusterExecutor, RemoteClusterRunHandle, SharedFolderPlan } from './clusterTypes.js';
 
 export interface McpBridgeConnectionInfo {
   scriptPath: string;
@@ -69,6 +72,8 @@ export interface SubagentManagerOptions {
   worktreeManager: WorktreeManager;
   defaultCwd: string;
   clusterExecutor?: ClusterExecutor;
+  /** Answers a tool call made by a subagent that this coordinator runs on another PC. */
+  callToolForRemoteAgent?: (tool: string, args: Record<string, unknown>, runId: string) => Promise<unknown>;
   getMcpBridgeInfo?: () => McpBridgeConnectionInfo | undefined;
   getPolicy?: () => OrchestratorPolicy;
   getPresets?: () => SubagentPreset[];
@@ -81,6 +86,12 @@ export interface SubagentManagerOptions {
   onSubagentQuotaBlocked?: (info: { provider: ProviderId; model: string; reason: string }) => void;
   onNotice?: (message: string) => void;
   quotaPollIntervalMs?: number;
+}
+
+/** Sends selected tools of a run hosted for another PC back to the coordinator that started it. */
+export interface ToolRelay {
+  tools: ReadonlySet<string>;
+  call: (tool: string, args: Record<string, unknown>) => Promise<unknown>;
 }
 
 interface PendingApprovalEntry {
@@ -138,7 +149,10 @@ export class SubagentManager {
   private readonly runs = new Map<string, SubagentRun>();
   private readonly handles = new Map<string, LiveRunHandle>();
   private readonly remoteHandles = new Map<string, RemoteClusterRunHandle>();
+  private readonly toolRelays = new Map<string, ToolRelay>();
+  private readonly extraDirs = new Map<string, string[]>();
   private readonly completionPromises = new Map<string, Promise<SubagentRun>>();
+  private readonly remoteCompletions = new Map<string, (run: SubagentRun) => void>();
   private readonly pendingApprovals = new Map<string, PendingApprovalEntry>();
   private readonly pendingUserQuestions = new Map<string, PendingUserQuestionEntry>();
   private readonly pendingSubagentQuestions = new Map<string, PendingSubagentQuestionEntry>();
@@ -181,13 +195,62 @@ export class SubagentManager {
     return this.options.clusterExecutor?.listNodes() ?? [];
   }
 
+  getToolRelay(runId: string): ToolRelay | undefined {
+    return this.toolRelays.get(runId);
+  }
+
+  /** Folders outside the working directory that the run may use, here or mounted from another PC. */
+  private grantedDirs(run: SubagentRun): string[] {
+    return [
+      ...(this.extraDirs.get(run.id) ?? []),
+      ...(run.hostId ? [] : (run.sharedFolders ?? []).map((f) => f.path)),
+    ];
+  }
+
+  /** Checks folders the orchestrator wants to share and resolves them to real paths. */
+  private async resolveSharedFolders(
+    grants: readonly SharedFolderGrant[] | undefined,
+    permissionMode: PermissionMode,
+  ): Promise<SharedFolderGrant[] | undefined> {
+    if (!grants?.length) return undefined;
+    const home = await fs.realpath(os.homedir());
+    const workspace = await fs.realpath(this.options.defaultCwd);
+    const repo = await this.options.worktreeManager.isGitRepo(workspace);
+    const project = repo ? await fs.realpath(repo) : workspace;
+    const out: SharedFolderGrant[] = [];
+    for (const { path: raw, access } of grants) {
+      const wanted = path.resolve(workspace, raw.replace(/^~(?=$|[\\/])/, os.homedir()));
+      const folder = await fs.realpath(wanted).catch(() => undefined);
+      if (!folder || !(await fs.stat(folder)).isDirectory()) {
+        throw new Error(`Shared folder ${raw} is not an existing folder on this PC.`);
+      }
+      if (isPathInside(folder, home)) {
+        throw new Error(`Shared folder ${raw} contains the whole home folder. Share the specific folder that is needed.`);
+      }
+      if (access === 'read-write') {
+        if (permissionMode === 'read-only') {
+          throw new Error(`Shared folder ${raw} cannot be read-write for a read-only subagent.`);
+        }
+        if (isPathInside(folder, project) || isPathInside(project, folder)) {
+          throw new Error(`Shared folder ${raw} overlaps the project, which has its own write rules. Share it read-only.`);
+        }
+      }
+      out.push({ path: folder, access });
+    }
+    return out;
+  }
+
+  setToolRelay(runId: string, relay: ToolRelay): void {
+    this.toolRelays.set(runId, relay);
+  }
+
   getRemoteHandle(runId: string): RemoteClusterRunHandle | undefined {
     return this.remoteHandles.get(runId);
   }
 
   async getWorktreeDiffForRun(runId: string): Promise<{ diff: string; isRemote: boolean; hostname?: string }> {
     const remote = this.remoteHandles.get(runId);
-    if (remote) {
+    if (remote && !remote.sharedFolder) {
       const diff = await remote.getDiff();
       return { diff, isRemote: true, hostname: remote.hostname };
     }
@@ -204,14 +267,18 @@ export class SubagentManager {
     destination: 'local' | 'remote' = 'local',
   ): Promise<{ appliedFiles: string[]; destination: 'local' | 'remote'; hostname?: string }> {
     const remote = this.remoteHandles.get(runId);
-    if (remote) {
+    if (remote && !remote.sharedFolder) {
       if (destination === 'remote') {
         const res = await remote.applyOnRemote();
         return { appliedFiles: res.appliedFiles, destination: 'remote', hostname: remote.hostname };
       }
       const bundle = await remote.exportPatchBundle();
-      const res = await this.options.worktreeManager.applyPatchBundle(this.options.defaultCwd, bundle);
-      return { appliedFiles: res.appliedFiles, destination: 'local', hostname: remote.hostname };
+      try {
+        const res = await this.options.worktreeManager.applyPatchBundle(this.options.defaultCwd, bundle);
+        return { appliedFiles: res.appliedFiles, destination: 'local', hostname: remote.hostname };
+      } finally {
+        if (bundle.tempDir) await fs.rm(bundle.tempDir, { recursive: true, force: true });
+      }
     }
     const res = await this.options.worktreeManager.applyToMainWorkspace(runId);
     return { appliedFiles: res.appliedFiles, destination: 'local' };
@@ -261,6 +328,7 @@ export class SubagentManager {
   listPeers(callerRunId?: string, includeFinished = false): Array<{
     runId: string;
     role: string;
+    hostname?: string;
     provider: ProviderId;
     model: string;
     status: SubagentRun['status'];
@@ -286,6 +354,7 @@ export class SubagentManager {
         return {
           runId: r.id,
           role: r.role,
+          hostname: r.hostname,
           provider: r.provider,
           model: r.model,
           status: r.status,
@@ -692,12 +761,21 @@ export class SubagentManager {
       resumeSessionId?: string;
       enforcePolicy?: boolean;
       existingWorktreePath?: string;
+      /** More directories the agent's tools may access. */
+      addDirs?: string[];
     },
   ): Promise<SubagentRun> {
+    // First, because choosing a PC and taking its slot must not be interrupted.
+    if (req.sharedFolders?.length) {
+      const sharedFolders = await this.resolveSharedFolders(req.sharedFolders, req.permissionMode ?? 'read-only');
+      req = { ...req, sharedFolders };
+    }
     const state = this.options.quotaAggregator.getState();
     const policy = this.options.getPolicy?.() ?? DEFAULT_ORCHESTRATOR_POLICY;
     const capPolicy = this.options.getUsageCapPolicy?.() ?? DEFAULT_USAGE_CAP_POLICY;
     const presets = this.options.getPresets?.() ?? [];
+    // The role name grants orchestrator rights and is exempt from worker limits.
+    if (!extra?.isOrchestrator && req.role === 'Orchestrator') req = { ...req, role: 'Subagent' };
     if (req.parentRunId && !extra?.isOrchestrator) {
       this.options.onBeforeChildSpawn?.(req.parentRunId);
     }
@@ -706,8 +784,12 @@ export class SubagentManager {
     // Multi-PC Cluster Routing: if a remote paired node is selected for this subagent,
     // dispatch execution onto that network PC while keeping full visibility & control under this coordinator.
     if (!extra?.isOrchestrator && this.options.clusterExecutor) {
-      const localActiveCount = activeWorkers(this.runs.values()).filter((r) => !r.hostId).length;
-      const remoteNode = this.options.clusterExecutor.resolveTargetNode(req, localActiveCount);
+      const localActiveCount = localActiveWorkers(this.runs.values()).length;
+      const remoteNode = this.options.clusterExecutor.resolveTargetNode(
+        req,
+        localActiveCount,
+        policy.maxConcurrentSubagents,
+      );
       if (remoteNode && !remoteNode.isLocal) {
         return this.spawnRemoteClusterSubagent(remoteNode, req, parentRun, policy, extra);
       }
@@ -800,7 +882,7 @@ export class SubagentManager {
     }
 
     if (extra?.enforcePolicy) {
-      const activeSubagentCount = activeWorkers(this.runs.values()).length;
+      const activeSubagentCount = localActiveWorkers(this.runs.values()).length;
       const check = evaluateSpawnAgainstPolicy({
         policy,
         request: effectiveReq,
@@ -872,6 +954,7 @@ export class SubagentManager {
     const run: SubagentRun = {
       id: runId,
       parentRunId: effectiveReq.parentRunId,
+      sharedFolders: effectiveReq.sharedFolders,
       conversationId: effectiveReq.conversationId ?? parentRun?.conversationId,
       turnMessageId:
         parentRun?.role === 'Orchestrator'
@@ -908,6 +991,7 @@ export class SubagentManager {
     };
 
     this.runs.set(runId, run);
+    if (extra?.addDirs) this.extraDirs.set(runId, extra.addDirs);
     this.emit();
 
     const memoryBriefing = await this.options.memoryManager.buildContextBriefing();
@@ -967,7 +1051,7 @@ export class SubagentManager {
           .filter(Boolean)
           .join('\n');
 
-    const fullSystemPrompt = [roleHeader, effectiveReq.systemPrompt, memoryBriefing]
+    const fullSystemPrompt = [roleHeader, effectiveReq.systemPrompt, localFoldersNote(effectiveReq.sharedFolders), memoryBriefing]
       .filter((part): part is string => Boolean(part && part.trim().length > 0))
       .join('\n\n');
 
@@ -999,6 +1083,7 @@ export class SubagentManager {
             this.runs.values(),
             effectiveReq.model,
             sessionOwner(sessionId).name,
+            this.getClusterNodes(),
           );
       effectivePrompt = `${policyBlock}\n\n[USER MESSAGE]\n${promptWithAttachments}`;
       recordPolicy = (finished) => {
@@ -1019,7 +1104,7 @@ export class SubagentManager {
     }
 
     const addDirs = mergeAddDirs(
-      this.options.memoryManager.getAllActiveDirs(),
+      [...this.options.memoryManager.getAllActiveDirs(), ...this.grantedDirs(run)],
       effectiveReq.attachments,
       effectiveCwd,
     );
@@ -1051,7 +1136,7 @@ export class SubagentManager {
     req: SpawnSubagentRequest,
     parentRun: SubagentRun | undefined,
     policy: OrchestratorPolicy,
-    extra?: { enforcePolicy?: boolean },
+    extra?: { enforcePolicy?: boolean; existingWorktreePath?: string },
   ): Promise<SubagentRun> {
     if (extra?.enforcePolicy && !policy.allowSubagents) {
       throw new Error('Orchestrator policy blocked subagent spawn: subagents are disabled.');
@@ -1087,6 +1172,7 @@ export class SubagentManager {
       hostname: node.hostname,
       hostPlatform: node.platform,
       remoteWorkspaceRoot: targetWorkspaceRoot,
+      sharedFolders: req.sharedFolders,
       status: 'running',
       prompt: req.prompt,
       attachments: req.attachments,
@@ -1106,16 +1192,13 @@ export class SubagentManager {
     this.runs.set(runId, run);
     this.emit();
 
-    let resolveTerminal!: (r: SubagentRun) => void;
-    let settled = false;
-    const completionPromise = new Promise<SubagentRun>((resolve) => {
-      resolveTerminal = (finalRun) => {
-        if (settled) return;
-        settled = true;
-        resolve(finalRun);
-      };
-    });
-    this.completionPromises.set(runId, completionPromise);
+    const resolveTerminal = (finalRun: SubagentRun) => {
+      this.remoteCompletions.get(runId)?.(finalRun);
+      this.remoteCompletions.delete(runId);
+    };
+    this.expectRemoteCompletion(runId);
+    // Set once the run works in this PC's folder, where paths reported by the other PC mean nothing.
+    let inSharedFolder = false;
 
     const effectiveReq: SpawnSubagentRequest = {
       ...req,
@@ -1143,9 +1226,11 @@ export class SubagentManager {
             if (patch.thoughtsUpdatedAt !== undefined) run.thoughtsUpdatedAt = patch.thoughtsUpdatedAt;
             if (patch.toolCalls !== undefined) run.toolCalls = patch.toolCalls;
             if (patch.todos !== undefined) run.todos = patch.todos;
-            if (patch.changedFiles !== undefined) run.changedFiles = patch.changedFiles;
-            if (patch.worktreePath !== undefined) run.worktreePath = patch.worktreePath;
-            if (patch.cwd !== undefined) run.cwd = patch.cwd;
+            if (!inSharedFolder) {
+              if (patch.changedFiles !== undefined) run.changedFiles = patch.changedFiles;
+              if (patch.worktreePath !== undefined) run.worktreePath = patch.worktreePath;
+              if (patch.cwd !== undefined) run.cwd = patch.cwd;
+            }
             if (patch.fallbackNotice !== undefined) run.fallbackNotice = patch.fallbackNotice;
             if (patch.error !== undefined) run.error = patch.error;
             this.emit();
@@ -1194,13 +1279,19 @@ export class SubagentManager {
               .then((res) => deliverAnswer(res.answer, res.answeredBy))
               .catch(() => {});
           },
+          onToolCall: async (tool, args) => {
+            if (!this.options.callToolForRemoteAgent) throw new Error(`Tool ${tool} is unavailable.`);
+            return this.options.callToolForRemoteAgent(tool, args, runId);
+          },
           onTerminal: (finalPatch) => {
             if (finalPatch.outputText !== undefined) run.outputText = finalPatch.outputText;
             if (finalPatch.thoughtsText !== undefined) run.thoughtsText = finalPatch.thoughtsText;
             if (finalPatch.toolCalls !== undefined) run.toolCalls = finalPatch.toolCalls;
             if (finalPatch.todos !== undefined) run.todos = finalPatch.todos;
-            if (finalPatch.changedFiles !== undefined) run.changedFiles = finalPatch.changedFiles;
-            if (finalPatch.worktreePath !== undefined) run.worktreePath = finalPatch.worktreePath;
+            if (!inSharedFolder) {
+              if (finalPatch.changedFiles !== undefined) run.changedFiles = finalPatch.changedFiles;
+              if (finalPatch.worktreePath !== undefined) run.worktreePath = finalPatch.worktreePath;
+            }
             if (finalPatch.error !== undefined) run.error = finalPatch.error;
             run.status = finalPatch.status;
             run.finishedAt = finalPatch.finishedAt ?? new Date().toISOString();
@@ -1212,15 +1303,33 @@ export class SubagentManager {
                   ? `Cancelled on ${node.hostname}`
                   : `Failed on ${node.hostname}`);
             this.markPendingUpdatesAcknowledged(run);
-            this.notifyRunTerminal(run);
-            this.emit();
-            resolveTerminal(run);
+            const finish = () => {
+              this.notifyRunTerminal(run);
+              this.emit();
+              resolveTerminal(run);
+            };
+            if (inSharedFolder && run.worktreePath) {
+              void this.options.worktreeManager
+                .getChangedFiles(run.worktreePath)
+                .then((files) => { run.changedFiles = files; })
+                .catch(() => {})
+                .then(finish);
+            } else {
+              finish();
+            }
           },
         },
+        node.shareWorkspace && !req.targetWorkspaceRoot
+          ? this.planSharedFolder(run, req, enforcedWorkspaceMode, extra?.existingWorktreePath, () => {
+              inSharedFolder = true;
+            })
+          : undefined,
       );
 
       run.remoteRunId = handle.remoteRunId;
-      if (handle.remoteWorkspaceRoot) {
+      if (handle.sharedFolder) {
+        run.remoteWorkspaceRoot = undefined;
+      } else if (handle.remoteWorkspaceRoot) {
         run.remoteWorkspaceRoot = handle.remoteWorkspaceRoot;
         run.cwd = handle.remoteWorkspaceRoot;
       }
@@ -1233,11 +1342,79 @@ export class SubagentManager {
       run.error = `Remote spawn on ${node.hostname} failed: ${message}`;
       run.latestStep = `✕ ${node.hostname}: ${message.slice(0, 80)}`;
       run.finishedAt = new Date().toISOString();
+      if (inSharedFolder && run.worktreePath && !extra?.existingWorktreePath) {
+        await this.options.worktreeManager.removeWorktree(runId).catch(() => {});
+        run.worktreePath = undefined;
+      }
       this.notifyRunTerminal(run);
       this.emit();
       resolveTerminal(run);
       throw err;
     }
+  }
+
+  private expectRemoteCompletion(runId: string): void {
+    this.completionPromises.set(
+      runId,
+      new Promise<SubagentRun>((resolve) => this.remoteCompletions.set(runId, resolve)),
+    );
+  }
+
+  private planSharedFolder(
+    run: SubagentRun,
+    req: SpawnSubagentRequest,
+    workspaceMode: 'shared' | 'worktree',
+    existingWorktreePath: string | undefined,
+    onShared: () => void,
+  ): SharedFolderPlan {
+    const { worktreeManager, defaultCwd } = this.options;
+    let root = '';
+    let cwd = '';
+    return {
+      root: async () => {
+        const workspace = await fs.realpath(defaultCwd);
+        const repo = await worktreeManager.isGitRepo(workspace);
+        const repoRoot = repo ? await fs.realpath(repo) : undefined;
+        // git needs the whole repository. A repository around the home folder would expose far too much.
+        root = repoRoot && repoRoot !== (await fs.realpath(os.homedir())) ? repoRoot : workspace;
+        cwd = await fs.realpath(path.resolve(workspace, req.cwd ?? '.'));
+        if (!isPathInside(root, cwd)) {
+          throw new Error(`Working directory ${cwd} is outside the shared project folder ${root}.`);
+        }
+        return root;
+      },
+      prepare: async () => {
+        let writablePaths: string[] = [];
+        if (run.permissionMode !== 'read-only') {
+          const worktree = existingWorktreePath
+            ? await worktreeManager.reattachWorktree(run.id, existingWorktreePath, cwd)
+            : workspaceMode === 'worktree'
+              ? await worktreeManager.createWorktree(cwd, run.id)
+              : undefined;
+          if (worktree) {
+            const worktreePath = await fs.realpath(worktree.worktreePath);
+            run.worktreePath = worktreePath;
+            onShared();
+            if (!isPathInside(root, worktreePath)) {
+              throw new Error(`Worktree ${worktreePath} is outside the shared project folder ${root}.`);
+            }
+            await worktreeManager.makePortable(worktreePath);
+            cwd = worktreePath;
+            writablePaths = [worktreePath, path.join(root, '.git')];
+          } else {
+            run.workspaceMode = 'shared';
+            writablePaths = [root];
+          }
+        }
+        onShared();
+        run.sharedFolder = true;
+        run.cwd = cwd;
+        run.remoteWorkspaceRoot = undefined;
+        this.emit();
+        const memoryBriefing = await this.options.memoryManager.buildContextBriefing();
+        return { cwd, writablePaths, memoryBriefing };
+      },
+    };
   }
 
   private async executeRunLifecycle(ctx: {
@@ -1303,6 +1480,7 @@ export class SubagentManager {
         ctx.attachments = [...(ctx.attachments ?? []), ...pending.attachments];
         ctx.addDirs = mergeAddDirs(ctx.addDirs, pending.attachments, run.cwd);
       }
+      ctx.addDirs = mergeAddDirs([...ctx.addDirs, ...this.grantedDirs(run)], undefined, run.cwd);
       run.fallbackNotice = `Switched from ${prevLabel} to ${run.provider}/${run.model}`;
       run.latestStep = `Switched to ${run.provider}/${run.model}…`;
       promptToSend = `[PROVIDER/MODEL SWITCH HANDOFF]\nYou are taking over this task from ${prevLabel}. Continue seamlessly from the progress so far and incorporate the live update below.\n\nOriginal task:\n${ctx.basePromptWithAttachments}${
@@ -1593,6 +1771,8 @@ export class SubagentManager {
     newModel?: string;
     newEffort?: EffortLevel;
     attachments?: AttachmentRef[];
+    /** Folders outside the project to share from now on. */
+    sharedFolders?: SharedFolderGrant[];
     enforcePolicy?: boolean;
   }): Promise<LiveUpdateRecord> {
     const run = this.runs.get(params.runId);
@@ -1644,6 +1824,13 @@ export class SubagentManager {
       }
     }
 
+    const sharedFolders = await this.resolveSharedFolders(params.sharedFolders, run.permissionMode);
+    const recordFolders = () => {
+      if (!sharedFolders) return;
+      const paths = new Set(sharedFolders.map((f) => f.path));
+      run.sharedFolders = [...(run.sharedFolders ?? []).filter((f) => !paths.has(f.path)), ...sharedFolders];
+    };
+
     const record: LiveUpdateRecord = {
       updateId: `upd-${Date.now().toString(36)}-${crypto.randomBytes(2).toString('hex')}`,
       runId: params.runId,
@@ -1661,11 +1848,28 @@ export class SubagentManager {
     this.emit();
 
     const attBlock = formatAttachmentsBlock(params.attachments);
-    const fullUpdateMessage = attBlock ? `${attBlock}\n\n${params.message}` : params.message;
+    let fullUpdateMessage = attBlock ? `${attBlock}\n\n${params.message}` : params.message;
 
     // Forward live updates for remote cluster subagents directly to their worker PC
     const remoteHandle = this.remoteHandles.get(params.runId);
     if (remoteHandle) {
+      const finished = LIVE_STATUSES.has(run.status)
+        ? undefined
+        : { status: run.status, finishedAt: run.finishedAt, latestStep: run.latestStep, error: run.error };
+      if (finished) {
+        // The other PC resumes the finished session, so this run is live again.
+        this.reportedTerminalRunIds.delete(run.id);
+        Object.assign(run, { status: 'running', finishedAt: undefined, error: undefined });
+        run.latestStep = `Resuming on ${remoteHandle.hostname}…`;
+        this.expectRemoteCompletion(run.id);
+        this.emit();
+      }
+      const undoResume = () => {
+        if (!finished || !this.remoteCompletions.has(run.id)) return;
+        Object.assign(run, finished);
+        this.remoteCompletions.get(run.id)!(run);
+        this.remoteCompletions.delete(run.id);
+      };
       try {
         const delivery = await remoteHandle.update({
           message: fullUpdateMessage,
@@ -1674,21 +1878,33 @@ export class SubagentManager {
           newModel: params.newModel,
           newEffort: normalizedNewEffort,
           attachments: params.attachments,
+          sharedFolders,
         });
         record.status = delivery;
+        if (delivery === 'failed') {
+          undoResume();
+          record.error = `${remoteHandle.hostname} could not deliver the update.`;
+          this.emit();
+          return record;
+        }
         record.deliveredAt = new Date().toISOString();
+        recordFolders();
         if (params.newProvider) run.provider = params.newProvider;
         if (params.newModel) run.model = params.newModel;
         if (normalizedNewEffort) run.effort = normalizedNewEffort;
         this.emit();
         return record;
       } catch (err: unknown) {
+        undoResume();
         record.status = 'failed';
         record.error = err instanceof Error ? err.message : String(err);
         this.emit();
         return record;
       }
     }
+
+    recordFolders();
+    if (sharedFolders) fullUpdateMessage = `${localFoldersNote(sharedFolders)}\n\n${fullUpdateMessage}`;
 
     const isCrossProviderSwitch = targetProvider !== run.provider;
 
@@ -1787,7 +2003,7 @@ export class SubagentManager {
           prompt: resumePrompt,
           cwd: run.cwd,
           addDirs: mergeAddDirs(
-            this.options.memoryManager.getAllActiveDirs(),
+            [...this.options.memoryManager.getAllActiveDirs(), ...this.grantedDirs(run)],
             params.attachments,
             run.cwd,
           ),
@@ -2299,6 +2515,16 @@ export class SubagentManager {
       listener();
     }
   }
+}
+
+function localFoldersNote(folders: readonly SharedFolderGrant[] | undefined): string {
+  if (!folders?.length) return '';
+  return `The Orchestrator gave you access to these folders outside the project:\n${folders.map((f) => `- ${f.path} (${f.access})`).join('\n')}`;
+}
+
+function isPathInside(root: string, target: string): boolean {
+  const rel = path.relative(root, target);
+  return rel === '' || (rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel));
 }
 
 function formatAttachmentsBlock(attachments?: readonly AttachmentRef[]): string | undefined {

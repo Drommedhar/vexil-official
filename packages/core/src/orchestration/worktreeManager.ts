@@ -1,7 +1,12 @@
 import fs from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
 import { execCapture } from '../process/processRegistry.js';
 import type { PatchBundle } from './clusterTypes.js';
+
+/** What a patch bundle carries inline; larger content is copied as files. */
+const MAX_INLINE_PATCH_BYTES = 4 * 1024 * 1024;
+const PATCH_TIMEOUT_MS = 10 * 60_000;
 
 export interface WorktreeInfo {
   runId: string;
@@ -59,6 +64,16 @@ export class WorktreeManager {
     const info: WorktreeInfo = { runId, repoRoot, worktreePath };
     this.active.set(runId, info);
     return info;
+  }
+
+  /** Makes the worktree's link to its repository relative, so git also works where the repository is mounted. */
+  async makePortable(worktreePath: string): Promise<void> {
+    const pointer = path.join(worktreePath, '.git');
+    const gitDir = /^gitdir: (.+)$/m.exec(await fs.readFile(pointer, 'utf8'))?.[1]?.trim();
+    if (!gitDir || !path.isAbsolute(gitDir)) return;
+    const relative = path.relative(await fs.realpath(worktreePath), await fs.realpath(gitDir));
+    if (path.isAbsolute(relative)) return;
+    await fs.writeFile(pointer, `gitdir: ${relative.split(path.sep).join('/')}\n`);
   }
 
   getWorktree(runId: string): WorktreeInfo | undefined {
@@ -169,46 +184,55 @@ export class WorktreeManager {
       throw new Error(`No active worktree found for run ${runId}`);
     }
     const changedFiles = await this.getChangedFiles(info.worktreePath);
-    const diffRes = await execCapture('git', ['diff', '--binary', 'HEAD'], {
-      cwd: info.worktreePath,
-      timeoutMs: 10_000,
-    });
-    const untracked = await execCapture(
-      'git',
-      ['ls-files', '--others', '--exclude-standard'],
-      { cwd: info.worktreePath, timeoutMs: 5000 },
-    );
-    const untrackedList = untracked.stdout
-      .split(/\r?\n/)
-      .map((f) => f.trim())
-      .filter(Boolean);
-
-    const untrackedFiles: Array<{ relativePath: string; contentBase64: string }> = [];
-    for (const rel of untrackedList) {
-      const fullPath = path.join(info.worktreePath, rel);
-      const stat = await fs.stat(fullPath).catch(() => undefined);
-      if (!stat || !stat.isFile() || stat.size > 10 * 1024 * 1024) continue;
-      const buf = await fs.readFile(fullPath);
-      untrackedFiles.push({
-        relativePath: rel.replace(/\\/g, '/'),
-        contentBase64: buf.toString('base64'),
-      });
-    }
-
-    return {
-      diff: diffRes.stdout,
-      changedFiles,
-      untrackedFiles,
+    const git = async (args: string[]) => {
+      const res = await execCapture('git', args, { cwd: info.worktreePath, timeoutMs: PATCH_TIMEOUT_MS });
+      if (res.exitCode !== 0) throw new Error(`git ${args[0]} failed: ${res.stderr.trim()}`);
+      return res.stdout;
     };
+    const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'vexil-patch-'));
+    try {
+      let inlineBytes = 0;
+      const fitsInline = (size: number) => {
+        if (inlineBytes + size > MAX_INLINE_PATCH_BYTES) return false;
+        inlineBytes += size;
+        return true;
+      };
+      const diffFile = path.join(tempDir, 'changes.diff');
+      await git(['diff', '--binary', `--output=${diffFile}`, 'HEAD']);
+      const inlineDiff = fitsInline((await fs.stat(diffFile)).size);
+
+      const untrackedFiles: PatchBundle['untrackedFiles'] = [];
+      for (const relativePath of (await git(['ls-files', '-z', '--others', '--exclude-standard'])).split('\0')) {
+        if (!relativePath) continue;
+        const sourcePath = path.join(info.worktreePath, relativePath);
+        const stat = await fs.stat(sourcePath).catch(() => undefined);
+        if (!stat?.isFile()) continue;
+        untrackedFiles.push(
+          fitsInline(stat.size)
+            ? { relativePath, contentBase64: (await fs.readFile(sourcePath)).toString('base64') }
+            : { relativePath, sourcePath },
+        );
+      }
+      return {
+        diff: inlineDiff ? await fs.readFile(diffFile, 'utf8') : '',
+        diffFile: inlineDiff ? undefined : diffFile,
+        changedFiles,
+        untrackedFiles,
+        tempDir,
+      };
+    } catch (err) {
+      await fs.rm(tempDir, { recursive: true, force: true });
+      throw err;
+    }
   }
 
   async applyPatchBundle(targetWorkspaceRoot: string, bundle: PatchBundle): Promise<{ appliedFiles: string[] }> {
     const repoRoot = (await this.isGitRepo(targetWorkspaceRoot)) ?? path.resolve(targetWorkspaceRoot);
-    if (bundle.diff.trim().length > 0) {
-      const applyRes = await execCapture('git', ['apply', '--3way', '-'], {
+    if (bundle.diffFile || bundle.diff.trim().length > 0) {
+      const applyRes = await execCapture('git', ['apply', '--3way', bundle.diffFile ?? '-'], {
         cwd: repoRoot,
-        stdin: bundle.diff,
-        timeoutMs: 15_000,
+        stdin: bundle.diffFile ? undefined : bundle.diff,
+        timeoutMs: PATCH_TIMEOUT_MS,
       });
       if (applyRes.exitCode !== 0) {
         throw new Error(`git apply failed: ${applyRes.stderr.trim() || applyRes.stdout.trim()}`);
@@ -222,7 +246,8 @@ export class WorktreeManager {
       }
       const dst = path.join(repoRoot, normalizedRel);
       await fs.mkdir(path.dirname(dst), { recursive: true });
-      await fs.writeFile(dst, Buffer.from(file.contentBase64, 'base64'));
+      if (file.sourcePath) await fs.copyFile(file.sourcePath, dst);
+      else await fs.writeFile(dst, Buffer.from(file.contentBase64 ?? '', 'base64'));
     }
 
     return { appliedFiles: bundle.changedFiles };

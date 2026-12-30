@@ -36,7 +36,7 @@ export const ClusterSettingsCard: React.FC<ClusterSettingsCardProps> = ({
 
   const updateNodeOverride = (
     hostId: string,
-    patch: { enabled?: boolean; workspaceRoot?: string; maxConcurrent?: number },
+    patch: { enabled?: boolean; workspaceRoot?: string; maxConcurrent?: number; shareWorkspace?: boolean },
   ) => {
     const prev = cfg.nodeOverrides[hostId] ?? {};
     save({
@@ -73,9 +73,9 @@ export const ClusterSettingsCard: React.FC<ClusterSettingsCardProps> = ({
 
       <p style={{ margin: 0, fontSize: 12, color: 'var(--dh-muted)' }}>
         Spread parallel subagents across multiple paired PCs running Vexil on your network while
-        keeping a single main Coordinator here. Subagents on remote PCs stream live progress,
-        route questions and approvals back here, and let you pull worktree diffs straight into your
-        local workspace.
+        keeping a single main Coordinator here. Remote subagents work directly in this PC&apos;s
+        project folder, message local subagents, and route questions and approvals back here. They
+        count towards the limit of the PC they run on, not towards your local subagent limit.
       </p>
 
       <label className="dh-checkbox-row">
@@ -143,12 +143,30 @@ export const ClusterSettingsCard: React.FC<ClusterSettingsCardProps> = ({
                   </label>
                 </div>
 
+                <label className="dh-checkbox-row" style={{ margin: 0 }}>
+                  <input
+                    type="checkbox"
+                    checked={node.shareWorkspace}
+                    onChange={(e) =>
+                      updateNodeOverride(node.hostId, { shareWorkspace: e.target.checked })
+                    }
+                  />
+                  <span style={{ fontSize: 12 }}>
+                    Share this project folder with {node.hostname} while its subagents run
+                  </span>
+                </label>
+
                 <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
                   <input
                     type="text"
                     className="dh-input"
                     style={{ flex: 1, minWidth: 200 }}
-                    placeholder="Mapped workspace path on this PC (auto-matched by repo name / git remote)"
+                    placeholder="Own project copy on that PC (auto-matched by repo name / git remote)"
+                    title={
+                      node.shareWorkspace
+                        ? 'Only used if the shared folder cannot be mounted'
+                        : 'Folder on that PC in which its subagents work'
+                    }
                     value={wsDraft}
                     onChange={(e) =>
                       setWorkspaceDrafts((prev) => ({ ...prev, [node.hostId]: e.target.value }))
@@ -170,7 +188,12 @@ export const ClusterSettingsCard: React.FC<ClusterSettingsCardProps> = ({
                       className="dh-input"
                       style={{ width: 58 }}
                       min={1}
-                      max={20}
+                      max={node.hostMaxConcurrentSubagents ?? 20}
+                      title={
+                        node.hostMaxConcurrentSubagents !== undefined
+                          ? `${node.hostname} allows at most ${node.hostMaxConcurrentSubagents}. Change that limit in its own Vexil settings.`
+                          : undefined
+                      }
                       value={node.maxConcurrentSubagents}
                       onChange={(e) => {
                         const n = parseInt(e.target.value, 10);

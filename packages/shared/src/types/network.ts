@@ -38,6 +38,10 @@ export const ClusterNodeInfoSchema = z.object({
   isLocal: z.boolean().default(false),
   enabledForCluster: z.boolean().default(true),
   maxConcurrentSubagents: z.number().int().min(1).max(20).default(4),
+  /** Limit configured on that PC itself, which it enforces regardless of this coordinator's setting. */
+  hostMaxConcurrentSubagents: z.number().int().min(1).optional(),
+  /** Subagents there work in this PC's project folder through an automatic network mount. */
+  shareWorkspace: z.boolean().default(true),
   activeSubagents: z.number().int().min(0).default(0),
   workspaces: z.array(RemoteWorkspaceSummarySchema).default([]),
   mappedWorkspaceRoot: z.string().optional(),
@@ -51,6 +55,7 @@ export const ClusterNodeOverrideSchema = z.object({
   enabled: z.boolean().optional(),
   workspaceRoot: z.string().optional(),
   maxConcurrent: z.number().int().min(1).max(20).optional(),
+  shareWorkspace: z.boolean().optional(),
 });
 export type ClusterNodeOverride = z.infer<typeof ClusterNodeOverrideSchema>;
 

@@ -235,9 +235,17 @@ function SubagentCard({
           {run.hostname && (
             <span
               className="dh-pill vx-host-badge"
-              title={`Executed on remote PC ${run.hostname}${run.remoteWorkspaceRoot ? ` (${run.remoteWorkspaceRoot})` : ''}`}
+              title={`Executed on remote PC ${run.hostname}${run.sharedFolder ? ' in the shared project folder' : run.remoteWorkspaceRoot ? ` (${run.remoteWorkspaceRoot})` : ''}`}
             >
               PC: {run.hostname}
+            </span>
+          )}
+          {run.sharedFolders && run.sharedFolders.length > 0 && (
+            <span
+              className="dh-pill"
+              title={run.sharedFolders.map((f) => `${f.path} (${f.access})`).join('\n')}
+            >
+              +{run.sharedFolders.length} {run.sharedFolders.length === 1 ? 'folder' : 'folders'}
             </span>
           )}
           <span className="dh-pill vx-pill-icon">
@@ -516,7 +524,7 @@ function SubagentCard({
           >
             {run.hostname ? 'Apply to Local Workspace' : 'Apply to Workspace'}
           </button>
-          {run.hostname && (
+          {run.hostname && !run.sharedFolder && (
             <button
               type="button"
               className="dh-btn"

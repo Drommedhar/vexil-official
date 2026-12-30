@@ -117,7 +117,20 @@ export function decryptPayload<T = unknown>(key: Buffer, seq: number, encoded: s
   return JSON.parse(plaintext.toString('utf8')) as T;
 }
 
+/** Everything another process needs to continue an encrypted channel on the same socket. */
+export interface ChannelState {
+  sendKey: string;
+  recvKey: string;
+  sendSeq: number;
+  recvSeq: number;
+}
+
+/** File traffic is bursty: several transfer steps and long directory listings may wait at once. */
+export const SHARE_QUEUE_BYTES = 256 * 1024 * 1024;
+
 export class EncryptedChannel {
+  /** Data that may wait for a slow peer before the connection counts as stalled. */
+  maxQueuedBytes?: number;
   private sendKey?: Buffer;
   private recvKey?: Buffer;
   private sendSeq = 0;
@@ -127,7 +140,13 @@ export class EncryptedChannel {
     public readonly socket: Socket,
     onMessage: (message: unknown) => void,
     maxFrameBytes = 32 * 1024 * 1024,
+    resume?: ChannelState,
   ) {
+    if (resume) {
+      this.enableEncryption(Buffer.from(resume.sendKey, 'hex'), Buffer.from(resume.recvKey, 'hex'));
+      this.sendSeq = resume.sendSeq;
+      this.recvSeq = resume.recvSeq;
+    }
     receiveFrames(
       socket,
       (line) => {
@@ -147,6 +166,19 @@ export class EncryptedChannel {
     );
   }
 
+  /** Stops using the socket so another process can take over. The peer must be waiting for a message. */
+  detach(): ChannelState {
+    if (!this.sendKey || !this.recvKey) throw new Error('Channel is not encrypted yet');
+    this.socket.removeAllListeners('data');
+    this.socket.pause();
+    return {
+      sendKey: this.sendKey.toString('hex'),
+      recvKey: this.recvKey.toString('hex'),
+      sendSeq: this.sendSeq,
+      recvSeq: this.recvSeq,
+    };
+  }
+
   enableEncryption(sendKey: Buffer, recvKey: Buffer): void {
     this.sendKey = sendKey;
     this.recvKey = recvKey;
@@ -158,9 +190,9 @@ export class EncryptedChannel {
     if (this.socket.destroyed) return;
     if (this.sendKey) {
       const enc = encryptPayload(this.sendKey, this.sendSeq++, message);
-      sendFrame(this.socket, { enc });
+      sendFrame(this.socket, { enc }, this.maxQueuedBytes);
     } else {
-      sendFrame(this.socket, message);
+      sendFrame(this.socket, message, this.maxQueuedBytes);
     }
   }
 }

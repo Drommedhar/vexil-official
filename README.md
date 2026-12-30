@@ -23,6 +23,11 @@ With subagents enabled, give the orchestrator the goal directly. For substantial
   - Automatically discovers Vexil services on your local network via UDP multicast/broadcast (plus manual IP/hostname support for VPN/Tailscale).
   - Pair once with an 8-character pairing code (X25519 key exchange + AES-256-GCM encrypted transport).
   - Control and monitor remote workspaces, chat, steer subagents, approve actions, paste screenshots, search remote `@` workspace files, and view diffs/memory from another machine — while all agents continue running directly on the host PC without needing local workspace files.
+- **Subagents on Other PCs, in Your Project Folder**:
+  - The orchestrator can start subagents on every paired PC (`targetHost`). Only the orchestrator starts subagents. Local and remote subagents message each other directly.
+  - Vexil shares the project folder with the other PC while a subagent runs there and mounts it automatically, without admin rights. Edits land directly on your PC. Turn this off per PC in **Settings → Multi-PC Parallel Worker Cluster**. Works on macOS and on Windows 11 24H2 or later; other PCs use their own copy of the project.
+  - If a subagent needs files from outside the project, the orchestrator can share those folders too, read-only by default, even while the subagent runs. The subagent view lists them.
+  - Remote subagents do not use your local subagent slots. They count towards the limit of the PC they run on: the lower of that PC's own **Max concurrent subagents** and the **Max** you set for it.
 
 ## Run a Hugging Face model on Google Colab
 

@@ -17,7 +17,9 @@ import {
   type SubagentTodoItem,
   type SubagentTodoStatus,
   type UserQuestionOption,
+  type SharedFolderGrant,
   type WorkspaceMode,
+  SharedFolderGrantSchema,
 } from '@drommedhar/shared';
 import type { SharedMemoryManager } from '../memory/sharedMemoryManager.js';
 import { accountQuotaForAgent, delegationOptions, formatCandidateRunwaySummary } from '../orchestration/delegation.js';
@@ -113,11 +115,23 @@ export class ControlBridgeServer {
     }
   }
 
+  /** Runs a tool for one of this coordinator's subagents that executes on another PC. */
+  async callForRemoteAgent(tool: string, args: Record<string, unknown>, runId: string): Promise<unknown> {
+    const run = this.deps.subagentManager.getRun(runId);
+    if (!run?.hostId || !REMOTE_AGENT_TOOLS.has(tool)) {
+      throw new Error(`Tool ${tool} is not available to remote subagents.`);
+    }
+    return this.dispatchTool(tool, args, { runId, provider: run.provider, model: run.model });
+  }
+
   private async dispatchTool(
     tool: string,
     args: Record<string, unknown>,
     caller?: { runId?: string; provider?: ProviderId; model?: string },
   ): Promise<unknown> {
+    const relay = caller?.runId ? this.deps.subagentManager.getToolRelay(caller.runId) : undefined;
+    if (relay?.tools.has(tool)) return relay.call(tool, args);
+
     switch (tool) {
       case 'list_cluster_nodes': {
         return {
@@ -137,8 +151,9 @@ export class ControlBridgeServer {
           caller?.provider,
           this.deps.subagentManager.getRuns(),
           caller?.model,
+          clusterNodes,
         );
-        if (delegation.slots > 0 && delegation.candidates.length === 0) {
+        if (delegation.slots + delegation.remoteSlots > 0 && delegation.candidates.length === 0) {
           this.deps.onNoSubagentModelsAvailable?.(
             'list_available_models returned 0 eligible subagent models (quota exhausted or unavailable).',
           );
@@ -208,6 +223,9 @@ export class ControlBridgeServer {
         const parentRun = caller?.runId
           ? this.deps.subagentManager.getRun(caller.runId)
           : undefined;
+        if (caller?.runId && parentRun?.role !== 'Orchestrator') {
+          throw new Error('Only the Orchestrator can start subagents.');
+        }
         const run = await this.deps.subagentManager.spawnSubagent(
           {
             role: String(args.role ?? 'Subagent'),
@@ -227,6 +245,7 @@ export class ControlBridgeServer {
             turnMessageId: parentRun?.turnMessageId,
             attachments,
             todos: parseTodoItems(args.todos),
+            sharedFolders: parseSharedFolders(args.sharedFolders),
           },
           { enforcePolicy: true },
         );
@@ -366,6 +385,11 @@ export class ControlBridgeServer {
       }
 
       case 'update_subagent': {
+        const sharedFolders = parseSharedFolders(args.sharedFolders);
+        if (sharedFolders && caller?.runId &&
+            this.deps.subagentManager.getRun(caller.runId)?.role !== 'Orchestrator') {
+          throw new Error('Only the Orchestrator can share folders.');
+        }
         return this.deps.subagentManager.updateSubagent({
           runId: String(args.runId),
           message: String(args.message),
@@ -375,6 +399,7 @@ export class ControlBridgeServer {
           newModel: typeof args.model === 'string' ? args.model : undefined,
           newEffort: args.effort as EffortLevel | undefined,
           attachments: parseToolAttachments(args.attachments),
+          sharedFolders,
           enforcePolicy: true,
         });
       }
@@ -504,6 +529,10 @@ export class ControlBridgeServer {
   }
 }
 
+export const PEER_TOOLS = ['list_peers', 'message_peer', 'reply_to_peer'] as const;
+export const MEMORY_TOOLS = ['memory_search', 'memory_read', 'memory_write'] as const;
+const REMOTE_AGENT_TOOLS: ReadonlySet<string> = new Set([...PEER_TOOLS, ...MEMORY_TOOLS]);
+
 const IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif']);
 
 function htmlToReadableText(html: string): string {
@@ -567,6 +596,16 @@ function parseQuestionOptions(raw: unknown): UserQuestionOption[] {
     }
   }
   return out;
+}
+
+function parseSharedFolders(raw: unknown): SharedFolderGrant[] | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  const items = (Array.isArray(raw) ? raw : [raw]).map((item) => (typeof item === 'string' ? { path: item } : item));
+  const parsed = SharedFolderGrantSchema.array().safeParse(items);
+  if (!parsed.success) {
+    throw new Error('sharedFolders must be a list of { path, access: "read-only" | "read-write" }.');
+  }
+  return parsed.data.length > 0 ? parsed.data : undefined;
 }
 
 function parseToolAttachments(raw: unknown): AttachmentRef[] | undefined {

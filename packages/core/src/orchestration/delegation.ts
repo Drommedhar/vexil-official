@@ -18,6 +18,15 @@ export function activeWorkers(runs: Iterable<SubagentRun>): SubagentRun[] {
     ['running', 'waiting_approval', 'waiting_for_quota'].includes(run.status));
 }
 
+/** Workers that use this PC's slots. Runs on another PC count towards that PC's limit instead. */
+export function localActiveWorkers(runs: Iterable<SubagentRun>): SubagentRun[] {
+  return activeWorkers(runs).filter(run => !run.hostId);
+}
+
+function remoteWorkerNodes(nodes: readonly ClusterNodeInfo[]): ClusterNodeInfo[] {
+  return nodes.filter((n) => !n.isLocal && n.online && n.paired && n.enabledForCluster);
+}
+
 export function delegationOptions(
   policy: OrchestratorPolicy,
   state: AggregatedProviderState,
@@ -25,17 +34,24 @@ export function delegationOptions(
   coordinator: ProviderId | undefined,
   runs: Iterable<SubagentRun>,
   coordinatorModel?: string,
+  clusterNodes: readonly ClusterNodeInfo[] = [],
 ) {
-  const workers = activeWorkers(runs);
+  const allRuns = Array.from(runs);
+  const workers = activeWorkers(allRuns);
+  const localCount = localActiveWorkers(allRuns).length;
   const slots = policy.allowSubagents
-    ? Math.max(0, policy.maxConcurrentSubagents - workers.length) : 0;
+    ? Math.max(0, policy.maxConcurrentSubagents - localCount) : 0;
+  const remoteSlots = policy.allowSubagents
+    ? remoteWorkerNodes(clusterNodes).reduce(
+        (sum, n) => sum + Math.max(0, n.maxConcurrentSubagents - n.activeSubagents), 0)
+    : 0;
   const orchestratorTarget = coordinator
     ? { provider: coordinator, model: coordinatorModel }
     : undefined;
   const candidates = state.models.flatMap(model => {
     const { provider, id } = model;
     const availability = state.quotas[provider].availability;
-    if (!slots || !model.isAvailable || model.isHidden ||
+    if (!(slots + remoteSlots) || !model.isAvailable || model.isHidden ||
         !['available', 'partially_available'].includes(availability)) return [];
 
     const efforts = model.supportedEfforts.filter(e => isEffortAllowedByPolicy(e, policy.maxEffort));
@@ -46,7 +62,7 @@ export function delegationOptions(
         policy,
         presets,
         ...state,
-        activeSubagentCount: workers.length,
+        activeSubagentCount: slots ? localCount : 0,
         orchestratorTarget,
         request: { provider, model: id, effort, permissionMode, workspaceMode: 'shared' },
       }).allowed);
@@ -100,7 +116,7 @@ export function delegationOptions(
       b.minRemainingPercent - a.minRemainingPercent
     );
   });
-  return { coordinator, slots, candidates };
+  return { coordinator, slots, remoteSlots, candidates };
 }
 
 export function formatCandidateRunwaySummary(quota: {
@@ -191,7 +207,7 @@ function buildDelegationGuidance(strictDelegation: boolean): string {
     ? [
         'CORE RULE — ORCHESTRATE ONLY, NEVER DO WORK YOURSELF: You are the coordinator, NOT a worker. ALL implementation, code/file edits, debugging, builds, compilers, test suites, linters, installers, git merges/rebases, servers/benchmarks, log analysis, and multi-file codebase investigations MUST be delegated to subagents via `spawn_subagent` (or steered onto an active worker via `update_subagent`).',
         'STAY FAST & RESPONSIVE: Never trap yourself in long-running commands, tool loops, or direct execution — doing work yourself blocks your turn and leaves the user and waiting subagents unanswered. Only do fast (<5s) coordination actions directly (Vexil memory tools, brief handoff/status reads, `ask_user`, `answer_subagent_question`, `spawn_subagent`, `update_subagent`), then yield immediately.',
-        'NO "SIMPLE TASK" LOOPHOLE: Do NOT execute small edits, quick fixes, merges, doc tweaks, or test runs yourself — delegate them to a fast/low-effort model or local LM Studio instead. If all worker slots are currently full (`slots === 0`), do NOT do the work yourself: steer an existing worker, ask the user, or yield and wait for a worker slot to free up.',
+        'NO "SIMPLE TASK" LOOPHOLE: Do NOT execute small edits, quick fixes, merges, doc tweaks, or test runs yourself — delegate them to a fast/low-effort model or local LM Studio instead. If all worker slots are currently full (`slots === 0` and `remoteSlots === 0`), do NOT do the work yourself: steer an existing worker, ask the user, or yield and wait for a worker slot to free up.',
       ]
     : [
         'ORCHESTRATE FIRST, DELEGATE WORK TO SUBAGENTS: Your primary role is to coordinate and delegate work via Vexil MCP so you stay free to answer the user and unblock subagents. Never trap yourself in long-running builds, test suites, installs, merges, or multi-step implementation loops — always offload those to subagents via `spawn_subagent`.',
@@ -248,6 +264,13 @@ function accountBriefing(state: AggregatedProviderState) {
   return lines;
 }
 
+function slotSummary(slots: number, remoteSlots: number, clusterNodes: readonly ClusterNodeInfo[]): string {
+  if (remoteWorkerNodes(clusterNodes).length === 0) return `${slots}`;
+  return `${slots} on this PC, ${remoteSlots} on other PCs${
+    slots === 0 && remoteSlots > 0 ? ' (use `targetHost: "auto"`)' : ''
+  }`;
+}
+
 function noWorkersNotice(slots: number, strictDelegation: boolean): string {
   return slots === 0
     ? 'All concurrent worker slots are currently occupied. Do NOT start doing the work yourself — steer an existing worker, ask the user, or yield your turn and wait for a slot to free up.'
@@ -266,7 +289,7 @@ export function policyFingerprint(
 ): string {
   const nodes = clusterNodes
     .filter((n) => !n.isLocal && n.online && n.paired && n.enabledForCluster)
-    .map((n) => [n.hostId, n.hostname, n.mappedWorkspaceRoot])
+    .map((n) => [n.hostId, n.hostname, n.shareWorkspace, n.mappedWorkspaceRoot])
     .sort();
   return JSON.stringify([policy, presets, coordinator, coordinatorModel, nodes]);
 }
@@ -280,16 +303,17 @@ export function formatPolicyStatusForPrompt(
   runs: Iterable<SubagentRun>,
   coordinatorModel?: string,
   accountName?: string,
+  clusterNodes: readonly ClusterNodeInfo[] = [],
 ): string {
   const lines = [
     '<orchestrator_policy_status>',
     'All rules in the latest <orchestrator_policy> block above still apply unchanged.',
   ];
   if (policy.allowSubagents) {
-    const { candidates, slots } = delegationOptions(
-      policy, state, presets, coordinator, runs, coordinatorModel,
+    const { candidates, slots, remoteSlots } = delegationOptions(
+      policy, state, presets, coordinator, runs, coordinatorModel, clusterNodes,
     );
-    lines.push(`Available worker slots now: ${slots}`);
+    lines.push(`Available worker slots now: ${slotSummary(slots, remoteSlots, clusterNodes)}`);
     if (candidates.length > 0) {
       const eligible = candidates.map((c) => {
         const quota = [
@@ -302,7 +326,7 @@ export function formatPolicyStatusForPrompt(
         `Eligible models now: ${eligible.join(', ')}. Details: \`list_available_models\`.`,
       );
     } else {
-      lines.push(noWorkersNotice(slots, policy.orchestratorDelegationOnly ?? true));
+      lines.push(noWorkersNotice(slots + remoteSlots, policy.orchestratorDelegationOnly ?? true));
     }
   } else {
     lines.push('Complete the task yourself. Do not delegate to any agents.');
@@ -325,13 +349,14 @@ export function formatPolicyForPrompt(
   clusterNodes?: readonly ClusterNodeInfo[],
   accountName?: string,
 ): string {
-  const { candidates, slots } = delegationOptions(
+  const { candidates, slots, remoteSlots } = delegationOptions(
     policy,
     state,
     presets,
     coordinator,
     runs,
     coordinatorModel,
+    clusterNodes,
   );
   const strictDelegation = policy.allowSubagents && (policy.orchestratorDelegationOnly ?? true);
   const lines = [
@@ -339,7 +364,7 @@ export function formatPolicyForPrompt(
     ...accountBriefing(state),
     `allowSubagents: ${policy.allowSubagents}`,
     `orchestratorDelegationOnly: ${strictDelegation}${strictDelegation ? ' (STRICT ORCHESTRATOR MODE — you ONLY coordinate; delegate ALL actual work to subagents)' : ''}`,
-    `maxConcurrentSubagents: ${policy.maxConcurrentSubagents} (Vexil subagents via MCP, excluding the Orchestrator itself)`,
+    `maxConcurrentSubagents: ${policy.maxConcurrentSubagents} (Vexil subagents on this PC, excluding the Orchestrator itself; subagents on other PCs count towards their own limit)`,
     `allowedProviders: ${policy.allowedProviders.join(', ') || 'none'}`,
     `maxEffort: ${policy.maxEffort}`,
     `allowedPermissionModes: ${policy.allowedPermissionModes.join(', ')}`,
@@ -358,7 +383,7 @@ export function formatPolicyForPrompt(
   }
 
   if (policy.allowSubagents) {
-    lines.push(buildDelegationGuidance(strictDelegation), `Available worker slots at turn start: ${slots}`);
+    lines.push(buildDelegationGuidance(strictDelegation), `Available worker slots at turn start: ${slotSummary(slots, remoteSlots, clusterNodes ?? [])}`);
     lines.push('Eligible models at turn start (task fit comes first; all listed models have healthy quota):');
     for (const candidate of candidates) {
       const {
@@ -386,7 +411,7 @@ export function formatPolicyForPrompt(
         (roles.length ? ` saved roles: ${JSON.stringify(roles.map(r => r.role))}` : ''));
     }
     if (!candidates.length) {
-      lines.push(noWorkersNotice(slots, strictDelegation));
+      lines.push(noWorkersNotice(slots + remoteSlots, strictDelegation));
     }
   } else {
     lines.push('Complete the task yourself. Do not delegate to any agents.');
@@ -396,15 +421,15 @@ export function formatPolicyForPrompt(
     lines.push(`blockedModels: ${policy.blockedModelKeys.join(', ')}`);
   }
 
-  const remoteNodes = (clusterNodes ?? []).filter(
-    (n) => !n.isLocal && n.online && n.paired && n.enabledForCluster,
-  );
+  const remoteNodes = remoteWorkerNodes(clusterNodes ?? []);
   if (policy.allowSubagents && remoteNodes.length > 0) {
     lines.push(
       '',
       'MULTI-PC CLUSTER WORKER NODES (ONE MAIN COORDINATOR):',
       'You are the single main coordinator and can natively spread parallel subagents across paired LAN machines using `spawn_subagent` with `targetHost` ("auto", "local", or a node hostname/hostId). Call `list_cluster_nodes` for fresh node capabilities.',
       'Use `targetHost: "auto"` to spread parallel work across least-loaded machines (or target a specific machine by hostname for OS-specific builds/tests, another PC\'s GPU LM Studio, or separate provider capacity).',
+      'Each machine has its own worker limit (load=active/limit below), separate from maxConcurrentSubagents. Machines marked "shared folder" work directly in this project over the network, so their edits appear here at once and need no copying back. Local and remote subagents can message each other with the peer tools. Only you can start subagents.',
+      'Subagents on other machines see only the shared project. If one needs files from elsewhere on this PC (another repository, assets, data sets), pass those folders in `sharedFolders` of `spawn_subagent`, or add them later with `update_subagent`. They are read-only unless you set `access: "read-write"`.',
     );
     for (const node of remoteNodes) {
       const availProviders = node.providers
@@ -414,7 +439,9 @@ export function formatPolicyForPrompt(
             ? `${p.provider}(${Math.round(p.minRemainingPercent)}%)`
             : p.provider,
         );
-      const wsInfo = node.mappedWorkspaceRoot
+      const wsInfo = node.shareWorkspace
+        ? 'shared folder'
+        : node.mappedWorkspaceRoot
         ? `workspace: ${node.mappedWorkspaceRoot}`
         : `workspaces: ${node.workspaces.map((w) => w.name).join(', ') || 'none'}`;
       lines.push(

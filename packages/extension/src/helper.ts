@@ -2,11 +2,13 @@ import path from 'node:path';
 import { randomBytes } from 'node:crypto';
 import fs from 'node:fs/promises';
 import net, { type Socket } from 'node:net';
-import { WebviewToHostMessageSchema, type RemoteWorkspaceSummary } from '@drommedhar/shared';
+import { DEFAULT_ORCHESTRATOR_POLICY, WebviewToHostMessageSchema, type RemoteWorkspaceSummary } from '@drommedhar/shared';
 import { attachWorkspace } from './serviceClient.js';
 import { startTray } from './tray.js';
 import { HarnessSession } from './harnessSession.js';
 import { RemoteGateway, type RemoteWorkspaceHandle } from './remoteGateway.js';
+import { removeStaleMounts } from './sharedFolder/mount.js';
+import { runShareServer, SHARE_SERVER_ARG } from './sharedFolder/shareServer.js';
 import {
   endpoint,
   serviceEndpoint,
@@ -236,9 +238,9 @@ function openWorkspace(
     cluster: {
       getCapabilities: () => session.getClusterCapabilities(),
       getGitRemoteUrl: () => session.getGitRemoteUrl(),
-      spawnWorkerSubagent: async (req, inlineAttachments, onEvent) => {
+      spawnWorkerSubagent: async (req, inlineAttachments, onEvent, spawnOptions) => {
         await ready;
-        return session.spawnClusterWorkerSubagent(req, inlineAttachments, onEvent);
+        return session.spawnClusterWorkerSubagent(req, inlineAttachments, onEvent, spawnOptions);
       },
       updateWorkerSubagent: async (params) => {
         await ready;
@@ -380,6 +382,40 @@ async function start(
     return undefined;
   }
 
+  const scratchDir = path.join(storageDir, 'cluster-scratch');
+
+  /** Neutral session for subagents of other PCs that bring their own folder or match no workspace here. */
+  async function openScratchSession() {
+    await fs.mkdir(scratchDir, { recursive: true });
+    const opts = await defaultOptionsForWorkspace(storageDir, scratchDir);
+    const opened = await register(opts.workspaceRoot, opts);
+    if (!opened) throw new Error('Could not initialize cluster worker session.');
+    return opened;
+  }
+
+  /** Subagent limit of this PC: the highest one among its open workspaces, else the last one saved. */
+  async function machineSubagentLimit(): Promise<number> {
+    const open = [...sessions.values()]
+      .filter((s) => s.workspaceRoot !== scratchDir)
+      .map((s) => s.cluster!.getCapabilities().maxConcurrentSubagents);
+    if (open.length > 0) return Math.max(...open);
+
+    const helpersDir = path.join(storageDir, 'helpers');
+    let latest = { savedAt: 0, limit: DEFAULT_ORCHESTRATOR_POLICY.maxConcurrentSubagents };
+    for (const name of await fs.readdir(helpersDir).catch(() => [] as string[])) {
+      try {
+        const file = path.join(helpersDir, name, 'options.json');
+        const { mtimeMs } = await fs.stat(file);
+        const saved = JSON.parse(await fs.readFile(file, 'utf8')) as HelperOptions;
+        const limit = saved.preferences.orchestratorPolicy?.maxConcurrentSubagents;
+        if (limit && mtimeMs > latest.savedAt) latest = { savedAt: mtimeMs, limit };
+      } catch {
+        // Not a workspace folder, or unreadable options.
+      }
+    }
+    return latest.limit;
+  }
+
   const gateway = new RemoteGateway(
     storageDir,
     {
@@ -415,9 +451,12 @@ async function start(
         return {
           providers: primaryProviders,
           activeSubagents: totalActive,
+          maxConcurrentSubagents: await machineSubagentLimit(),
         };
       },
-      resolveClusterWorkspace: async ({ workspaceRoot, workspaceName, gitRemoteUrl }) => {
+      shareServerScript: __filename,
+      resolveClusterWorkspace: async ({ workspaceRoot, workspaceName, gitRemoteUrl, scratch }) => {
+        if (scratch) return openScratchSession();
         const normGit = (u?: string) =>
           u?.trim().toLowerCase().replace(/^git@([^:]+):/, 'https://$1/').replace(/\.git$/, '').replace(/\/+$/, '');
         if (workspaceRoot) {
@@ -462,12 +501,7 @@ async function start(
           if (opened) return opened;
         }
         // Fallback: dedicated cluster scratch directory on this worker machine
-        const scratchDir = path.join(storageDir, 'cluster-scratch');
-        await fs.mkdir(scratchDir, { recursive: true });
-        const opts = await defaultOptionsForWorkspace(storageDir, scratchDir);
-        const opened = await register(opts.workspaceRoot, opts);
-        if (!opened) throw new Error('Could not initialize cluster worker session.');
-        return opened;
+        return openScratchSession();
       },
     },
     initialOptions?.network,
@@ -617,6 +651,7 @@ async function start(
   });
 
   service.listen(address.port, address.host, () => {
+    void removeStaleMounts(storageDir);
     void gateway.start().catch((err) => {
       console.error('[vexil-helper] Failed to start remote gateway:', err);
     });
@@ -636,6 +671,10 @@ async function start(
 
 async function main(): Promise<void> {
   const first = process.argv[2];
+  if (first === SHARE_SERVER_ARG) {
+    runShareServer();
+    return;
+  }
   if (first === '--daemon') {
     const storageDir = process.argv[3];
     if (!storageDir) throw new Error('Usage: node helper.js --daemon <storageDir>');

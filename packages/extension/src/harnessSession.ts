@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { constants } from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import type { HelperOptions, HelperEvent } from './transport.js';
@@ -60,6 +61,8 @@ import {
   ControlBridgeServer,
   ConversationStore,
   LmStudioAdapter,
+  MEMORY_TOOLS,
+  PEER_TOOLS,
   ProcessRegistry,
   QuotaAggregator,
   SharedMemoryManager,
@@ -78,10 +81,11 @@ import {
   type ProviderAdapter,
 } from '@drommedhar/core';
 import { ClusterManager, type InlineClusterAttachment } from './clusterManager.js';
+import type { WorkerSpawnOptions } from './remoteGateway.js';
 
 declare const __VEXIL_VERSION__: string | undefined;
 const VEXIL_RUNTIME_VERSION =
-  typeof __VEXIL_VERSION__ === 'string' ? __VEXIL_VERSION__ : '0.1.36';
+  typeof __VEXIL_VERSION__ === 'string' ? __VEXIL_VERSION__ : '0.1.37';
 
 const PRESETS_STORAGE_KEY = 'vexil.presets.v1';
 const ORCH_CONFIG_STORAGE_KEY = 'vexil.orchestratorConfig.v1';
@@ -369,6 +373,7 @@ export class HarnessSession {
       worktreeManager: this.worktreeManager,
       defaultCwd: this.workspaceRoot,
       clusterExecutor: this.clusterManager,
+      callToolForRemoteAgent: (tool, args, runId) => this.controlBridge.callForRemoteAgent(tool, args, runId),
       getPolicy: () => this.orchestratorPolicy,
       getPresets: () => this.presets,
       getUsageCapPolicy: () => this.usageCapPolicy,
@@ -2924,9 +2929,10 @@ export class HarnessSession {
       this.orchestratorConfig.provider,
       this.subagentManager.getRuns(),
       this.orchestratorConfig.model,
+      this.subagentManager.getClusterNodes(),
     );
     if (
-      delegation.slots > 0 &&
+      delegation.slots + delegation.remoteSlots > 0 &&
       delegation.candidates.length === 0 &&
       this.hasQuotaExhaustedAllowedProvider(state)
     ) {
@@ -2956,6 +2962,7 @@ export class HarnessSession {
       this.orchestratorConfig.provider,
       this.subagentManager.getRuns(),
       this.orchestratorConfig.model,
+      this.subagentManager.getClusterNodes(),
     );
     if (delegation.candidates.length === 0) return;
 
@@ -3162,16 +3169,27 @@ export class HarnessSession {
     req: SpawnSubagentRequest,
     inlineAttachments: InlineClusterAttachment[] | undefined,
     onEvent: (event: Record<string, unknown>) => void,
+    options: WorkerSpawnOptions = {},
   ): Promise<{ run: SubagentRun; detach: () => void }> {
     const attachments = await this.materializeInlineAttachments(inlineAttachments);
     const localReq: SpawnSubagentRequest = {
       ...req,
       targetHost: 'local',
       targetWorkspaceRoot: undefined,
-      cwd: this.workspaceRoot,
+      cwd: options.sharedCwd ?? this.workspaceRoot,
       attachments: attachments ?? req.attachments,
     };
-    const run = await this.subagentManager.spawnSubagent(localReq, { enforcePolicy: false });
+    const run = await this.subagentManager.spawnSubagent(localReq, {
+      enforcePolicy: false,
+      addDirs: options.sharedRoot ? [options.sharedRoot] : undefined,
+    });
+    if (options.callCoordinatorTool) {
+      // Peers live with the coordinator. In a shared folder, so does the project's memory.
+      this.subagentManager.setToolRelay(run.id, {
+        tools: new Set<string>(options.sharedCwd ? [...PEER_TOOLS, ...MEMORY_TOOLS] : PEER_TOOLS),
+        call: options.callCoordinatorTool,
+      });
+    }
     const watcher = {
       onDelta: (kind: 'text' | 'thought', delta: string, latestStep?: string) => {
         onEvent({ eventKind: 'delta', kind, delta, latestStep });
@@ -3260,15 +3278,19 @@ export class HarnessSession {
       const safeName = item.name.replace(/[^a-zA-Z0-9._-]/g, '_') || 'attachment';
       const unique = `${Date.now().toString(36)}-${crypto.randomBytes(3).toString('hex')}-${safeName}`;
       const fullPath = path.join(baseDir, unique);
-      const buf = Buffer.from(item.dataBase64, 'base64');
-      await fs.writeFile(fullPath, buf);
+      if (item.uploadedPath) {
+        await fs.copyFile(item.uploadedPath, fullPath, constants.COPYFILE_FICLONE);
+        await fs.rm(item.uploadedPath, { force: true });
+      } else {
+        await fs.writeFile(fullPath, Buffer.from(item.dataBase64 ?? '', 'base64'));
+      }
       out.push({
         id: `att-${crypto.randomBytes(4).toString('hex')}`,
         kind: item.kind,
         label: item.name,
         path: fullPath,
         mimeType: item.mimeType,
-        sizeBytes: buf.length,
+        sizeBytes: (await fs.stat(fullPath)).size,
       });
     }
     return out;
@@ -3308,6 +3330,7 @@ export class HarnessSession {
           watcher.onEvent({ eventKind: 'terminal', run });
         }
       } else {
+        watcher.terminalEmitted = false; // A finished run that was resumed will finish again.
         watcher.onEvent({ eventKind: 'state', run });
       }
     }

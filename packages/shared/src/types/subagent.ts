@@ -85,6 +85,13 @@ export const SubagentTodoItemSchema = z.object({
 });
 export type SubagentTodoItem = z.infer<typeof SubagentTodoItemSchema>;
 
+/** A folder outside the project that the orchestrator makes available to a subagent. */
+export const SharedFolderGrantSchema = z.object({
+  path: z.string().min(1),
+  access: z.enum(['read-only', 'read-write']).default('read-only'),
+});
+export type SharedFolderGrant = z.infer<typeof SharedFolderGrantSchema>;
+
 export const SpawnSubagentRequestSchema = z.object({
   role: z.string().min(1),
   provider: ProviderIdSchema,
@@ -102,6 +109,7 @@ export const SpawnSubagentRequestSchema = z.object({
   turnMessageId: z.string().optional(),
   attachments: z.array(AttachmentRefSchema).optional(),
   todos: z.array(SubagentTodoItemSchema).optional(),
+  sharedFolders: z.array(SharedFolderGrantSchema).optional(),
 });
 export type SpawnSubagentRequest = z.infer<typeof SpawnSubagentRequestSchema>;
 
@@ -122,6 +130,10 @@ export const SubagentRunSchema = z.object({
   hostPlatform: RemotePlatformSchema.optional(),
   remoteRunId: z.string().optional(),
   remoteWorkspaceRoot: z.string().optional(),
+  /** Runs on another PC inside this PC's folder; `cwd` and `worktreePath` are paths on this PC. */
+  sharedFolder: z.boolean().optional(),
+  /** Folders outside the project that this subagent may use; paths on this PC. */
+  sharedFolders: z.array(SharedFolderGrantSchema).optional(),
   worktreePath: z.string().optional(),
   sessionId: z.string().optional(),
   accountName: z.string().optional(),

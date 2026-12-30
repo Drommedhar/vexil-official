@@ -70,9 +70,9 @@ export function proof(key: string, role: 'client' | 'server', nonce: string): st
   return createHmac('sha256', key).update(`vexil/1/${role}/${nonce}`).digest('hex');
 }
 
-export function sendFrame(socket: Socket, message: unknown): void {
+export function sendFrame(socket: Socket, message: unknown, maxQueuedBytes = 16 * 1024 * 1024): void {
   if (socket.destroyed) return;
-  if (socket.writableLength > 16 * 1024 * 1024) {
+  if (socket.writableLength > maxQueuedBytes) {
     socket.destroy(new Error('Vexil connection stalled'));
     return;
   }

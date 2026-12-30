@@ -1,4 +1,5 @@
 import { randomBytes } from 'node:crypto';
+import { createReadStream } from 'node:fs';
 import fs from 'node:fs/promises';
 import type { Socket } from 'node:net';
 import os from 'node:os';
@@ -17,6 +18,7 @@ import {
   type PendingSubagentQuestion,
   type ProviderId,
   type RemoteWorkspaceSummary,
+  type SharedFolderGrant,
   type SpawnSubagentRequest,
   type SubagentRun,
 } from '@drommedhar/shared';
@@ -26,17 +28,24 @@ import {
   type PatchBundle,
   type RemoteClusterRunHandle,
   type RemoteSubagentCallbacks,
+  type SharedFolderPlan,
 } from '@drommedhar/core';
 import { DiscoveryBrowser, type DiscoveredPeerEntry } from './discovery.js';
 import { NetworkStore, normalizePlatform, type StoredTrustedHost } from './networkConfig.js';
 import { connectRemoteAuthenticated, type RemoteHostCredentials } from './remoteClient.js';
 import type { EncryptedChannel } from './remoteCrypto.js';
+import { HostFolder, SHARE_CHUNK_BYTES, SharedTree, toSharePath } from './sharedFolder/hostFs.js';
+import { HostShare } from './sharedFolder/hostShare.js';
 
 export interface InlineClusterAttachment {
   name: string;
   kind: AttachmentRef['kind'];
   mimeType?: string;
-  dataBase64: string;
+  /** Small files travel inline, others are uploaded in steps before the request that uses them. */
+  dataBase64?: string;
+  uploadId?: string;
+  /** Where the receiving PC stored the upload. */
+  uploadedPath?: string;
   originalPath: string;
 }
 
@@ -44,8 +53,25 @@ interface RemoteCapabilitiesCache {
   fetchedAt: number;
   providers: ClusterNodeProviderSummary[];
   workspaces: RemoteWorkspaceSummary[];
-  activeSubagents: number;
+  /** Subagents running there that this coordinator did not start. */
+  otherSubagents: number;
+  maxConcurrentSubagents?: number;
   error?: string;
+}
+
+type PendingRpcs = Map<
+  string,
+  { resolve: (msg: Record<string, unknown>) => void; reject: (err: Error) => void; timer: NodeJS.Timeout }
+>;
+
+type Rpc = <T = Record<string, unknown>>(payload: Record<string, unknown>, timeoutMs?: number) => Promise<T>;
+
+/** A patch bundle as the worker sends it: large content is fetched in steps by export id. */
+interface OfferedPatchBundle {
+  diff: string;
+  diffExport?: string;
+  changedFiles: string[];
+  untrackedFiles: Array<{ relativePath: string; contentBase64?: string; exportId?: string }>;
 }
 
 interface ActiveRemoteConnection {
@@ -54,13 +80,22 @@ interface ActiveRemoteConnection {
   remoteRunId: string;
   hostId: string;
   hostname: string;
-  pendingRpcs: Map<
-    string,
-    { resolve: (msg: Record<string, unknown>) => void; reject: (err: Error) => void; timer: NodeJS.Timeout }
-  >;
+  pendingRpcs: PendingRpcs;
 }
 
-const MAX_INLINE_ATTACHMENT_BYTES = 8 * 1024 * 1024;
+/** Hands a reply to the request that waits for it. */
+function settleRpc(pending: PendingRpcs, msg: Record<string, unknown>): boolean {
+  const waiting = typeof msg.reqId === 'string' ? pending.get(msg.reqId) : undefined;
+  if (!waiting) return false;
+  pending.delete(msg.reqId as string);
+  if (msg.type === 'remote_error') waiting.reject(new Error(String(msg.error ?? 'Remote cluster error')));
+  else waiting.resolve(msg);
+  return true;
+}
+
+/** All attachments of one request that travel inside it; the rest is uploaded in steps. */
+const MAX_INLINE_ATTACHMENT_BYTES = 4 * 1024 * 1024;
+const PATCH_TIMEOUT_MS = 10 * 60_000;
 const CAPABILITIES_REFRESH_INTERVAL_MS = 30_000;
 
 function normalizeGitUrl(url?: string): string | undefined {
@@ -83,6 +118,31 @@ async function readGitOriginUrlFast(workspaceRoot: string): Promise<string | und
   } catch {
     return undefined;
   }
+}
+
+function sharedProjectNote(node: ClusterNodeInfo, hostRoot: string, mountPath: string): string {
+  return [
+    `SHARED PROJECT FOLDER: You run on ${node.hostname}, but the project folder ${mountPath} is a live network mount of ${hostRoot} on ${os.hostname()}, the coordinator's PC. Your changes appear there immediately; do not copy the project or send files back.`,
+    `Paths you are given that start with ${hostRoot} refer to the same place below ${mountPath}.`,
+    'Dependencies and build output in the folder were made for the other PC. If they do not work here, install or build outside the shared folder instead of replacing them.',
+    'Git hooks and git configuration in the folder are read-only for you.',
+    'If you need a folder of that PC outside the project, ask for it with `ask_coordinator`; the Orchestrator can share it while you run.',
+    ...(node.platform === 'win32'
+      ? ['Run git as `git -c safe.directory=* -c core.fileMode=false …` in this folder.']
+      : []),
+  ].join('\n');
+}
+
+/** Joins paths of the other PC, whose separator may differ from the one here. */
+function joinMount(mountPath: string, separator: string, name: string): string {
+  return `${mountPath.replace(/[\\/]+$/, '')}${separator}${name}`;
+}
+
+function extraFoldersNote(folders: ReadonlyArray<SharedFolderGrant & { mountPath: string }>): string {
+  return [
+    `MORE SHARED FOLDERS of ${os.hostname()}, the coordinator's PC, mounted here. Paths you are given below the first path are below the second one here:`,
+    ...folders.map((f) => `- ${f.path} → ${f.mountPath} (${f.access})`),
+  ].join('\n');
 }
 
 export class ClusterManager implements ClusterExecutor {
@@ -197,6 +257,7 @@ export class ClusterManager implements ClusterExecutor {
       isLocal: true,
       enabledForCluster: true,
       maxConcurrentSubagents: localCaps.maxConcurrentSubagents,
+      shareWorkspace: false,
       activeSubagents: localCaps.activeSubagents,
       workspaces: [
         {
@@ -231,7 +292,9 @@ export class ClusterManager implements ClusterExecutor {
         workspaces,
       );
       const trackedLocalDispatches = this.remoteActiveCounts.get(trusted.hostId) ?? 0;
-      const activeSubagents = Math.max(cached?.activeSubagents ?? 0, trackedLocalDispatches);
+      const activeSubagents = (cached?.otherSubagents ?? 0) + trackedLocalDispatches;
+      const hostLimit = cached?.maxConcurrentSubagents;
+      const maxConcurrentSubagents = Math.min(override?.maxConcurrent ?? hostLimit ?? 4, hostLimit ?? 20);
 
       remoteNodes.push({
         hostId: trusted.hostId,
@@ -243,7 +306,9 @@ export class ClusterManager implements ClusterExecutor {
         paired: true,
         isLocal: false,
         enabledForCluster: override?.enabled ?? true,
-        maxConcurrentSubagents: override?.maxConcurrent ?? 4,
+        maxConcurrentSubagents,
+        hostMaxConcurrentSubagents: hostLimit,
+        shareWorkspace: override?.shareWorkspace ?? true,
         activeSubagents,
         workspaces,
         mappedWorkspaceRoot,
@@ -264,7 +329,9 @@ export class ClusterManager implements ClusterExecutor {
   resolveTargetNode(
     req: SpawnSubagentRequest,
     localActiveWorkers: number,
+    localCap = Number.POSITIVE_INFINITY,
   ): ClusterNodeInfo | undefined {
+    const localFull = localActiveWorkers >= localCap;
     const requested = req.targetHost?.trim();
     if (!requested || requested.toLowerCase() === 'local') {
       // Implicit auto-spread only triggers when cluster + autoSpread are enabled and local already has active work
@@ -299,6 +366,11 @@ export class ClusterManager implements ClusterExecutor {
       if (!match.enabledForCluster) {
         throw new Error(`Cluster target host "${match.hostname}" is disabled as a cluster worker.`);
       }
+      if (match.activeSubagents >= match.maxConcurrentSubagents) {
+        throw new Error(
+          `${match.hostname} already runs its maximum of ${match.maxConcurrentSubagents} concurrent subagents. Wait for one to finish or use another machine.`,
+        );
+      }
       return match;
     }
 
@@ -309,6 +381,7 @@ export class ClusterManager implements ClusterExecutor {
         n.online &&
         n.paired &&
         n.enabledForCluster &&
+        (n.shareWorkspace || !req.sharedFolders?.length) &&
         n.activeSubagents < n.maxConcurrentSubagents,
     );
     if (eligibleRemotes.length === 0) return undefined;
@@ -336,7 +409,7 @@ export class ClusterManager implements ClusterExecutor {
         }
       }
       // Prefer nodes with a mapped/matching workspace when editing or reading project files
-      if (req.targetWorkspaceRoot || node.mappedWorkspaceRoot) {
+      if (req.targetWorkspaceRoot || node.shareWorkspace || node.mappedWorkspaceRoot) {
         score += 30;
       } else if (req.permissionMode && req.permissionMode !== 'read-only') {
         score -= 40;
@@ -353,6 +426,9 @@ export class ClusterManager implements ClusterExecutor {
 
     const best = ranked[0];
     if (!best) return undefined;
+
+    // Remote slots are separate from the local limit, so a full PC overflows to the others.
+    if (localFull) return best.node;
 
     // For explicit 'auto', pick remote whenever its load is <= local active workers OR local provider is unhealthy
     if (requested?.toLowerCase() === 'auto') {
@@ -374,7 +450,29 @@ export class ClusterManager implements ClusterExecutor {
     localRunId: string,
     req: SpawnSubagentRequest,
     callbacks: RemoteSubagentCallbacks,
+    sharedFolder?: SharedFolderPlan,
   ): Promise<RemoteClusterRunHandle> {
+    // Take the slot before the first await, so parallel spawns cannot exceed the limit together.
+    const slot = this.takeRemoteSlot(node.hostId);
+    try {
+      return await this.startRemoteSubagent(node, localRunId, req, callbacks, slot, sharedFolder);
+    } catch (err) {
+      slot.release();
+      throw err;
+    }
+  }
+
+  private async startRemoteSubagent(
+    node: ClusterNodeInfo,
+    localRunId: string,
+    req: SpawnSubagentRequest,
+    callbacks: RemoteSubagentCallbacks,
+    slot: { take: () => void; release: () => void },
+    sharedFolder?: SharedFolderPlan,
+  ): Promise<RemoteClusterRunHandle> {
+    if (req.sharedFolders?.length && !node.shareWorkspace) {
+      throw new Error(`The user turned off folder sharing with ${node.hostname}.`);
+    }
     const trusted = this.trustedHosts.find((h) => h.hostId === node.hostId);
     if (!trusted) {
       throw new Error(`Missing pairing credentials for remote host ${node.hostname}.`);
@@ -388,29 +486,41 @@ export class ClusterManager implements ClusterExecutor {
       clientKey: trusted.clientKey,
     };
 
-    const inlineAttachments = await this.encodeInlineAttachments(req.attachments);
-    const pendingRpcs = new Map<
-      string,
-      { resolve: (msg: Record<string, unknown>) => void; reject: (err: Error) => void; timer: NodeJS.Timeout }
-    >();
+    const pendingRpcs: PendingRpcs = new Map();
 
     let remoteRunId = '';
     let remoteWorkspaceRoot = req.targetWorkspaceRoot || node.mappedWorkspaceRoot;
     let connRef: ActiveRemoteConnection | undefined;
     let terminalSent = false;
+    let share: HostShare | undefined;
+    let projectShared = false;
+    const tree = new SharedTree();
+    /** Makes folders outside the project visible in the mount and tells the subagent where they are. */
+    const addFolders = async (grants: readonly SharedFolderGrant[], mountPath: string): Promise<string> => {
+      const folders = await Promise.all(grants.map(async (grant) => {
+        const folder = await HostFolder.open(grant.path);
+        if (grant.access === 'read-write') folder.allowWrites(['']);
+        return { grant, folder };
+      }));
+      const separator = node.platform === 'win32' ? '\\' : '/';
+      return extraFoldersNote(folders.map(({ grant, folder }) => ({
+        ...grant, mountPath: joinMount(mountPath, separator, tree.add(folder)),
+      })));
+    };
 
     const sendRpc = <T = Record<string, unknown>>(
       channel: EncryptedChannel,
       payload: Record<string, unknown>,
       timeoutMs = 20_000,
+      pending: PendingRpcs = pendingRpcs,
     ): Promise<T> => {
       const reqId = randomBytes(8).toString('hex');
       return new Promise<T>((resolve, reject) => {
         const timer = setTimeout(() => {
-          pendingRpcs.delete(reqId);
+          pending.delete(reqId);
           reject(new Error(`Cluster RPC ${String(payload.type)} on ${node.hostname} timed out`));
         }, timeoutMs);
-        pendingRpcs.set(reqId, {
+        pending.set(reqId, {
           resolve: (msg) => {
             clearTimeout(timer);
             resolve(msg as unknown as T);
@@ -428,22 +538,29 @@ export class ClusterManager implements ClusterExecutor {
     const finishTerminal = (patch: Partial<SubagentRun> & { status: SubagentRun['status'] }) => {
       if (terminalSent) return;
       terminalSent = true;
-      this.decrementRemoteCount(node.hostId);
+      slot.release();
+      share?.close();
       callbacks.onTerminal(patch);
     };
 
-    const { socket, channel } = await connectRemoteAuthenticated(
+    const connected = await connectRemoteAuthenticated(
       creds,
       (msg) => {
-        const reqId = typeof msg.reqId === 'string' ? msg.reqId : undefined;
-        if (reqId && pendingRpcs.has(reqId)) {
-          const pending = pendingRpcs.get(reqId)!;
-          pendingRpcs.delete(reqId);
-          if (msg.type === 'remote_error') {
-            pending.reject(new Error(String(msg.error ?? 'Remote cluster error')));
-          } else {
-            pending.resolve(msg);
-          }
+        if (settleRpc(pendingRpcs, msg)) return;
+
+        if (msg.type === 'agent_tool_call') {
+          const toolReqId = msg.reqId;
+          callbacks
+            .onToolCall(String(msg.tool), (msg.args ?? {}) as Record<string, unknown>)
+            .then(
+              (result) => connected.channel.send({ type: 'agent_tool_result', reqId: toolReqId, result }),
+              (err: unknown) =>
+                connected.channel.send({
+                  type: 'agent_tool_result',
+                  reqId: toolReqId,
+                  error: err instanceof Error ? err.message : String(err),
+                }),
+            );
           return;
         }
 
@@ -489,6 +606,7 @@ export class ClusterManager implements ClusterExecutor {
       },
       10_000,
     );
+    const { socket, channel } = connected;
 
     socket.once('close', () => {
       for (const [id, p] of pendingRpcs) {
@@ -505,9 +623,54 @@ export class ClusterManager implements ClusterExecutor {
       }
     });
 
-    this.incrementRemoteCount(node.hostId);
-
     try {
+      let request: SpawnSubagentRequest = {
+        ...req,
+        cwd: undefined,
+        targetHost: undefined,
+        targetWorkspaceRoot: undefined,
+        sharedFolders: undefined,
+      };
+      let sharePayload: { id: string; cwd?: string } | undefined;
+      const notes: string[] = [];
+      const grants = req.sharedFolders ?? [];
+      if (sharedFolder || grants.length > 0) {
+        const root = await sharedFolder?.root();
+        const project = root === undefined ? undefined : await HostFolder.open(root);
+        const projectName = project && tree.add(project);
+        // Folders the orchestrator asked for exist only here, so the worker's own copy cannot replace them.
+        const opened = await this.openShare(node, creds, req, tree, grants.length === 0);
+        if ('share' in opened) {
+          share = opened.share;
+          const mountPath = share.mountPath!;
+          sharePayload = { id: share.id };
+          if (sharedFolder && project && projectName !== undefined) {
+            const plan = await sharedFolder.prepare();
+            project.allowWrites(plan.writablePaths.map((p) => toSharePath(project.root, p)));
+            projectShared = true;
+            sharePayload.cwd = [projectName, toSharePath(project.root, plan.cwd)].filter(Boolean).join('/');
+            remoteWorkspaceRoot = undefined;
+            // Worktrees are created here, inside the shared folder.
+            request = { ...request, workspaceMode: 'shared' };
+            const separator = node.platform === 'win32' ? '\\' : '/';
+            notes.push(
+              sharedProjectNote(node, project.root, joinMount(mountPath, separator, projectName)),
+              plan.memoryBriefing,
+            );
+          }
+          if (grants.length > 0) notes.push(await addFolders(grants, mountPath));
+          request.systemPrompt = [req.systemPrompt, ...notes].filter(Boolean).join('\n\n');
+        } else {
+          remoteWorkspaceRoot = opened.ownCopy;
+          callbacks.onRunUpdate({
+            fallbackNotice: `Shared folder unavailable (${opened.reason}). Using ${node.hostname}'s own copy at ${opened.ownCopy}, which may differ from this PC.`,
+          });
+        }
+      }
+
+      const inlineAttachments = await this.sendAttachments(
+        req.attachments, (payload, timeoutMs) => sendRpc(channel, payload, timeoutMs),
+      );
       const spawned = await sendRpc<{
         remoteRunId: string;
         workspaceRoot?: string;
@@ -520,18 +683,16 @@ export class ClusterManager implements ClusterExecutor {
           workspaceRoot: remoteWorkspaceRoot,
           workspaceName: path.basename(this.options.workspaceRoot),
           gitRemoteUrl: this.localGitRemoteUrl,
-          request: {
-            ...req,
-            targetHost: undefined,
-            targetWorkspaceRoot: undefined,
-          },
+          request,
+          share: sharePayload,
+          toolRelay: true,
           inlineAttachments,
         },
         25_000,
       );
 
       remoteRunId = spawned.remoteRunId;
-      if (spawned.workspaceRoot) {
+      if (spawned.workspaceRoot && !projectShared) {
         remoteWorkspaceRoot = spawned.workspaceRoot;
       }
       connRef = {
@@ -547,68 +708,40 @@ export class ClusterManager implements ClusterExecutor {
         callbacks.onRunUpdate(spawned.run);
       }
     } catch (err) {
-      this.decrementRemoteCount(node.hostId);
+      terminalSent = true; // The caller reports this failure.
+      share?.close();
       socket.destroy();
       throw err;
     }
 
-    const ensureConnection = async (): Promise<{ socket: Socket; channel: EncryptedChannel; ephemeral: boolean }> => {
+    /** Uses the run's connection, or a new one if that is gone. */
+    const withConnection = async <T>(use: (rpc: Rpc) => Promise<T>): Promise<T> => {
       if (connRef && !connRef.socket.destroyed) {
-        return { socket: connRef.socket, channel: connRef.channel, ephemeral: false };
+        const { channel: live } = connRef;
+        return use((payload, timeoutMs) => sendRpc(live, payload, timeoutMs));
       }
-      const fresh = await connectRemoteAuthenticated(creds, () => {}, 8000);
-      return { ...fresh, ephemeral: true };
+      const pending: PendingRpcs = new Map();
+      const fresh = await connectRemoteAuthenticated(creds, (msg) => void settleRpc(pending, msg), 10_000);
+      fresh.socket.once('close', () => {
+        for (const p of pending.values()) p.reject(new Error('Remote worker closed connection'));
+        pending.clear();
+      });
+      try {
+        return await use((payload, timeoutMs) => sendRpc(fresh.channel, payload, timeoutMs, pending));
+      } finally {
+        fresh.socket.destroy();
+      }
     };
 
-    const runRemoteOp = async <T>(
-      payload: Record<string, unknown>,
-      expectedType: string,
-      timeoutMs = 15_000,
-    ): Promise<T> => {
-      if (connRef && !connRef.socket.destroyed) {
-        return sendRpc<T>(connRef.channel, payload, timeoutMs);
-      }
-      const reqId = randomBytes(8).toString('hex');
-      return new Promise<T>((resolve, reject) => {
-        let sockRef: Socket | undefined;
-        let settled = false;
-        const timer = setTimeout(() => {
-          if (settled) return;
-          settled = true;
-          sockRef?.destroy();
-          reject(new Error(`Cluster RPC ${String(payload.type)} timed out`));
-        }, timeoutMs);
-        const done = (err?: Error, res?: T) => {
-          if (settled) return;
-          settled = true;
-          clearTimeout(timer);
-          sockRef?.destroy();
-          if (err) reject(err);
-          else resolve(res!);
-        };
-        void connectRemoteAuthenticated(
-          creds,
-          (m) => {
-            if (m.reqId && m.reqId !== reqId) return;
-            if (m.type === 'remote_error') done(new Error(String(m.error ?? 'Remote error')));
-            else if (m.type === expectedType) done(undefined, m as unknown as T);
-          },
-          timeoutMs,
-        )
-          .then(({ socket: s, channel: ch }) => {
-            sockRef = s;
-            s.once('close', () => done(new Error('Remote worker closed connection')));
-            ch.send({ ...payload, reqId });
-          })
-          .catch((e) => done(e instanceof Error ? e : new Error(String(e))));
-      });
-    };
+    const runRemoteOp = <T>(payload: Record<string, unknown>, timeoutMs = 15_000): Promise<T> =>
+      withConnection((rpc) => rpc<T>(payload, timeoutMs));
 
     return {
       hostId: node.hostId,
       hostname: node.hostname,
       remoteRunId,
       remoteWorkspaceRoot,
+      sharedFolder: projectShared,
       update: async (params: {
         message: string;
         mode: LiveUpdateMode;
@@ -616,23 +749,48 @@ export class ClusterManager implements ClusterExecutor {
         newModel?: string;
         newEffort?: EffortLevel;
         attachments?: AttachmentRef[];
+        sharedFolders?: SharedFolderGrant[];
       }): Promise<LiveUpdateRecord['status']> => {
-        const inline = await this.encodeInlineAttachments(params.attachments);
-        const res = await runRemoteOp<{ status: LiveUpdateRecord['status'] }>(
+        let { message } = params;
+        if (params.sharedFolders?.length) {
+          if (!share?.mountPath) {
+            throw new Error(`${node.hostname} has no shared folders for this subagent. Start a new one with sharedFolders.`);
+          }
+          message = `${await addFolders(params.sharedFolders, share.mountPath)}\n\n${message}`;
+        }
+        const resuming = terminalSent;
+        if (resuming && share) {
+          if (socket.destroyed) throw new Error(`Lost connection to ${node.hostname}.`);
+          await share.open();
+        }
+        if (resuming && !socket.destroyed) {
+          terminalSent = false;
+          slot.take();
+        }
+        const undoResume = () => {
+          if (!resuming || terminalSent) return;
+          terminalSent = true;
+          slot.release();
+          share?.close();
+        };
+        const res = await withConnection(async (rpc) => rpc<{ status: LiveUpdateRecord['status'] }>(
           {
             type: 'cluster_update_subagent',
             remoteRunId,
             workspaceRoot: remoteWorkspaceRoot,
-            message: params.message,
+            message,
             mode: params.mode,
             newProvider: params.newProvider,
             newModel: params.newModel,
             newEffort: params.newEffort,
-            inlineAttachments: inline,
+            inlineAttachments: await this.sendAttachments(params.attachments, rpc),
           },
-          'cluster_updated',
           20_000,
-        );
+        )).catch((err: unknown) => {
+          undoResume();
+          throw err;
+        });
+        if (res.status === 'failed') undoResume();
         return res.status ?? 'delivered_next_turn';
       },
       cancel: async () => {
@@ -643,12 +801,9 @@ export class ClusterManager implements ClusterExecutor {
               remoteRunId,
               workspaceRoot: remoteWorkspaceRoot,
             },
-            'cluster_cancelled',
             8000,
           );
         } finally {
-          const conn = await ensureConnection().catch(() => undefined);
-          if (conn && conn.ephemeral) conn.socket.destroy();
           if (connRef && !connRef.socket.destroyed) {
             connRef.socket.end();
           }
@@ -662,22 +817,52 @@ export class ClusterManager implements ClusterExecutor {
             remoteRunId,
             workspaceRoot: remoteWorkspaceRoot,
           },
-          'cluster_diff',
           15_000,
         );
         return res.diff ?? '';
       },
       exportPatchBundle: async (): Promise<PatchBundle> => {
-        const res = await runRemoteOp<{ bundle: PatchBundle }>(
-          {
-            type: 'cluster_export_patch',
-            remoteRunId,
-            workspaceRoot: remoteWorkspaceRoot,
-          },
-          'cluster_patch_bundle',
-          20_000,
-        );
-        return res.bundle;
+        return withConnection(async (rpc) => {
+          const { bundle } = await rpc<{ bundle: OfferedPatchBundle }>(
+            { type: 'cluster_export_patch', remoteRunId, workspaceRoot: remoteWorkspaceRoot },
+            PATCH_TIMEOUT_MS,
+          );
+          const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'vexil-patch-'));
+          try {
+            const fetchExport = async (id: string) => {
+              const file = path.join(tempDir, randomBytes(8).toString('hex'));
+              const handle = await fs.open(file, 'wx', 0o600);
+              try {
+                for (let offset = 0; ; ) {
+                  const { data } = await rpc<{ data: string }>({ type: 'cluster_read_export', id, offset });
+                  const chunk = Buffer.from(data, 'base64');
+                  if (chunk.length === 0) return file;
+                  await handle.writeFile(chunk);
+                  offset += chunk.length;
+                }
+              } finally {
+                await handle.close();
+              }
+            };
+            const untrackedFiles: PatchBundle['untrackedFiles'] = [];
+            for (const { relativePath, contentBase64, exportId } of bundle.untrackedFiles) {
+              // Only paths made here may be copied from, so nothing else of the reply is passed on.
+              untrackedFiles.push(
+                exportId ? { relativePath, sourcePath: await fetchExport(exportId) } : { relativePath, contentBase64 },
+              );
+            }
+            return {
+              diff: bundle.diff,
+              diffFile: bundle.diffExport && (await fetchExport(bundle.diffExport)),
+              changedFiles: bundle.changedFiles,
+              untrackedFiles,
+              tempDir,
+            };
+          } catch (err) {
+            await fs.rm(tempDir, { recursive: true, force: true });
+            throw err;
+          }
+        });
       },
       applyOnRemote: async (): Promise<{ appliedFiles: string[] }> => {
         const res = await runRemoteOp<{ appliedFiles: string[] }>(
@@ -686,7 +871,6 @@ export class ClusterManager implements ClusterExecutor {
             remoteRunId,
             workspaceRoot: remoteWorkspaceRoot,
           },
-          'cluster_applied',
           20_000,
         );
         return { appliedFiles: res.appliedFiles ?? [] };
@@ -709,6 +893,55 @@ export class ClusterManager implements ClusterExecutor {
       conn.socket.destroy();
     }
     this.activeConnections.clear();
+  }
+
+  /** Mounts `tree` on the worker, or finds the worker's own clone of this project if that is impossible. */
+  private async openShare(
+    node: ClusterNodeInfo,
+    creds: RemoteHostCredentials,
+    req: SpawnSubagentRequest,
+    tree: SharedTree,
+    mayUseOwnCopy: boolean,
+  ): Promise<{ share: HostShare } | { ownCopy: string; reason: string }> {
+    const share = new HostShare(
+      creds,
+      tree,
+      randomBytes(8).toString('hex'),
+      (req.permissionMode ?? 'read-only') === 'read-only',
+    );
+    try {
+      await share.open();
+      return { share };
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : String(err);
+      if (!mayUseOwnCopy) throw new Error(`Could not share folders with ${node.hostname}: ${reason}`);
+      const ownCopy =
+        this.config.nodeOverrides[node.hostId]?.workspaceRoot?.trim() ||
+        this.findSameProject(node.workspaces)?.workspaceRoot;
+      // Never fall back to an unrelated workspace that happens to be open there.
+      if (!ownCopy) {
+        throw new Error(`Could not share the project folder with ${node.hostname}: ${reason}`);
+      }
+      return { ownCopy, reason };
+    }
+  }
+
+  private takeRemoteSlot(hostId: string): { take: () => void; release: () => void } {
+    let held = false;
+    const slot = {
+      take: () => {
+        if (held) return;
+        held = true;
+        this.incrementRemoteCount(hostId);
+      },
+      release: () => {
+        if (!held) return;
+        held = false;
+        this.decrementRemoteCount(hostId);
+      },
+    };
+    slot.take();
+    return slot;
   }
 
   private incrementRemoteCount(hostId: string): void {
@@ -788,6 +1021,7 @@ export class ClusterManager implements ClusterExecutor {
     port: number;
   }): Promise<void> {
     const reqId = randomBytes(6).toString('hex');
+    const ownBefore = this.remoteActiveCounts.get(target.trusted.hostId) ?? 0;
     const creds: RemoteHostCredentials = {
       hostId: target.trusted.hostId,
       address: target.address,
@@ -801,6 +1035,7 @@ export class ClusterManager implements ClusterExecutor {
         providers?: ClusterNodeProviderSummary[];
         workspaces?: RemoteWorkspaceSummary[];
         activeSubagents?: number;
+        maxConcurrentSubagents?: number;
       }>((resolve, reject) => {
         let sockRef: Socket | undefined;
         let settled = false;
@@ -814,6 +1049,7 @@ export class ClusterManager implements ClusterExecutor {
           providers?: ClusterNodeProviderSummary[];
           workspaces?: RemoteWorkspaceSummary[];
           activeSubagents?: number;
+          maxConcurrentSubagents?: number;
         }) => {
           if (settled) return;
           settled = true;
@@ -838,6 +1074,10 @@ export class ClusterManager implements ClusterExecutor {
                   : [],
                 activeSubagents:
                   typeof msg.activeSubagents === 'number' ? msg.activeSubagents : 0,
+                maxConcurrentSubagents:
+                  typeof msg.maxConcurrentSubagents === 'number' && msg.maxConcurrentSubagents >= 1
+                    ? msg.maxConcurrentSubagents
+                    : undefined,
               });
             }
           },
@@ -855,14 +1095,20 @@ export class ClusterManager implements ClusterExecutor {
         fetchedAt: Date.now(),
         providers: result.providers ?? [],
         workspaces: result.workspaces ?? [],
-        activeSubagents: result.activeSubagents ?? 0,
+        // Own runs may have started or ended during the probe; assume the lower number belongs to others.
+        otherSubagents: Math.max(
+          0,
+          (result.activeSubagents ?? 0) -
+            Math.max(ownBefore, this.remoteActiveCounts.get(target.trusted.hostId) ?? 0),
+        ),
+        maxConcurrentSubagents: result.maxConcurrentSubagents,
       });
     } catch (err) {
       this.capabilitiesByHost.set(target.trusted.hostId, {
         fetchedAt: Date.now(),
         providers: [],
         workspaces: [],
-        activeSubagents: 0,
+        otherSubagents: 0,
         error: err instanceof Error ? err.message : String(err),
       });
     }
@@ -875,40 +1121,55 @@ export class ClusterManager implements ClusterExecutor {
     if (overrideRoot && overrideRoot.trim()) {
       return overrideRoot.trim();
     }
+    return (
+      this.findSameProject(remoteWorkspaces) ??
+      remoteWorkspaces.find((ws) => ws.running) ??
+      remoteWorkspaces[0]
+    )?.workspaceRoot;
+  }
+
+  private findSameProject(
+    remoteWorkspaces: readonly RemoteWorkspaceSummary[],
+  ): RemoteWorkspaceSummary | undefined {
     const localGit = normalizeGitUrl(this.localGitRemoteUrl);
     if (localGit) {
       const gitMatch = remoteWorkspaces.find(
         (ws) => normalizeGitUrl(ws.gitRemoteUrl) === localGit,
       );
-      if (gitMatch) return gitMatch.workspaceRoot;
+      if (gitMatch) return gitMatch;
     }
     const localName = path.basename(this.options.workspaceRoot).toLowerCase();
-    const nameMatch = remoteWorkspaces.find((ws) => ws.name.toLowerCase() === localName);
-    if (nameMatch) return nameMatch.workspaceRoot;
-    return remoteWorkspaces.find((ws) => ws.running)?.workspaceRoot ?? remoteWorkspaces[0]?.workspaceRoot;
+    return remoteWorkspaces.find((ws) => ws.name.toLowerCase() === localName);
   }
 
-  private async encodeInlineAttachments(
-    attachments?: readonly AttachmentRef[],
+  private async sendAttachments(
+    attachments: readonly AttachmentRef[] | undefined,
+    rpc: Rpc,
   ): Promise<InlineClusterAttachment[] | undefined> {
-    if (!attachments || attachments.length === 0) return undefined;
     const out: InlineClusterAttachment[] = [];
-    for (const att of attachments) {
+    let inlineBytes = 0;
+    for (const att of attachments ?? []) {
       if (!att.path) continue;
-      try {
-        const stat = await fs.stat(att.path);
-        if (!stat.isFile() || stat.size > MAX_INLINE_ATTACHMENT_BYTES) continue;
-        const buf = await fs.readFile(att.path);
-        out.push({
-          name: path.basename(att.path),
-          kind: att.kind,
-          mimeType: att.mimeType,
-          dataBase64: buf.toString('base64'),
-          originalPath: att.path,
-        });
-      } catch {
-        // Skip unreadable attachments.
+      const stat = await fs.stat(att.path).catch(() => undefined);
+      if (!stat?.isFile()) continue;
+      const item: InlineClusterAttachment = {
+        name: path.basename(att.path),
+        kind: att.kind,
+        mimeType: att.mimeType,
+        originalPath: att.path,
+      };
+      if (inlineBytes + stat.size <= MAX_INLINE_ATTACHMENT_BYTES) {
+        inlineBytes += stat.size;
+        item.dataBase64 = (await fs.readFile(att.path)).toString('base64');
+      } else {
+        item.uploadId = randomBytes(8).toString('hex');
+        for await (const chunk of createReadStream(att.path, { highWaterMark: SHARE_CHUNK_BYTES })) {
+          await rpc({
+            type: 'cluster_upload_chunk', uploadId: item.uploadId, data: (chunk as Buffer).toString('base64'),
+          });
+        }
       }
+      out.push(item);
     }
     return out.length > 0 ? out : undefined;
   }
