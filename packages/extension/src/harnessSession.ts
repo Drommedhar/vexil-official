@@ -92,7 +92,7 @@ import type { WorkerSpawnOptions } from './remoteGateway.js';
 
 declare const __VEXIL_VERSION__: string | undefined;
 const VEXIL_RUNTIME_VERSION =
-  typeof __VEXIL_VERSION__ === 'string' ? __VEXIL_VERSION__ : '0.1.38';
+  typeof __VEXIL_VERSION__ === 'string' ? __VEXIL_VERSION__ : '0.1.39';
 
 const PRESETS_STORAGE_KEY = 'vexil.presets.v1';
 const ORCH_CONFIG_STORAGE_KEY = 'vexil.orchestratorConfig.v1';
