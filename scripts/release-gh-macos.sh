@@ -3,7 +3,7 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 OUT_DIR="$ROOT/dist"
-REPO="Drommedhar/Vexil"
+REPO="Drommedhar/vexil-official"
 VERSION=""
 SKIP_BUILD=0
 SKIP_TESTS=0

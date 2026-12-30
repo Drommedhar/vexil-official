@@ -135,7 +135,7 @@ export const VexilUpdateCard: React.FC<VexilUpdateCardProps> = ({ config, status
             style={{ width: 200 }}
             value={repoInput}
             onChange={(e) => setRepoInput(e.target.value)}
-            placeholder="Drommedhar/Vexil"
+            placeholder="Drommedhar/vexil-official"
           />
           <button
             type="button"

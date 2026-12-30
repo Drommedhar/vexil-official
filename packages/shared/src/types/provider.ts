@@ -155,14 +155,14 @@ export type VexilUpdateMode = z.infer<typeof VexilUpdateModeSchema>;
 
 export const VexilUpdateConfigSchema = z.object({
   mode: VexilUpdateModeSchema.default('notify'),
-  repo: z.string().min(1).default('Drommedhar/Vexil'),
+  repo: z.string().min(1).default('Drommedhar/vexil-official'),
   checkIntervalMinutes: z.number().int().min(15).max(10080).default(60),
 });
 export type VexilUpdateConfig = z.infer<typeof VexilUpdateConfigSchema>;
 
 export const DEFAULT_VEXIL_UPDATE_CONFIG: VexilUpdateConfig = {
   mode: 'notify',
-  repo: 'Drommedhar/Vexil',
+  repo: 'Drommedhar/vexil-official',
   checkIntervalMinutes: 60,
 };
 

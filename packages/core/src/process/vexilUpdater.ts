@@ -458,6 +458,9 @@ export class VexilSelfUpdater {
       if (typeof raw.repo === 'string' && /^[^/\s]+\/[^/\s]+$/.test(raw.repo.trim())) {
         this.repo = raw.repo.trim();
       }
+      // Versions up to 0.1.38 stored the former repository, which stays private.
+      const formerRepo = this.repo.toLowerCase() === 'drommedhar/vexil';
+      if (formerRepo) this.repo = DEFAULT_VEXIL_UPDATE_CONFIG.repo;
       if (typeof raw.checkIntervalMinutes === 'number' && Number.isFinite(raw.checkIntervalMinutes)) {
         this.checkIntervalMinutes = Math.max(15, Math.min(10080, Math.round(raw.checkIntervalMinutes)));
       }
@@ -465,7 +468,7 @@ export class VexilSelfUpdater {
         this.dismissedVersion = raw.dismissedVersion.trim();
       }
       // Versions up to 0.1.38 could store a GitHub token here. Remove it from disk.
-      if ('githubToken' in raw) await this.saveConfig();
+      if (formerRepo || 'githubToken' in raw) await this.saveConfig();
     } catch {
       // Fresh config — keep defaults.
     }

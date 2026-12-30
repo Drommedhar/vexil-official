@@ -6,7 +6,7 @@ See [workspace helper controls and protocol](packages/extension/HELPER.md) for s
 
 ## Download
 
-Get the installer from the [latest release](https://github.com/Drommedhar/Vexil/releases/latest):
+Get the installer from the [latest release](https://github.com/Drommedhar/vexil-official/releases/latest):
 
 - **Windows:** `VexilSetup-<version>.exe`
 - **macOS:** `VexilSetup-macos-<version>.dmg`
@@ -143,7 +143,15 @@ gh run watch "$(gh run list --workflow release.yml --limit 1 --json databaseId -
 
 Only people with write access to the repository can start it. It uses the token GitHub gives each run, so no personal access token is needed.
 
-Mac builds get an ad-hoc signature by default. To sign them with your own certificate, add the repository secrets `MACOS_CERTIFICATE_P12` (the exported certificate, base64-encoded) and `MACOS_CERTIFICATE_PASSWORD`.
+Mac builds are signed and notarized by Apple. This needs these repository secrets, the same ones Novalist uses. Without them, only a `dry_run` works, and its Mac build is unsigned.
+
+| Secret | Content |
+| --- | --- |
+| `MAC_CSC_LINK` | Developer ID Application certificate with its private key (`.p12`), base64-encoded |
+| `MAC_CSC_KEY_PASSWORD` | Password of the `.p12` file |
+| `APPLE_API_KEY_BASE64` | App Store Connect API key (`.p8`), base64-encoded |
+| `APPLE_API_KEY_ID` | ID of that key |
+| `APPLE_API_ISSUER` | Issuer ID of the App Store Connect API |
 
 To build and upload a release from your own machine instead, set the version with `pnpm version:set 0.2.0`, commit it, then run `pnpm release:gh` on Windows and `pnpm release:gh:mac` on macOS.
 

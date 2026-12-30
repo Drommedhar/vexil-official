@@ -69,6 +69,24 @@ sign_target() {
   fi
 }
 
+# Notarization uses the same variables as Novalist: APPLE_API_KEY (path of the .p8 file),
+# APPLE_API_KEY_ID and APPLE_API_ISSUER.
+notarize() {
+  local result id status
+  result="$(xcrun notarytool submit "$1" --key "$APPLE_API_KEY" --key-id "$APPLE_API_KEY_ID" \
+    --issuer "$APPLE_API_ISSUER" --wait --timeout 30m --output-format json)" || true
+  id="$(plutil -extract id raw -o - - <<<"$result" 2>/dev/null || true)"
+  status="$(plutil -extract status raw -o - - <<<"$result" 2>/dev/null || true)"
+  if [[ "$status" != "Accepted" ]]; then
+    echo "Notarization of $1 failed: ${status:-no answer} $result" >&2
+    if [[ -n "$id" ]]; then
+      xcrun notarytool log "$id" --key "$APPLE_API_KEY" --key-id "$APPLE_API_KEY_ID" --issuer "$APPLE_API_ISSUER" >&2 || true
+    fi
+    return 1
+  fi
+  echo "Notarized $1"
+}
+
 if [[ "$(uname -s)" != "Darwin" ]]; then
   echo "build-installer-macos.sh must be run on macOS." >&2
   exit 1
@@ -94,6 +112,10 @@ VSCODE_VSIX="$OUT_DIR/vexil-harness-$VERSION.vsix"
 HELPER_ZIP="$OUT_DIR/vexil-helper-macos-$VERSION.zip"
 
 if [[ "$SKIP_NODE_BUILD" -eq 0 || ! -f "$VSCODE_VSIX" || ! -f "$HELPER_ZIP" ]]; then
+  # Before packaging, so the VSIX holds the signed program too. Notarization checks both.
+  if [[ -f "$BUNDLE/VexilTray" ]]; then
+    sign_target "$BUNDLE/VexilTray"
+  fi
   (
     cd "$EXTENSION"
     if [[ -f "node_modules/@vscode/vsce/vsce" ]]; then
@@ -113,9 +135,6 @@ if [[ "$SKIP_NODE_BUILD" -eq 0 || ! -f "$VSCODE_VSIX" || ! -f "$HELPER_ZIP" ]]; 
   if [[ -f "$BUNDLE/VexilTray" ]]; then
     cp "$BUNDLE/VexilTray" "$TMP_HELPER/"
     chmod +x "$TMP_HELPER/VexilTray"
-    if command -v codesign >/dev/null 2>&1; then
-      sign_target "$TMP_HELPER/VexilTray"
-    fi
   fi
   cp "$EXTENSION/HELPER.md" "$TMP_HELPER/"
   rm -f "$HELPER_ZIP"
@@ -204,6 +223,12 @@ if command -v codesign >/dev/null 2>&1; then
   echo "Verified code signature for $APP_DIR"
 fi
 
+if [[ -n "${APPLE_API_KEY:-}" ]]; then
+  ditto -c -k --keepParent "$APP_DIR" "$TMP_BUILD/notarize.zip"
+  notarize "$TMP_BUILD/notarize.zip"
+  xcrun stapler staple "$APP_DIR"
+fi
+
 # Package distributable ZIP
 ZIP_OUT="$OUT_DIR/VexilSetup-macos-$VERSION.zip"
 rm -f "$ZIP_OUT"
@@ -219,7 +244,13 @@ if [[ "$SKIP_DMG" -eq 0 ]] && command -v hdiutil >/dev/null 2>&1; then
   rm -f "$DMG_OUT"
   if hdiutil create -volname "Vexil Setup $VERSION" -srcfolder "$DMG_STAGE" -ov -format UDZO "$DMG_OUT" >/dev/null 2>&1; then
     if [[ -n "$SIGN_IDENTITY" ]] && command -v codesign >/dev/null 2>&1; then
-      codesign --force --timestamp --sign "$SIGN_IDENTITY" "$DMG_OUT" || true
+      codesign --force --timestamp --sign "$SIGN_IDENTITY" "$DMG_OUT"
+    fi
+    if [[ -n "${APPLE_API_KEY:-}" ]]; then
+      notarize "$DMG_OUT"
+      xcrun stapler staple "$DMG_OUT"
+      spctl --assess --type open --context context:primary-signature --verbose "$DMG_OUT"
+      spctl --assess --type execute --verbose "$APP_DIR"
     fi
     echo "Built macOS installer DMG: $DMG_OUT"
   else

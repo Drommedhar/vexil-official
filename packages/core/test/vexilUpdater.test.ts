@@ -28,7 +28,7 @@ describe('VexilSelfUpdater', () => {
 
     const server = http.createServer((req, res) => {
       if (req.headers.authorization) sawAuthHeader = true;
-      if (req.url === '/repos/Drommedhar/Vexil/releases/latest') {
+      if (req.url === '/repos/Drommedhar/vexil-official/releases/latest') {
         if (!released) {
           res.writeHead(404, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({ message: 'Not Found' }));
@@ -39,13 +39,13 @@ describe('VexilSelfUpdater', () => {
         res.end(
           JSON.stringify({
             tag_name: 'v0.1.30',
-            html_url: 'https://github.com/Drommedhar/Vexil/releases/tag/v0.1.30',
+            html_url: 'https://github.com/Drommedhar/vexil-official/releases/tag/v0.1.30',
             body: 'Release notes for 0.1.30',
             assets: [
               {
                 id: 99,
                 name: 'VexilSetup-0.1.30.exe',
-                url: `http://${host}/repos/Drommedhar/Vexil/releases/assets/99`,
+                url: `http://${host}/repos/Drommedhar/vexil-official/releases/assets/99`,
                 browser_download_url: `http://${host}/download/VexilSetup-0.1.30.exe`,
                 size: fakeInstallerBytes.length,
               },
@@ -85,7 +85,7 @@ describe('VexilSelfUpdater', () => {
     const configFile = path.join(tmpDir, 'vexil-update-config.json');
     await fs.writeFile(
       configFile,
-      JSON.stringify({ mode: 'notify', checkIntervalMinutes: 180, githubToken: 'old-token' }),
+      JSON.stringify({ mode: 'notify', repo: 'Drommedhar/Vexil', checkIntervalMinutes: 180, githubToken: 'old-token' }),
     );
     const launched: Array<{ filePath: string; args: string[]; showUi: boolean }> = [];
     const previousToken = process.env.GITHUB_TOKEN;
@@ -105,7 +105,9 @@ describe('VexilSelfUpdater', () => {
     });
     await updater.initialize();
     expect(updater.getConfig().checkIntervalMinutes).toBe(180);
-    expect(await fs.readFile(configFile, 'utf8')).not.toContain('oken');
+    const migrated = await fs.readFile(configFile, 'utf8');
+    expect(migrated).not.toContain('oken');
+    expect(JSON.parse(migrated).repo).toBe('Drommedhar/vexil-official');
 
     // 1. No release yet
     const missing = await updater.checkForUpdate({ allowAutoInstall: false });

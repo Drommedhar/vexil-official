@@ -7,7 +7,7 @@ param(
     [switch]$Draft,
     [switch]$Prerelease,
     [string]$Notes,
-    [string]$Repo = 'Drommedhar/Vexil'
+    [string]$Repo = 'Drommedhar/vexil-official'
 )
 
 $ErrorActionPreference = 'Stop'
