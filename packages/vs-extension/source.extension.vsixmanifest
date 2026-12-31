@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <PackageManifest Version="2.0.0" xmlns="http://schemas.microsoft.com/developer/vsx-schema/2011" xmlns:d="http://schemas.microsoft.com/developer/vsx-schema-design/2011">
   <Metadata>
-    <Identity Id="Vexil.VisualStudio.8b4c9e21-5f3a-4d8e-b712-9a6e4c01d52f" Version="0.1.40" Language="en-US" Publisher="Vexil" />
+    <Identity Id="Vexil.VisualStudio.8b4c9e21-5f3a-4d8e-b712-9a6e4c01d52f" Version="0.1.41" Language="en-US" Publisher="Vexil" />
     <DisplayName>Vexil — Multi-Provider AI Agent Harness</DisplayName>
     <Description xml:space="preserve">Orchestrate Codex, Claude Code, and Antigravity in Visual Studio 2026 (and 2022) with live 5h/weekly quotas, split-bucket detection, live steering, shared cross-provider memory, and detached background sessions.</Description>
     <Icon>Resources\vexil.png</Icon>
