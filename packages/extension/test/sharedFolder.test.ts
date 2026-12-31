@@ -140,8 +140,8 @@ describe('SmbServer', () => {
     const mount = (password: string) =>
       execCapture('/sbin/mount_smbfs', ['-N', '-o', 'nobrowse', `//vexil:${password}@127.0.0.1:${port}/vexil`, dir], { timeoutMs: 15_000 });
     const sh = async (script: string) => {
-      const res = await execCapture('/bin/sh', ['-c', `cd "$0" && ${script}`, dir], { timeoutMs: 30_000 });
-      if (res.exitCode !== 0) throw new Error(`${script}\n${res.stderr}`);
+      const res = await execCapture('/bin/sh', ['-c', `cd "$0" && ${script}`, dir], { timeoutMs: 180_000 });
+      if (res.exitCode !== 0) throw new Error(`${script}${res.timedOut ? ' (timed out)' : ''}\n${res.stderr}`);
       return res.stdout;
     };
     try {
@@ -151,7 +151,8 @@ describe('SmbServer', () => {
       await sh('mkdir -p d/e && echo "a b" > "d/e/x y" && mv d moved && rm src/a.txt && rmdir src');
       expect(await fs.readFile(path.join(root, 'moved/e/x y'), 'utf8')).toBe('a b\n');
       await sh('head -c 9000000 /dev/urandom > big && cp big big2 && cmp big big2 && rm big');
-      await sh('printf end | dd of=huge bs=1 seek=5000000000 conv=notrunc 2>/dev/null');
+      // macOS fills the gap with 5 GB of zeros, which takes a while on slow machines.
+      await sh('printf end | dd of=huge bs=1 seek=5000000000 conv=notrunc');
       expect((await fs.stat(path.join(root, 'huge'))).size).toBe(5_000_000_003);
       expect(await sh('tail -c 3 huge')).toBe('end');
       expect((await fs.readdir(root)).sort()).toEqual(['big2', 'huge', 'moved']);
@@ -159,7 +160,7 @@ describe('SmbServer', () => {
       await execCapture('/sbin/umount', ['-f', dir], { timeoutMs: 10_000 });
       smb.close();
     }
-  }, 60_000);
+  }, 240_000);
 });
 
 /** A coordinator and a worker PC on loopback, joined by the real gateway, share process and OS mount. */

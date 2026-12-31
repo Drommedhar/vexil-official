@@ -203,6 +203,7 @@ export class HarnessSession {
   private persistChain: Promise<void> = Promise.resolve();
   private startingTurn = false;
   private manualStopRequested = false;
+  private disposed = false;
   private handingOver = false;
   private pendingForcedSwitch:
     | {
@@ -2497,6 +2498,10 @@ export class HarnessSession {
           await this.conversationStore.save(snapshot);
         }
         this.conversationList = await this.conversationStore.list();
+      })
+      .catch((err: unknown) => {
+        // A turn that ends while the session closes has nobody left to report this to.
+        if (!this.disposed) throw err;
       });
     this.persistChain = run;
     return run;
@@ -3559,6 +3564,7 @@ export class HarnessSession {
   }
 
   dispose(): void {
+    this.disposed = true;
     void this.runStore.close();
     this.manualStopRequested = true;
     this.pendingForcedSwitch = undefined;
