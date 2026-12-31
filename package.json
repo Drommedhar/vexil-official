@@ -3,6 +3,7 @@
   "private": true,
   "packageManager": "pnpm@11.24.0",
   "version": "0.1.0",
+  "license": "MIT",
   "description": "Vexil — Multi-provider AI agent harness for VS Code (Codex, Claude Code, Antigravity)",
   "scripts": {
     "deploy": "pwsh -NoProfile -File scripts/deploy.ps1",

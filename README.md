@@ -162,3 +162,7 @@ Run `pnpm run deploy` from the repository root with PowerShell 7.3+, Node.js 20+
 Deployment checks for busy workspaces, installs and verifies the VS Code bundle, then restarts previously running workspaces using the installed helper. All IDE windows using the same private storage directory share one service and one tray icon. See [helper controls](packages/extension/HELPER.md).
 
 The color logo lives in `packages/extension/media/vexil.svg`. After changing its paths, run `./scripts/build-vexil-icons.ps1` on Windows to regenerate the PNG and Windows icons before building. The Activity Bar uses the monochrome silhouette in `media/icon.svg`.
+
+## License
+
+[MIT](LICENSE)
