@@ -136,6 +136,14 @@ interface PendingPeerRequestEntry {
 
 /** Full policy is repeated at least this often in case a provider compacted its history silently. */
 const FULL_POLICY_EVERY_TURNS = 10;
+
+function responseStyle(policy: OrchestratorPolicy, resumed: boolean): string {
+  if (policy.cavemanEnabled === false) {
+    return resumed ? 'Resume normal prose unless the user requests another style.' : '';
+  }
+  return 'Use the caveman skill if available for this turn unless the user requests another style. Keep prose terse, technical details exact, and warnings clear. Leave code and requested deliverables in their intended style.';
+}
+
 const LIVE_STATUSES: ReadonlySet<SubagentRun['status']> = new Set([
   'queued',
   'running',
@@ -1232,7 +1240,14 @@ export class SubagentManager {
           .filter(Boolean)
           .join('\n');
 
-    const fullSystemPrompt = [roleHeader, fileRule, effectiveReq.systemPrompt, localFoldersNote(effectiveReq.sharedFolders), memoryBriefing]
+    const fullSystemPrompt = [
+      roleHeader,
+      fileRule,
+      responseStyle(policy, false),
+      effectiveReq.systemPrompt,
+      localFoldersNote(effectiveReq.sharedFolders),
+      memoryBriefing,
+    ]
       .filter((part): part is string => Boolean(part && part.trim().length > 0))
       .join('\n\n');
 
@@ -1716,7 +1731,7 @@ export class SubagentManager {
           runId: run.id,
           model: run.model,
           effort: run.effort,
-          prompt: promptToSend,
+          prompt: resumeId ? `${responseStyle(ctx.policy, true)}\n${promptToSend}` : promptToSend,
           systemPrompt: ctx.systemPrompt,
           cwd: run.cwd,
           addDirs: ctx.addDirs,
@@ -2225,7 +2240,7 @@ export class SubagentManager {
           runId: run.id,
           model: run.model,
           effort: run.effort,
-          prompt: resumePrompt,
+          prompt: `${responseStyle(this.options.getPolicy?.() ?? DEFAULT_ORCHESTRATOR_POLICY, true)}\n${resumePrompt}`,
           cwd: run.cwd,
           addDirs: mergeAddDirs(
             [...this.options.memoryManager.getAllActiveDirs(), ...this.grantedDirs(run)],

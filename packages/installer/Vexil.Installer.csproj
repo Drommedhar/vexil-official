@@ -58,6 +58,12 @@
   </ItemGroup>
 
   <ItemGroup>
+    <EmbeddedResource Include="caveman\SKILL.md">
+      <LogicalName>Vexil.Payload.caveman.SKILL.md</LogicalName>
+    </EmbeddedResource>
+    <EmbeddedResource Include="caveman\LICENSE">
+      <LogicalName>Vexil.Payload.caveman.LICENSE</LogicalName>
+    </EmbeddedResource>
     <EmbeddedResource Include="$(HelperZipPath)" Condition="Exists('$(HelperZipPath)')">
       <LogicalName>Vexil.Payload.helper.zip</LogicalName>
     </EmbeddedResource>

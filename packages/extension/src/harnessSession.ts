@@ -255,6 +255,7 @@ export class HarnessSession {
     this.workspaceRoot = workspaceRoot;
     const resolvedMemoryDir = path.resolve(workspaceRoot, memoryDir);
     this.usageDisplayMode = usageDisplayMode;
+    this.orchestratorPolicy = { ...DEFAULT_ORCHESTRATOR_POLICY, ...preferences.orchestratorPolicy };
     this.conversationStore = new ConversationStore(storageDir, this.workspaceRoot);
     this.activeConversation = this.conversationStore.createEmpty();
     const accounts = readProviderAccounts();
@@ -280,6 +281,7 @@ export class HarnessSession {
     const claudeAdapter = new AccountPool(
       'claude', accounts.claude,
       (name, accountEnv, onQuotaUpdated) => new ClaudeAdapter({
+        getContextWindow: () => this.orchestratorPolicy.claudeContextWindow,
         explicitCliPath: cliPaths.claude || undefined,
         quotaCacheFile: path.join(storageDir, name === 'default'
           ? 'claude-quota-cache.json' : `claude-quota-cache-${name}.json`),
@@ -371,7 +373,6 @@ export class HarnessSession {
               }))
           : [],
     });
-    this.orchestratorPolicy = preferences.orchestratorPolicy ?? DEFAULT_ORCHESTRATOR_POLICY;
     this.usageCapPolicy = preferences.usageCapPolicy ?? DEFAULT_USAGE_CAP_POLICY;
     this.showHiddenModels = preferences.showHiddenModels ?? false;
     this.presets = preferences.presets ?? [...DEFAULT_PRESETS];
@@ -926,7 +927,7 @@ export class HarnessSession {
           this.orchestratorPolicy = msg.policy;
           this.publish({ type: 'preference', key: ORCH_POLICY_STORAGE_KEY, value: this.orchestratorPolicy });
           this.pushState();
-          this.toast('info', 'Updated orchestrator subagent restrictions.');
+          this.toast('info', 'Updated agent settings.');
           return;
 
         case 'update_usage_cap_policy':

@@ -37,6 +37,7 @@ import { NetworkSettingsCard } from './NetworkSettingsCard.js';
 import { ClusterSettingsCard } from './ClusterSettingsCard.js';
 import { VexilUpdateCard } from './VexilUpdateCard.js';
 import { AccountSettings } from './AccountSettings.js';
+import { ClaudeContextWindow } from './ClaudeContextWindow.js';
 import { GaugeIcon, ShieldIcon, SettingsIcon } from './Icons.js';
 
 interface SettingsViewProps {
@@ -227,6 +228,19 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             <SettingsIcon size={14} className="vx-ico-accent" />
             <span>Display &amp; Provider Accounts</span>
           </h3>
+
+          <ClaudeContextWindow
+            tokens={policy.claudeContextWindow}
+            onChange={(claudeContextWindow) => savePolicy({ claudeContextWindow })}
+          />
+          <label className="dh-checkbox-row">
+            <input
+              type="checkbox"
+              checked={policy.cavemanEnabled ?? true}
+              onChange={(e) => savePolicy({ cavemanEnabled: e.target.checked })}
+            />
+            <span>Use Caveman for concise orchestrator and worker replies</span>
+          </label>
 
           <div className="dh-settings-row">
             <span>Usage Display Mode</span>

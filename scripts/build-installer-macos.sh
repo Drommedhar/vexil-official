@@ -174,6 +174,8 @@ chmod +x "$APP_DIR/Contents/MacOS/VexilSetup"
 # Copy payloads and branding assets
 cp "$HELPER_ZIP" "$APP_DIR/Contents/Resources/Payloads/helper.zip"
 cp "$VSCODE_VSIX" "$APP_DIR/Contents/Resources/Payloads/vscode.vsix"
+mkdir -p "$APP_DIR/Contents/Resources/Payloads/caveman"
+cp "$ROOT/packages/installer/caveman/"{LICENSE,SKILL.md} "$APP_DIR/Contents/Resources/Payloads/caveman/"
 if [[ -f "$EXTENSION/media/vexil.png" ]]; then
   cp "$EXTENSION/media/vexil.png" "$APP_DIR/Contents/Resources/vexil.png"
   # Generate .icns if sips + iconutil are available

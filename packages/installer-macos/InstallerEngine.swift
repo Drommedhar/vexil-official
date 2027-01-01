@@ -296,6 +296,10 @@ final class InstallerEngine {
             }
         }
 
+        if !installedComponents.isEmpty {
+            installCaveman(home: NSHomeDirectory(), log: log, warnings: &warnings)
+        }
+
         // 3. Restart previously active workspaces on the updated service
         if !workspacesToRestart.isEmpty, let vexilJs = preferredVexilJs, let nodePath = env.nodePath {
             report(88, "Restarting \(workspacesToRestart.count) Vexil workspace session(s)…")
@@ -333,6 +337,32 @@ final class InstallerEngine {
         log(summaryText)
 
         return InstallResult(succeeded: true, cancelled: false, summary: summaryText, warnings: warnings)
+    }
+
+    private func installCaveman(home: String, log: (String) -> Void, warnings: inout [String]) {
+        let fm = FileManager.default
+        guard let source = findPayload(named: "caveman") else {
+            warnings.append("Caveman skill missing from installer payload.")
+            return
+        }
+        for root in [".agents", ".claude"] {
+            let dir = URL(fileURLWithPath: home).appendingPathComponent("\(root)/skills/caveman")
+            if fm.fileExists(atPath: dir.appendingPathComponent("SKILL.md").path) { continue }
+            do {
+                try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+                for file in ["LICENSE", "SKILL.md"] {
+                    let target = dir.appendingPathComponent(file)
+                    if !fm.fileExists(atPath: target.path) {
+                        try fm.copyItem(at: URL(fileURLWithPath: source).appendingPathComponent(file), to: target)
+                    }
+                }
+                log("Installed Caveman in \(dir.path)")
+            } catch {
+                let warning = "Could not install Caveman in \(dir.path): \(error.localizedDescription)"
+                warnings.append(warning)
+                log(warning)
+            }
+        }
     }
 
     private func readServiceInstalledVersion() -> String? {

@@ -43,6 +43,7 @@ import {
 } from './quotaParser.js';
 
 export interface ClaudeAdapterOptions {
+  getContextWindow?: () => number | undefined;
   accountEnv?: NodeJS.ProcessEnv;
   explicitCliPath?: string;
   quotaCacheFile: string;
@@ -136,6 +137,21 @@ export class ClaudeAdapter implements ProviderAdapter {
   onCliUpdated(): void {
     this.resolvedCliPath = undefined;
     this.cliVersion = undefined;
+  }
+
+  private launchSettings(model: string, quotaFile: string) {
+    const env = buildClaudeChildEnv(this.options.accountEnv, { DROMMEDHAR_CLAUDE_QUOTA_FILE: quotaFile });
+    const tokens = this.options.getContextWindow?.();
+    if (tokens === undefined) return { model, env };
+
+    env.CLAUDE_CODE_AUTO_COMPACT_WINDOW = String(tokens);
+    env.CLAUDE_CODE_DISABLE_1M_CONTEXT = tokens <= 200_000 ? '1' : '0';
+    if (tokens <= 200_000) return { model: model.replace(/\[1m\]$/i, ''), env };
+
+    // Only Opus/Sonnet 4.6 need a separate model variant for extended context.
+    const resolved = this.models.find((m) => m.id === model)?.resolvedModelId ?? model;
+    const needsVariant = /^claude-(opus|sonnet)-4-6$/.test(resolved) && !/\[1m\]$/i.test(model);
+    return { model: needsVariant ? `${model}[1m]` : model, env };
   }
 
   async discover(opts?: { allowProbe?: boolean }): Promise<ProviderDiscoveryResult> {
@@ -565,6 +581,9 @@ export class ClaudeAdapter implements ProviderAdapter {
         options.permissionMode,
         Boolean(options.restrictToCoordination),
       );
+      const { model, env } = this.launchSettings(
+        currentModel, options.claudeQuotaCacheFile ?? this.options.quotaCacheFile,
+      );
       const args = [
         '-p',
         '--input-format',
@@ -574,7 +593,7 @@ export class ClaudeAdapter implements ProviderAdapter {
         '--verbose',
         '--include-partial-messages',
         '--model',
-        currentModel,
+        model,
         '--permission-mode',
         permissionMode,
         ...extraArgs,
@@ -601,10 +620,6 @@ export class ClaudeAdapter implements ProviderAdapter {
           args.push('--add-dir', dir);
         }
       }
-
-      const env = buildClaudeChildEnv(this.options.accountEnv, {
-        DROMMEDHAR_CLAUDE_QUOTA_FILE: options.claudeQuotaCacheFile ?? this.options.quotaCacheFile,
-      });
 
       const spawned = spawnSafe(
         cliPath,

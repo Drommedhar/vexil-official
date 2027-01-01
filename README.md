@@ -21,6 +21,13 @@ Choose **Hot Update**. Vexil saves all running agents, installs the update and c
 
 ## Features
 
+### Agent replies and Claude context
+
+Open **Settings → Display & Provider Accounts** on the helper that runs your agents.
+
+- **Use Caveman** is on by default. Vexil asks the orchestrator and workers to use the skill where available and keep replies concise elsewhere. Turn it off to resume normal prose. Windows and macOS setup install the [bundled Caveman skill](https://github.com/JuliusBrussee/caveman/tree/f06348cbd36e16b5c142a930b87878c7868a499a/skills/caveman) and its MIT license under `~/.agents/skills/caveman` and `~/.claude/skills/caveman` if missing. Setup preserves existing skills.
+- **Claude context window** defaults to Claude Code's settings. Choose a preset or enter any whole token count from 100,000 to 1,000,000. Each new Claude process, including a resumed orchestrator or worker, gets that auto-compaction window. A running process keeps its current setting. Claude reserves space for its reply and caps the window at the model limit. Above 200K, Vexil requests the extended variant for Opus and Sonnet 4.6, which [may require usage credits](https://code.claude.com/docs/en/model-config#extended-context).
+
 ### Questions and unattended work
 
 The orchestrator can group related questions on one card. Answer all items and submit the card together. Vexil blocks a second question card while the first is open.

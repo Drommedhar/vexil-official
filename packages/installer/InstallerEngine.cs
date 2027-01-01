@@ -424,6 +424,9 @@ namespace Vexil.Installer
                         ct).ConfigureAwait(false);
                 }
 
+                if (installedComponents.Count > 0)
+                    InstallCaveman(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), log, warnings);
+
                 // 5. Restart previously active workspaces on the updated service (handing over any checkpointed sessions)
                 if (workspacesToRestart.Count > 0 && preferredVexilJs != null && env.NodePath != null)
                 {
@@ -765,7 +768,33 @@ namespace Vexil.Installer
             return null;
         }
 
-        private static string ExtractEmbeddedResource(string resourceName, string targetPath)
+        private static void InstallCaveman(string home, Action<string> log, List<string> warnings)
+        {
+            foreach (var root in new[] { ".agents", ".claude" })
+            {
+                var dir = Path.Combine(home, root, "skills", "caveman");
+                if (File.Exists(Path.Combine(dir, "SKILL.md"))) continue;
+                try
+                {
+                    Directory.CreateDirectory(dir);
+                    foreach (var file in new[] { "LICENSE", "SKILL.md" })
+                    {
+                        var target = Path.Combine(dir, file);
+                        if (!File.Exists(target))
+                            ExtractEmbeddedResource("Vexil.Payload.caveman." + file, target, FileMode.CreateNew);
+                    }
+                    log($"Installed Caveman in {dir}");
+                }
+                catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException)
+                {
+                    var warning = $"Could not install Caveman in {dir}: {ex.Message}";
+                    warnings.Add(warning);
+                    log(warning);
+                }
+            }
+        }
+
+        private static string ExtractEmbeddedResource(string resourceName, string targetPath, FileMode mode = FileMode.Create)
         {
             var asm = Assembly.GetExecutingAssembly();
             using (var stream = asm.GetManifestResourceStream(resourceName))
@@ -774,7 +803,7 @@ namespace Vexil.Installer
                 {
                     throw new FileNotFoundException($"Embedded payload '{resourceName}' not found.");
                 }
-                using (var fs = File.Create(targetPath))
+                using (var fs = new FileStream(targetPath, mode, FileAccess.Write))
                 {
                     stream.CopyTo(fs);
                 }

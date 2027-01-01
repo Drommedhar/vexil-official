@@ -39,7 +39,11 @@ export const DEFAULT_USAGE_CAP_POLICY: UsageCapPolicy = {
   maxWaitMinutes: 60,
 };
 
+export const ClaudeContextWindowSchema = z.number().int().min(100_000).max(1_000_000);
+
 export const OrchestratorPolicySchema = z.object({
+  cavemanEnabled: z.boolean().default(true),
+  claudeContextWindow: ClaudeContextWindowSchema.optional(),
   allowSubagents: z.boolean().default(true),
   orchestratorDelegationOnly: z.boolean().default(true),
   maxConcurrentSubagents: z.number().int().min(1).max(20).default(4),
@@ -58,6 +62,7 @@ export const OrchestratorPolicySchema = z.object({
 export type OrchestratorPolicy = z.infer<typeof OrchestratorPolicySchema>;
 
 export const DEFAULT_ORCHESTRATOR_POLICY: OrchestratorPolicy = {
+  cavemanEnabled: true,
   allowSubagents: true,
   orchestratorDelegationOnly: true,
   maxConcurrentSubagents: 4,
