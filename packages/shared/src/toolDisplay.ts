@@ -471,6 +471,9 @@ export function formatToolCallDisplay(
     }
 
     case 'update_todo_list': {
+      if (typeof parsed?.completedThrough === 'number') {
+        return { isInternal: true, label: 'Update checklist', detail: `${parsed.completedThrough} done` };
+      }
       const items = Array.isArray(parsed?.todos)
         ? (parsed.todos as Array<Record<string, unknown>>)
         : [];

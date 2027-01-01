@@ -144,6 +144,94 @@ describe('HarnessSession subagent question routing through Orchestrator', () => 
     return undefined;
   }
 
+  const prompt = {
+    type: 'send_chat', text: 'Coordinate the work', provider: 'claude',
+    model: 'claude-model', effort: 'high', permissionMode: 'read-only',
+  } as const;
+
+  it('saves a whole open card when switching to unattended, persists later cards and sends grouped replies', async () => {
+    const events: HelperEvent[] = [];
+    const prompts: string[] = [];
+    const results: unknown[] = [];
+    setupAdapterMocks(async opts => {
+      prompts.push(opts.prompt);
+      if (prompts.length === 1) {
+        const questions = [{ question: 'Which OS?' }, { question: 'Which build?' }];
+        const first = await callMcpRpc(opts.mcpServerEnv!, 'ask_user', { questions });
+        results.push(first.result);
+        const second = await callMcpRpc(opts.mcpServerEnv!, 'ask_user', {
+          questions: [{ question: 'What version?' }],
+        });
+        results.push(second.result);
+      }
+      return 'Done.';
+    });
+    const session = await createSession(events);
+    try {
+      const turn = session.handleWebviewMessage(prompt);
+      await waitFor(() => latestSnapshot(events)?.pendingQuestions.length === 1);
+      const open = latestSnapshot(events)!.pendingQuestions[0]!;
+      expect(open.questions).toHaveLength(2);
+      await session.handleWebviewMessage({
+        type: 'answer_user_question', questionId: open.id,
+        answers: [{ itemId: 'q-1', selectedOptions: ['Windows'] }],
+      });
+      expect(latestSnapshot(events)!.pendingQuestions).toHaveLength(1);
+      await session.handleWebviewMessage({ type: 'set_unattended', enabled: true });
+      await turn;
+      expect(results).toHaveLength(2);
+      for (const result of results) expect(result).toMatchObject({ deferred: true, answers: [] });
+      const conversationId = latestSnapshot(events)!.activeConversationId;
+      await session.handleWebviewMessage({ type: 'new_conversation' });
+      expect(latestSnapshot(events)!.unattended).toBeFalsy();
+      await session.handleWebviewMessage({ type: 'select_conversation', conversationId });
+      expect(latestSnapshot(events)!.savedQuestions).toHaveLength(2);
+      expect(latestSnapshot(events)!.unattended).toBe(true);
+      await session.handleWebviewMessage({ type: 'set_unattended', enabled: false });
+      await session.handleWebviewMessage({
+        type: 'answer_user_question', questionId: open.id,
+        answers: [
+          { itemId: 'q-1', selectedOptions: ['Windows'] },
+          { itemId: 'q-2', selectedOptions: [], customAnswer: 'Debug' },
+        ],
+      });
+      expect(prompts[1]).toContain('Windows');
+      expect(prompts[1]).toContain('Debug');
+      expect(prompts[1]).toContain('ask_user');
+      expect(latestSnapshot(events)!.savedQuestions).toHaveLength(1);
+    } finally {
+      await session.dispose();
+    }
+  });
+
+  it('makes a direct prose question answerable without starting a correction turn', async () => {
+    const events: HelperEvent[] = [];
+    const prompts: string[] = [];
+    setupAdapterMocks(async opts => {
+      prompts.push(opts.prompt);
+      return prompts.length === 1 ? 'Tests passed. Which target should I use?\nShould I tag it?' : 'Done.';
+    });
+    const session = await createSession(events);
+    try {
+      await session.handleWebviewMessage(prompt);
+      const card = latestSnapshot(events)!.pendingQuestions[0]!;
+      expect(card.questions[0]?.question).toBe('Which target should I use?');
+      expect(prompts).toHaveLength(1);
+      await session.handleWebviewMessage({
+        type: 'answer_user_question', questionId: card.id,
+        answers: [
+          { itemId: card.questions[0]!.id, selectedOptions: [], customAnswer: 'Staging' },
+          { itemId: card.questions[1]!.id, selectedOptions: [], customAnswer: 'Skip tags' },
+        ],
+      });
+      expect(prompts[1]).toContain('Staging');
+      expect(prompts[1]).toContain('Skip tags');
+      expect(latestSnapshot(events)!.pendingQuestions).toHaveLength(0);
+    } finally {
+      await session.dispose();
+    }
+  });
+
   it('routes a subagent question to an idle Orchestrator so it can answer directly without asking the user', async () => {
     const events: HelperEvent[] = [];
     let subagentAnswer: unknown;
@@ -213,7 +301,7 @@ describe('HarnessSession subagent question routing through Orchestrator', () => 
         answer: 'Use strict mode in tsconfig.',
       });
     } finally {
-      session.dispose();
+      await session.dispose();
     }
   });
 
@@ -285,7 +373,46 @@ describe('HarnessSession subagent question routing through Orchestrator', () => 
         answer: 'Staging',
       });
     } finally {
-      session.dispose();
+      await session.dispose();
+    }
+  });
+
+  it('releases a relayed worker in unattended mode without reporting a user decision', async () => {
+    const events: HelperEvent[] = [];
+    let response: unknown;
+    setupAdapterMocks(async opts => {
+      const env = opts.mcpServerEnv!;
+      if (env.DROMMEDHAR_IS_ORCHESTRATOR !== '1') {
+        response = (await callMcpRpc(env, 'ask_coordinator', { question: 'Deploy?' })).result;
+        return 'Skipped deployment.';
+      }
+      const pending = latestSnapshot(events)?.pendingSubagentQuestions[0];
+      if (pending) {
+        await callMcpRpc(env, 'ask_user', {
+          questions: [{ question: 'Deploy?' }],
+          relayToSubagentQuestionId: pending.id,
+        });
+      }
+      return 'Done.';
+    });
+    const session = await createSession(events);
+    try {
+      await session.handleWebviewMessage({ type: 'set_unattended', enabled: true });
+      await session.handleWebviewMessage({
+        type: 'spawn_subagent',
+        request: {
+          role: 'Worker', provider: 'codex', model: 'codex-model', effort: 'high',
+          prompt: 'Check deployment', permissionMode: 'read-only', workspaceMode: 'shared',
+        },
+      });
+      await waitFor(() => response !== undefined && !latestSnapshot(events)?.isOrchestratorBusy);
+      expect(response).toMatchObject({
+        answeredBy: 'coordinator', answer: expect.stringContaining('No user approval'),
+      });
+      expect(latestSnapshot(events)?.pendingQuestions).toHaveLength(0);
+      expect(latestSnapshot(events)?.savedQuestions?.[0]?.forwardedFromSubagent?.role).toBe('Worker');
+    } finally {
+      await session.dispose();
     }
   });
 
@@ -371,7 +498,7 @@ describe('HarnessSession subagent question routing through Orchestrator', () => 
       releaseOrchestrator();
       await orchTurnPromise;
     } finally {
-      session.dispose();
+      await session.dispose();
     }
   });
 });

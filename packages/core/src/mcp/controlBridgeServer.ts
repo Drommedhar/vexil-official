@@ -106,8 +106,10 @@ export class ControlBridgeServer {
         caller?: { runId?: string; provider?: ProviderId; model?: string };
       };
       const result = await this.dispatchTool(body.tool, body.args ?? {}, body.caller);
+      const reminder = body.caller?.runId
+        ? this.deps.subagentManager.takeChecklistReminder(body.caller.runId) : undefined;
       res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ ok: true, result }));
+      res.end(JSON.stringify({ ok: true, result, reminder }));
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : String(err);
       res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -377,6 +379,9 @@ export class ControlBridgeServer {
         const todos = parseTodoItems(args.todos);
         if (!targetRunId) {
           throw new Error('update_todo_list requires a valid runId.');
+        }
+        if (!todos && typeof args.completedThrough === 'number' && targetRunId === caller?.runId) {
+          return this.deps.subagentManager.advanceChecklist(targetRunId, args.completedThrough);
         }
         if (!todos) {
           throw new Error('update_todo_list requires a todos array.');

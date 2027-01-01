@@ -1,3 +1,4 @@
+import { nativePlan } from '../nativePlan.js';
 import { randomUUID } from 'node:crypto';
 import { AssistantText } from '../assistantText.js';
 import type { ChildProcess } from 'node:child_process';
@@ -670,6 +671,10 @@ export class ClaudeAdapter implements ProviderAdapter {
             const msg = frame.message as { content?: Array<Record<string, unknown>> };
             for (const block of msg.content ?? []) {
               if (block.type === 'tool_use' && typeof block.id === 'string' && typeof block.name === 'string') {
+                if (block.name === 'TodoWrite' && block.input && typeof block.input === 'object' && 'todos' in block.input) {
+                  const todos = nativePlan(block.input.todos);
+                  if (todos) options.onEvent({ type: 'plan_updated', todos });
+                }
                 options.onEvent({
                   type: 'tool_start',
                   toolCall: {

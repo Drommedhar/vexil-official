@@ -270,21 +270,6 @@ export const ChatMessageItem = React.memo(function ChatMessageItem({
           <span>{msg.error}</span>
         </div>
       )}
-
-      {msg.isStreaming && (
-        <div className="dh-latest-step-line">
-          <SpinnerIcon size={12} className="vx-ico-accent" />
-          <span className="dh-latest-step-text">
-            {activity?.latestStep ||
-              (activity?.detail
-                ? `${activity?.label} — ${activity?.detail}`
-                : activity?.label)}
-          </span>
-          {elapsedSec > 0 && (
-            <span className="dh-latest-step-time">{elapsedSec}s</span>
-          )}
-        </div>
-      )}
     </div>
   );
 });

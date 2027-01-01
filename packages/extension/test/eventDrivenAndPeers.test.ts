@@ -45,6 +45,7 @@ describe('Event-driven waits, direct peer messaging, and subagent todo lists', (
   it('supports direct peer Q&A, todo lists, and event-driven wait_for_subagents without polling', async () => {
     const dir = await makeTempDir('vexil-peer-todo-');
     const steersByRun = new Map<string, string[]>();
+    const streams = new Map<string, StartRunOptions['onEvent']>();
     const resolvers = new Map<string, (out: { outputText: string; sessionId?: string }) => void>();
 
     const makeAdapter = (provider: ProviderId) => ({
@@ -70,6 +71,7 @@ describe('Event-driven waits, direct peer messaging, and subagent todo lists', (
         ],
       }),
       startRun: async (opts: StartRunOptions) => {
+        streams.set(opts.runId, opts.onEvent);
         const done = new Promise<{ outputText: string; sessionId?: string }>((resolve) => {
           resolvers.set(opts.runId, resolve);
         });
@@ -173,6 +175,20 @@ describe('Event-driven waits, direct peer messaging, and subagent todo lists', (
       expect(todoRes.result.completed).toBe(1);
       expect(todoRes.result.total).toBe(3);
       expect(manager.getRun(tierRun.id)?.latestStep).toContain('[1/3] Coordinate UI ownership');
+      const advance = await callRpc('update_todo_list', { completedThrough: 2 }, tierRun.id);
+      expect(advance.result).toEqual({ completed: 2, total: 3, inProgress: 'Run PresentMon trace' });
+      expect((await callRpc('update_todo_list', { completedThrough: 4 }, tierRun.id)).ok).toBe(false);
+      const emit = streams.get(tierRun.id)!;
+      emit({ type: 'plan_updated', todos: [{ id: 'native', text: 'Measure', status: 'in_progress' }] });
+      expect(tierRun.todos[0]?.text).toBe('Measure');
+      for (let i = 0; i < 12; i++) {
+        emit({ type: 'tool_start', toolCall: {
+          id: String(i), name: 'shell', argsPreview: '', status: 'running', startedAt: new Date().toISOString(),
+        } });
+      }
+      expect(await callRpc('list_peers', {}, tierRun.id)).toHaveProperty('reminder');
+      expect(await callRpc('list_peers', {}, tierRun.id)).not.toHaveProperty('reminder');
+      expect(steersByRun.size).toBe(0);
 
       // Peer discovery sees sibling + its todo progress
       const peersRes = await callRpc('list_peers', {}, tierRun.id);
@@ -374,7 +390,7 @@ describe('Event-driven waits, direct peer messaging, and subagent todo lists', (
 
       resolvers.get(secondPing.opts.runId)?.({ outputText: 'Handled Worker B cancellation.' });
     } finally {
-      session.dispose();
+      await session.dispose();
     }
   });
 
@@ -513,7 +529,7 @@ describe('Event-driven waits, direct peer messaging, and subagent todo lists', (
         return last?.type === 'state_snapshot' && !last.state.cleanStopState;
       });
     } finally {
-      session.dispose();
+      await session.dispose();
     }
   });
 });

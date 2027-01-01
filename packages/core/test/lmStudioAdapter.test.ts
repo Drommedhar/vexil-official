@@ -368,6 +368,14 @@ describe('LmStudioAdapter', () => {
 
     const tools = buildLocalToolsForContext(toolCtx);
     const names = tools.map((t) => t.function.name);
+    expect(names).not.toContain('ask_user');
+    const orchestrator = buildLocalToolsForContext({
+      ...toolCtx,
+      mcpServerEnv: { ...toolCtx.mcpServerEnv, DROMMEDHAR_IS_ORCHESTRATOR: '1' },
+    }).map(t => t.function.name);
+    expect(orchestrator).toContain('ask_user');
+    expect(orchestrator).not.toContain('ask_coordinator');
+    expect(orchestrator).not.toContain('spawn_subagent');
     expect(names).toContain('memory_write');
     expect(names).toContain('memory_search');
     expect(names).toContain('memory_read');

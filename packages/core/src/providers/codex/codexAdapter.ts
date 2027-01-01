@@ -1,3 +1,4 @@
+import { nativePlan } from '../nativePlan.js';
 import { AssistantText } from '../assistantText.js';
 import fs from 'node:fs/promises';
 import os from 'node:os';
@@ -259,7 +260,10 @@ export class CodexAdapter implements ProviderAdapter {
         'mcp_servers.vexil.startup_timeout_sec=30',
       );
       // With approvalPolicy=never, Codex rejects prompts before our elicitation handler runs.
-      for (const tool of ['list_available_models', 'list_cluster_nodes', 'spawn_subagent', 'wait_for_subagents']) {
+      for (const tool of [
+        'list_available_models', 'list_cluster_nodes', 'spawn_subagent', 'wait_for_subagents',
+        'ask_user', 'ask_coordinator', 'answer_subagent_question', 'update_todo_list',
+      ]) {
         args.push('-c', `mcp_servers.vexil.tools.${tool}.approval_mode="approve"`);
       }
       for (const [k, v] of Object.entries(mergedEnv)) {
@@ -653,6 +657,12 @@ export class CodexAdapter implements ProviderAdapter {
     if (!threadId) return;
     const state = this.threads.get(threadId);
     if (!state) return;
+
+    if (method === 'turn/plan/updated') {
+      const todos = nativePlan(p.plan);
+      if (todos) state.onEvent({ type: 'plan_updated', todos });
+      return;
+    }
 
     if (method === 'item/agentMessage/delta' && typeof p.delta === 'string') {
       state.output.append(p.delta, p.itemId);

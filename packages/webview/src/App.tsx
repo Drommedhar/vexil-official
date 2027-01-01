@@ -30,6 +30,7 @@ import { SubagentDock } from './components/SubagentDock.js';
 import { ManualDispatchModal } from './components/ManualDispatchModal.js';
 import { MemoryDrawer } from './components/MemoryDrawer.js';
 import { ChatMessageItem } from './components/ChatMessageItem.js';
+import { imageWorkspace, MarkdownWorkspace } from './components/MarkdownFile.js';
 import { useToolDisplayOptions } from './components/useToolDisplayOptions.js';
 import { HistoryDrawer } from './components/HistoryDrawer.js';
 import { AttachButtons, AttachmentStrip, handleImageTransfer } from './components/AttachmentStrip.js';
@@ -71,6 +72,10 @@ type ActiveView = 'workspace' | 'memory' | 'history' | 'settings';
 export const App: React.FC = () => {
   const [state, setState] = useState<HarnessStateSnapshot | null>(null);
   const [remoteState, setRemoteState] = useState<RemoteStateSnapshot | null>(null);
+  const workspace = React.useMemo(
+    () => imageWorkspace(state?.workspaceRoot, remoteState?.activeTarget.mode === 'remote'),
+    [state?.workspaceRoot, remoteState?.activeTarget.mode],
+  );
   const [standaloneWorkspace, setStandaloneWorkspace] = useState<StandaloneWorkspaceState | null>(null);
   const [diffModal, setDiffModal] = useState<DiffModalData | null>(null);
   const [showUpdatePopover, setShowUpdatePopover] = useState(false);
@@ -529,6 +534,7 @@ export const App: React.FC = () => {
   const activity = state.orchestratorActivity;
 
   return (
+    <MarkdownWorkspace.Provider value={workspace}>
     <div className="dh-app">
       {/* Unified Header: Brand + Hoverable Usage Pills + Clean View Navigation */}
       <header className="dh-topbar">
@@ -820,6 +826,16 @@ export const App: React.FC = () => {
               {state.pendingQuestions.map((q) => (
                 <QuestionCard key={q.id} question={q} />
               ))}
+              {!state.pendingQuestions.length && state.savedQuestions?.[0] && (
+                <details className="dh-question-card">
+                  <summary>Saved questions ({state.savedQuestions.length})</summary>
+                  <QuestionCard
+                    key={state.savedQuestions[0].id}
+                    question={state.savedQuestions[0]}
+                    saved
+                  />
+                </details>
+              )}
 
               {/* Tool Approvals */}
               {state.pendingApprovals.map((app) => (
@@ -1162,6 +1178,17 @@ export const App: React.FC = () => {
                   models={visibleModels}
                 />
 
+                <label className="dh-btn" title="Let the model make reversible decisions and save unresolved questions for later in this chat. Tool approvals still apply.">
+                  <input
+                    type="checkbox"
+                    role="switch"
+                    aria-label="Unattended"
+                    checked={Boolean(state.unattended)}
+                    onChange={event => postToHost({ type: 'set_unattended', enabled: event.target.checked })}
+                  />
+                  Unattended
+                </label>
+
                 {state.orchestratorPolicy.allowSubagents &&
                 (state.orchestratorPolicy.orchestratorDelegationOnly ?? true) ? (
                   <button
@@ -1387,5 +1414,6 @@ export const App: React.FC = () => {
 
       {toast && <div className={`dh-toast ${toast.level}`}>{toast.message}</div>}
     </div>
+    </MarkdownWorkspace.Provider>
   );
 };

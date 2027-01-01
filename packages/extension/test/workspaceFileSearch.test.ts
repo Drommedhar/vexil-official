@@ -7,6 +7,7 @@ import {
   filterAndRankWorkspaceFiles,
   resolveWorkspaceAttachment,
   resolveWorkspaceLink,
+  workspaceImageData,
 } from '../src/workspaceFileSearch.js';
 
 const tempDirs: string[] = [];
@@ -29,6 +30,19 @@ afterEach(async () => {
 });
 
 describe('workspaceFileSearch', () => {
+  it('previews workspace images and rejects traversal and links to external directories', async () => {
+    const root = await makeTempDir('vexil-preview-');
+    const workspace = path.join(root, 'workspace');
+    const outside = path.join(root, 'outside');
+    await writeFileEnsured(path.join(workspace, 'build', 'shot 1.png'), 'png');
+    await writeFileEnsured(path.join(outside, 'other.png'), 'outside');
+    await writeFileEnsured(path.join(workspace, 'main.ts'), 'code');
+    await fs.symlink(outside, path.join(workspace, 'linked'), 'junction');
+    expect(await workspaceImageData(workspace, 'build/shot 1.png')).toBe('data:image/png;base64,cG5n');
+    for (const file of ['main.ts', '../outside/other.png', 'linked/other.png', 'missing.jpg']) {
+      expect(await workspaceImageData(workspace, file)).toBeUndefined();
+    }
+  });
   it('resolves chat links against workspace folders regardless of the launch directory', async () => {
     const root = await makeTempDir('vexil-links-');
     const alpha = path.join(root, 'alpha');

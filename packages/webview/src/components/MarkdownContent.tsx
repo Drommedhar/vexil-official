@@ -1,26 +1,6 @@
 import React, { useState } from 'react';
-import { postToHost } from '../vscodeApi.js';
-import {
-  isLikelyFilePath,
-  normalizeFileHref,
-  splitTextWithPaths,
-  stripPathLocationSuffix,
-} from './pathLinks.js';
-import { workspaceImage, type ImageRoot } from './workspaceImage.js';
-
-const metadata = typeof document === 'undefined' ? undefined
-  : document.querySelector<HTMLMetaElement>('meta[name="vexil-workspace"]')?.content;
-const imageRoot: ImageRoot | undefined = metadata ? JSON.parse(decodeURIComponent(metadata)) : undefined;
-
-function MarkdownImage({ alt, source }: { alt: string; source: string }) {
-  const [failed, setFailed] = useState(false);
-  const src = workspaceImage(source, imageRoot);
-  if (/^https?:\/\//i.test(source)) {
-    return <a className="dh-link" href={source} rel="noreferrer" target="_blank">{alt || source}</a>;
-  }
-  if (!src || failed) return <span title={source}>Image unavailable ({alt || source})</span>;
-  return <img className="dh-md-image" src={src} alt={alt} loading="lazy" onError={() => setFailed(true)} />;
-}
+import { MarkdownFile } from './MarkdownFile.js';
+import { normalizeFileHref, splitTextWithPaths } from './pathLinks.js';
 
 interface MarkdownContentProps {
   text: string;
@@ -51,40 +31,17 @@ function CodeBlock({ lang, code }: { lang: string; code: string }) {
   );
 }
 
-function renderPathButton(
-  key: string,
-  label: React.ReactNode,
-  targetPath: string,
-  asCode = false,
-): React.ReactNode {
-  return (
-    <button
-      key={key}
-      type="button"
-      className={asCode ? 'dh-inline-code dh-path-link' : 'dh-path-link'}
-      title={`Open in Explorer: ${targetPath}`}
-      onClick={(e) => {
-        e.preventDefault();
-        e.stopPropagation();
-        postToHost({ type: 'reveal_in_explorer', path: targetPath });
-      }}
-    >
-      {label}
-    </button>
-  );
-}
-
 function renderPlainWithPaths(text: string, keyPrefix: string): React.ReactNode[] {
   const segments = splitTextWithPaths(text);
   return segments.map((seg, i) =>
     seg.type === 'path' && seg.path
-      ? renderPathButton(`${keyPrefix}-p-${i}`, seg.text, seg.path, false)
+      ? <MarkdownFile key={keyPrefix + i + seg.path} label={seg.text} path={seg.path} />
       : seg.text,
   );
 }
 
 const INLINE_TOKEN_SOURCE =
-  '(!\\[[^\\]\\n]*\\]\\((?:[^()\\n]|\\([^()\\n]*\\))+\\)|`[^`]+`|\\*\\*[^*\\n]+?\\*\\*|__[^_\\n]+?__|~~[^~\\n]+?~~|\\*[^*\\n]+?\\*|\\[[^\\]]+\\]\\([^)]+\\))';
+  '(!?\\[[^\\]\\n]*\\]\\((?:[^()\\n]|\\([^()\\n]*\\))+\\)|`[^`]+`|\\*\\*[^*\\n]+?\\*\\*|__[^_\\n]+?__|~~[^~\\n]+?~~|\\*[^*\\n]+?\\*)';
 
 function renderInline(text: string, keyPrefix: string): React.ReactNode[] {
   const regex = new RegExp(INLINE_TOKEN_SOURCE, 'g');
@@ -103,8 +60,9 @@ function renderInline(text: string, keyPrefix: string): React.ReactNode[] {
 
     if (token.startsWith('`') && token.endsWith('`')) {
       const inner = token.slice(1, -1);
-      if (isLikelyFilePath(inner)) {
-        nodes.push(renderPathButton(key, inner, stripPathLocationSuffix(inner), true));
+      const path = normalizeFileHref(inner);
+      if (path) {
+        nodes.push(<MarkdownFile key={key + path} label={inner} path={path} asCode />);
       } else {
         nodes.push(
           <code key={key} className="dh-inline-code">
@@ -121,37 +79,19 @@ function renderInline(text: string, keyPrefix: string): React.ReactNode[] {
       nodes.push(<del key={key}>{renderInline(token.slice(2, -2), key)}</del>);
     } else if (token.startsWith('*') && token.endsWith('*')) {
       nodes.push(<em key={key}>{renderInline(token.slice(1, -1), key)}</em>);
-    } else if (token.startsWith('![')) {
-      const end = token.indexOf('](');
-      const alt = token.slice(2, end);
-      const source = token.slice(end + 2, -1).trim().replace(/\s+"[^"]*"$/, '').replace(/^<(.+)>$/, '$1');
-      nodes.push(<MarkdownImage key={key + source} alt={alt} source={source} />);
-    } else if (token.startsWith('[')) {
-      const linkMatch = /^\[([^\]]+)\]\(([^)]+)\)$/.exec(token);
-      if (linkMatch && linkMatch[1] && linkMatch[2]) {
-        const href = linkMatch[2].trim();
-        const isSafe = /^(https?:\/\/|mailto:)/i.test(href);
-        const fileTarget = !isSafe ? normalizeFileHref(href) : undefined;
-        if (isSafe) {
-          nodes.push(
-            <a key={key} href={href} target="_blank" rel="noreferrer" className="dh-link">
-              {linkMatch[1]}
-            </a>,
-          );
-        } else if (fileTarget) {
-          nodes.push(renderPathButton(key, linkMatch[1], fileTarget, false));
-        } else {
-          nodes.push(
-            <span key={key} className="dh-inline-code">
-              {linkMatch[1]}
-            </span>,
-          );
-        }
-      } else {
-        nodes.push(token);
-      }
     } else {
-      nodes.push(token);
+      const image = token.startsWith('![');
+      const end = token.indexOf('](');
+      const label = token.slice(image ? 2 : 1, end);
+      const href = token.slice(end + 2, -1).trim().replace(/\s+"[^"]*"$/, '').replace(/^<(.+)>$/, '$1');
+      const path = normalizeFileHref(href);
+      if (/^(https?:\/\/|mailto:)/i.test(href)) {
+        nodes.push(<a key={key} href={href} target="_blank" rel="noreferrer" className="dh-link">{label || href}</a>);
+      } else if (path || (image && href.startsWith('data:image/'))) {
+        nodes.push(<MarkdownFile key={key + href} label={label} path={path ?? href} />);
+      } else {
+        nodes.push(<span key={key} className="dh-inline-code">{label || 'Image unavailable'}</span>);
+      }
     }
 
     lastIndex = match.index + token.length;

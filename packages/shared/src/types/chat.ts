@@ -132,6 +132,9 @@ export type ChatConversationMeta = z.infer<typeof ChatConversationMetaSchema>;
 
 export const ChatConversationSchema = z.object({
   meta: ChatConversationMetaSchema,
+  unattended: z.boolean().optional(),
+  savedQuestions: z.array(PendingUserQuestionSchema).optional(),
+  followUp: PendingUserQuestionSchema.optional(),
   messages: z.array(ChatMessageSchema),
   orchestratorSessionByProvider: z.object({
     codex: z.string().optional(),

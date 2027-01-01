@@ -57,6 +57,28 @@ export async function resolveWorkspaceLink(
   return undefined;
 }
 
+const PREVIEW_TYPES: Record<string, string> = {
+  '.png': 'png', '.jpeg': 'jpeg', '.jpg': 'jpeg', '.webp': 'webp', '.gif': 'gif',
+  '.bmp': 'bmp', '.avif': 'avif', '.svg': 'svg+xml', '.ico': 'x-icon',
+};
+
+export async function workspaceImageData(root: string, file: string): Promise<string | undefined> {
+  const mime = PREVIEW_TYPES[path.extname(file).toLowerCase()];
+  if (!mime || /[:\x00-\x1f]/.test(file) || path.isAbsolute(file) || file.split(/[\\/]/).includes('..')) return;
+  try {
+    const base = await fs.realpath(root);
+    const target = await fs.realpath(path.join(base, file));
+    const relative = path.relative(base, target);
+    if (relative.startsWith('..') || path.isAbsolute(relative) || PREVIEW_TYPES[path.extname(target).toLowerCase()] !== mime) return;
+    const stat = await fs.stat(target);
+    if (!stat.isFile() || stat.size > 12 * 1024 * 1024) return;
+    return 'data:image/' + mime + ';base64,' + (await fs.readFile(target)).toString('base64');
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return;
+    throw error;
+  }
+}
+
 const IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif']);
 
 const SKIPPED_DIR_NAMES = new Set([

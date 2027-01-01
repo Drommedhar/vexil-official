@@ -21,6 +21,20 @@ Choose **Hot Update**. Vexil saves all running agents, installs the update and c
 
 ## Features
 
+### Questions and unattended work
+
+The orchestrator can group related questions on one card. Answer all items and submit the card together. Vexil blocks a second question card while the first is open.
+
+Turn on **Unattended** in the composer to let the model make reversible decisions and save unresolved questions for later. This also saves an open card and releases the waiting agent. Open **Saved questions** in the chat to answer the cards in order. Answers go to the orchestrator as follow-up messages. The switch applies to this conversation. Tool approvals still apply and can pause work.
+
+### Files and progress
+
+Click a workspace image or its label to enlarge it. Click again or press Escape to close the preview. Hover over a named file link to see its path.
+
+Vexil picks up Codex plan updates and Claude Code `TodoWrite` checklists. Workers can report sequential progress using only a count. After 12 tool calls without a checklist update, Vexil adds one reminder to the next Vexil tool reply. It waits for a checklist update before sending another reminder.
+
+### Orchestration
+
 With subagents enabled, give the orchestrator the goal directly. For substantial tasks it is prompted to delegate independent work, such as a separate review or test investigation, through Vexil. It uses model descriptions, saved role hints, available quota and permissions to choose a model. When several models fit, it favors other providers and spreads parallel work across them. Simple tasks can stay with the orchestrator. To limit which providers receive tasks or use quota, adjust **Settings → Orchestrator Subagent Restrictions**.
 
 - **Multi-Provider Subagents with Full Model & Thinking Effort Control**:

@@ -151,8 +151,8 @@ const SubagentCard = React.memo(function SubagentCard({
       : undefined;
 
   const compactPreview =
-    activeTodo?.text ||
     (hasRunningTool && previewLatestToolCall(run.toolCalls, 90, toolDisplayOpts)) ||
+    (isActive && activeTodo?.text) ||
     (isActive && validLatestStep) ||
     previewLatestToolCall(run.toolCalls, 90, toolDisplayOpts) ||
     previewLatestLine(run.outputText, 90) ||

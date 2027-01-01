@@ -81,6 +81,8 @@ export interface SubagentManagerOptions {
   getOrchestratorTarget?: () => { provider: ProviderId; model?: string } | undefined;
   onStreamDelta?: (payload: StreamDeltaPayload) => void;
   onSubagentQuestion?: (question: PendingSubagentQuestion, wokeWaiter: boolean) => void;
+  getQuestionMode?: () => 'interactive' | 'unattended' | 'waiting';
+  onDeferredQuestion?: (question: PendingUserQuestion) => void;
   onSubagentTerminal?: (run: SubagentRun) => void;
   onBeforeChildSpawn?: (parentRunId: string) => void;
   onSubagentQuotaBlocked?: (info: { provider: ProviderId; model: string; reason: string }) => void;
@@ -108,7 +110,7 @@ export interface UserQuestionAnswerInput {
 interface PendingUserQuestionEntry {
   question: PendingUserQuestion;
   relayToSubagentQuestionId?: string;
-  resolve: (answers: UserQuestionAnswerInput[]) => void;
+  resolve: (answers?: UserQuestionAnswerInput[]) => void;
   reject: (err: Error) => void;
 }
 
@@ -150,6 +152,7 @@ export class SubagentManager {
   private readonly policySessions = new Map<string, { fingerprint: string; turnsSince: number }>();
   private readonly compactedRunIds = new Set<string>();
   private readonly runs = new Map<string, SubagentRun>();
+  private readonly checklistCheckpoint = new WeakMap<SubagentRun, number>();
   private readonly handles = new Map<string, LiveRunHandle>();
   private readonly remoteHandles = new Map<string, RemoteClusterRunHandle>();
   private readonly toolRelays = new Map<string, ToolRelay>();
@@ -469,6 +472,31 @@ export class SubagentManager {
       });
   }
 
+  /** Include at most one reminder per stale checklist in an existing tool reply. */
+  takeChecklistReminder(runId: string): string | undefined {
+    const run = this.runs.get(runId);
+    if (!run || run.role === 'Orchestrator' || run.status !== 'running') return;
+    const checkpoint = this.checklistCheckpoint.get(run) ?? 0;
+    if (run.toolCalls.length - checkpoint < 12) return;
+    this.checklistCheckpoint.set(run, Infinity);
+    return 'Sync update_todo_list now if progress changed. Use completedThrough for sequential steps.';
+  }
+
+  advanceChecklist(runId: string, count: number) {
+    const todos = this.runs.get(runId)?.todos;
+    if (!todos?.length || !Number.isInteger(count) || count < 0 || count > todos.length) {
+      throw new Error('Supply todos first, then completedThrough from 0 to the number of steps.');
+    }
+    if (todos.some(item => item.status === 'blocked')) {
+      throw new Error('Send the full todos list to update a blocked checklist.');
+    }
+    const { completed, total, inProgress } = this.updateSubagentTodos(runId, todos.map((item, index) => ({
+      ...item,
+      status: index < count ? 'completed' : index === count ? 'in_progress' : 'pending',
+    })));
+    return { completed, total, inProgress };
+  }
+
   updateSubagentTodos(
     runId: string,
     todos: SubagentTodoItem[],
@@ -484,6 +512,7 @@ export class SubagentManager {
     if (!run) {
       throw new Error(`Subagent run not found: ${runId}`);
     }
+    this.checklistCheckpoint.set(run, run.toolCalls.length);
     run.todos = todos.map((item, idx) => ({
       id: item.id || `todo-${idx + 1}`,
       text: item.text.trim(),
@@ -675,6 +704,15 @@ export class SubagentManager {
     };
   }
 
+  deferPendingQuestions(): void {
+    for (const [id, entry] of this.pendingUserQuestions) {
+      this.pendingUserQuestions.delete(id);
+      this.options.onDeferredQuestion?.(entry.question);
+      entry.resolve();
+    }
+    this.emit();
+  }
+
   async askUser(params: {
     runId: string;
     title?: string;
@@ -682,6 +720,8 @@ export class SubagentManager {
     relayToSubagentQuestionId?: string;
   }): Promise<{
     questionId: string;
+    deferred?: boolean;
+    instruction?: string;
     answers: Array<{
       itemId: string;
       question: string;
@@ -690,6 +730,15 @@ export class SubagentManager {
       summary: string;
     }>;
   }> {
+    const mode = this.options.getQuestionMode?.();
+    if (this.pendingUserQuestions.size || mode === 'waiting') {
+      throw new Error('Wait for the current user answer before asking another question.');
+    }
+    if (!params.questions.length) {
+      throw new Error('Ask at least one question.');
+    }
+    const ids = params.questions.map((q, idx) => q.id || `item-${idx + 1}`);
+    if (new Set(ids).size !== ids.length) throw new Error('Use a unique id for each question in a card.');
     const run = this.runs.get(params.runId);
     const id = `q-${Date.now().toString(36)}-${crypto.randomBytes(3).toString('hex')}`;
 
@@ -713,7 +762,7 @@ export class SubagentManager {
     }
 
     const normalizedQuestions: UserQuestionItem[] = params.questions.map((q, idx) => ({
-      id: q.id || `item-${idx + 1}`,
+      id: ids[idx]!,
       question: q.question,
       options: q.options ?? [],
       allowMultiple: q.allowMultiple,
@@ -731,11 +780,13 @@ export class SubagentManager {
       createdAt: new Date().toISOString(),
     };
 
-    if (run) {
-      run.latestStep = '❓ Waiting for your answer…';
-    }
-
-    const rawAnswers = await new Promise<UserQuestionAnswerInput[]>((resolve, reject) => {
+    const rawAnswers = await new Promise<UserQuestionAnswerInput[] | undefined>((resolve, reject) => {
+      if (mode === 'unattended') {
+        this.options.onDeferredQuestion?.(question);
+        resolve(undefined);
+        return;
+      }
+      if (run) run.latestStep = '❓ Waiting for your answer…';
       this.pendingUserQuestions.set(id, {
         question,
         relayToSubagentQuestionId: params.relayToSubagentQuestionId,
@@ -745,6 +796,15 @@ export class SubagentManager {
       this.emit();
     });
 
+    if (!rawAnswers) {
+      const instruction = 'Unattended. Question saved for later. No user approval was given. Choose a safe reversible default if possible, otherwise skip the dependent work. Continue independent work and report assumptions.';
+      if (params.relayToSubagentQuestionId) {
+        this.answerSubagentQuestion(params.relayToSubagentQuestionId, instruction, 'coordinator');
+      }
+      if (run) run.latestStep = 'Question saved for later';
+      this.emit();
+      return { questionId: id, deferred: true, instruction, answers: [] };
+    }
     if (run && run.status === 'running') {
       run.latestStep = 'Processing your answer…';
       this.emit();
@@ -776,6 +836,9 @@ export class SubagentManager {
   answerUserQuestion(questionId: string, answers: UserQuestionAnswerInput[]): boolean {
     const entry = this.pendingUserQuestions.get(questionId);
     if (!entry) return false;
+    if (!entry.question.questions.every(item => answers.some(answer =>
+      answer.itemId === item.id && (answer.customAnswer?.trim() || answer.selectedOptions.some(s => s.trim())),
+    ))) return false;
     this.pendingUserQuestions.delete(questionId);
     entry.resolve(answers);
     this.emit();
@@ -788,6 +851,9 @@ export class SubagentManager {
     context?: string;
     options?: UserQuestionOption[];
   }): Promise<{ answeredBy: 'coordinator' | 'user'; answer: string }> {
+    if (this.getPendingSubagentQuestions().some(q => q.runId === params.runId)) {
+      throw new Error('Wait for the coordinator to answer your current question first.');
+    }
     const run = this.runs.get(params.runId);
     const parentRunId = run?.parentRunId;
 
@@ -1116,6 +1182,10 @@ export class SubagentManager {
           resumeSessionId ? sessionOwner(resumeSessionId).name : undefined,
         )
       : undefined;
+    const questionRule = this.options.getQuestionMode?.() === 'unattended'
+      ? 'UNATTENDED: Decide safe reversible choices yourself. Save unresolved decisions via ask_user, skip dependent work and continue. Never assume approval.'
+      : 'Use Vexil ask_user for EVERY user question, never prose or native tools. Group related questions in one card and wait for its reply.';
+    const fileRule = 'Link every file and image with its absolute path using [name](<full path>).';
     const roleHeader = extra?.isOrchestrator
       ? [
           'You are the Main Orchestrator of Vexil.',
@@ -1126,7 +1196,8 @@ export class SubagentManager {
                   : 'ORCHESTRATOR ROLE — DELEGATE WORK TO AGENTS: Your primary job is to coordinate and delegate actual work (edits, builds, tests, merges, debugging, deep research) to subagents via `spawn_subagent` so you stay free and responsive to the user and waiting workers. Never trap yourself in long-running commands or multi-step implementation loops.',
               ]
             : []),
-          'USER QUESTIONS: Whenever you need clarification or a user decision, use the `ask_user` MCP tool with concise prefilled options (the harness automatically lets the user pick an option or type a custom answer).',
+          questionRule,
+          'Provide concise options and mark your recommendation when useful.',
           'SUBAGENT QUESTIONS: Subagents route all questions to you first via `ask_coordinator` — they are never shown directly to the user. Whenever you receive pending subagent questions (via `wait_for_subagents`, `list_subagent_questions`, a live steer, or a routed prompt), respond promptly: (1) answer directly via `answer_subagent_question` if you already know from memory/context, (2) if answering requires non-trivial investigation, running commands/builds/tests, or making changes, delegate that work to a subagent (or tell the worker/peer how to proceed) rather than doing long work yourself — only do a quick memory/file lookup directly before calling `answer_subagent_question`, or (3) forward the question to the user via `ask_user` (passing `relayToSubagentQuestionId` to automatically forward the user answer back to the waiting subagent).',
           ...(policy.allowSubagents
             ? [
@@ -1144,9 +1215,10 @@ export class SubagentManager {
       : [
           `You are a subagent with role "${effectiveReq.role}" running inside Vexil.`,
           'You have direct access to the `vexil` MCP tools (`update_todo_list`, `list_peers`, `message_peer`, `reply_to_peer`, `web_fetch`, `memory_search`, `memory_read`, `memory_write`, `ask_coordinator`).',
+          'Sync your checklist at each milestone and before handoff. For sequential steps send only the finished count via update_todo_list({completedThrough: N}). Never mark unverified work done.',
           run.todos.length > 0
-            ? `PROGRESS CHECKLIST (ASSIGNED BY ORCHESTRATOR):\n${run.todos.map((t, i) => `${i + 1}. [${t.status}] ${t.text}`).join('\n')}\nKeep this checklist up to date via \`update_todo_list\` as you start (\`in_progress\`), finish (\`completed\`), or block (\`blocked\`) steps.`
-            : 'PROGRESS CHECKLIST: For any multi-step task, immediately call `update_todo_list` with 3-8 concise steps, marking your active step `in_progress`, and update statuses as you complete steps (`completed`) or hit blockers (`blocked`) so the subagent list shows live progress.',
+            ? `Assigned checklist\n${run.todos.map((t, i) => `${i + 1}. [${t.status}] ${t.text}`).join('\n')}`
+            : 'Start multi-step work with a concise checklist via update_todo_list. Mark the current step in_progress and blockers blocked.',
           'PEER COORDINATION (PREFER DIRECT OVER ORCHESTRATOR): Before calling `ask_coordinator` for ownership questions, shared-resource handoffs, file boundaries, or quick status checks with another agent, call `list_peers` and message your sibling subagent directly with `message_peer` (`expectReply: true` to get an immediate direct answer). When you receive a `[PEER QUESTION]` with a `requestId`, answer it promptly via `reply_to_peer` so your peer unblocks immediately without wasting Orchestrator quota.',
           'WEB ACCESS: If you need external web pages, wikis, docs, or JSON APIs, you can fetch them directly with `web_fetch` (or your native web tools) without waiting on the Orchestrator.',
           effectiveReq.permissionMode === 'read-only'
@@ -1160,7 +1232,7 @@ export class SubagentManager {
           .filter(Boolean)
           .join('\n');
 
-    const fullSystemPrompt = [roleHeader, effectiveReq.systemPrompt, localFoldersNote(effectiveReq.sharedFolders), memoryBriefing]
+    const fullSystemPrompt = [roleHeader, fileRule, effectiveReq.systemPrompt, localFoldersNote(effectiveReq.sharedFolders), memoryBriefing]
       .filter((part): part is string => Boolean(part && part.trim().length > 0))
       .join('\n\n');
 
@@ -1194,7 +1266,7 @@ export class SubagentManager {
             sessionOwner(sessionId).name,
             this.getClusterNodes(),
           );
-      effectivePrompt = `${policyBlock}\n\n[USER MESSAGE]\n${promptWithAttachments}`;
+      effectivePrompt = `${policyBlock}\n${questionRule} ${fileRule}\n\n[USER MESSAGE]\n${promptWithAttachments}`;
       recordPolicy = (finished) => {
         const intact =
           finished.status === 'completed' &&
@@ -2566,6 +2638,9 @@ export class SubagentManager {
         }
         break;
       }
+      case 'plan_updated':
+        if (!isOrchestrator) this.updateSubagentTodos(runId, event.todos);
+        return;
       case 'tool_start': {
         run.toolCalls.push(event.toolCall);
         run.lastActivityKind = 'tool';

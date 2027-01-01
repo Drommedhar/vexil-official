@@ -8,6 +8,7 @@ import {
   collectWorkspaceFiles,
   filterAndRankWorkspaceFiles,
   resolveWorkspaceAttachment,
+  workspaceImageData,
   type WorkspaceFileItem,
 } from './workspaceFileSearch.js';
 import {
@@ -39,6 +40,7 @@ import {
   type OrchestratorActivity,
   type OrchestratorPolicy,
   type PendingSubagentQuestion,
+  type PendingUserQuestion,
   type PermissionMode,
   type ProviderId,
   type QueuedChatMessage,
@@ -390,6 +392,9 @@ export class HarnessSession {
       memoryManager: this.memoryManager,
       worktreeManager: this.worktreeManager,
       defaultCwd: this.workspaceRoot,
+      getQuestionMode: () => this.activeConversation.unattended
+        ? 'unattended' : this.activeConversation.followUp ? 'waiting' : 'interactive',
+      onDeferredQuestion: question => this.saveQuestion(question),
       clusterExecutor: this.clusterManager,
       callToolForRemoteAgent: (tool, args, runId) => this.controlBridge.callForRemoteAgent(tool, args, runId),
       getPolicy: () => this.orchestratorPolicy,
@@ -403,6 +408,7 @@ export class HarnessSession {
         this.handleStreamDelta(delta);
       },
       onSubagentQuestion: (question, wokeWaiter) => {
+        if (this.subagentManager.getPendingUserQuestions().length) return;
         if (!wokeWaiter && this.activeOrchestratorRunId && !this.startingTurn) {
           void this.steerActiveOrchestratorForQuestion(question);
           return;
@@ -1222,8 +1228,23 @@ export class HarnessSession {
           await this.subagentManager.respondApproval(msg.approvalId, msg.approved);
           return;
 
+        case 'set_unattended':
+          this.activeConversation.unattended = msg.enabled;
+          if (msg.enabled) {
+            const followUp = this.activeConversation.followUp;
+            delete this.activeConversation.followUp;
+            if (followUp) this.saveQuestion(followUp);
+            this.subagentManager.deferPendingQuestions();
+            if (followUp) this.drainAfterOrchestratorTurn(this.activeConversation.meta.id);
+          }
+          await this.persistActiveConversation();
+          this.pushState();
+          return;
+
         case 'answer_user_question':
-          this.subagentManager.answerUserQuestion(msg.questionId, msg.answers);
+          if (!this.subagentManager.answerUserQuestion(msg.questionId, msg.answers)) {
+            await this.answerStoredQuestion(msg);
+          }
           return;
 
         case 'open_worktree_diff':
@@ -1306,6 +1327,14 @@ export class HarnessSession {
           );
           return;
         }
+
+        case 'preview_workspace_image':
+          reply({
+            type: 'workspace_image',
+            requestId: msg.requestId,
+            dataUrl: await workspaceImageData(this.workspaceRoot, msg.path),
+          });
+          return;
 
         case 'search_workspace_files': {
           const files = await this.getCachedWorkspaceFiles();
@@ -1813,6 +1842,54 @@ export class HarnessSession {
     });
   }
 
+  private saveQuestion(question: PendingUserQuestion): void {
+    const saved = this.activeConversation.savedQuestions ?? [];
+    this.activeConversation.savedQuestions = [...saved, question];
+    this.persistActiveConversationInBackground();
+  }
+
+  private async answerStoredQuestion(
+    msg: Extract<WebviewToHostMessage, { type: 'answer_user_question' }>,
+  ): Promise<void> {
+    const chat = this.activeConversation;
+    const question = chat.followUp ?? chat.savedQuestions?.[0];
+    if (!question || question.id !== msg.questionId || this.subagentManager.getPendingUserQuestions().length) return;
+    const replies: string[] = [];
+    for (const item of question.questions) {
+      const answer = msg.answers.find(a => a.itemId === item.id);
+      if (!answer) return;
+      const summary = [...answer.selectedOptions, answer.customAnswer].filter(Boolean).join(' | ').trim();
+      if (!summary) return;
+      replies.push(`Answer to “${item.question}”\n${summary}`);
+    }
+    if (chat.followUp) delete chat.followUp;
+    else chat.savedQuestions = chat.savedQuestions?.slice(1);
+    await this.handleSendChat({
+      type: 'send_chat', ...this.orchestratorConfig,
+      text: replies.join('\n\n'),
+    });
+  }
+
+  private captureFollowUp(run: SubagentRun): void {
+    if (run.status !== 'completed' || run.error || this.activeConversation.followUp) return;
+    const questions: PendingUserQuestion['questions'] = [];
+    const lines = run.outputText.trim().split(/\n+|(?<=[.!?]) +(?=[A-Z])/);
+    for (const line of lines.reverse()) {
+      const text = line.trim().replace(/^(?:[-*] |\d+[.)] )?(?:\*\*)?/, '').replace(/\*\*$/, '');
+      const explicit = /^Question:\s*(.+)$/i.exec(text)?.[1];
+      if (!explicit && !/^(?:should I|shall I|would you|do you|can you|could you|which|what|how would you|are you|may I)\b.{1,500}\?$/i.test(text)) break;
+      questions.unshift({ id: `reply-${questions.length}`, question: explicit ?? text, options: [] });
+    }
+    if (!questions.length) return;
+    const question: PendingUserQuestion = {
+      id: `follow-up-${run.id}`, runId: run.id, role: run.role, model: run.model,
+      provider: run.provider, createdAt: new Date().toISOString(),
+      questions,
+    };
+    if (this.activeConversation.unattended) this.saveQuestion(question);
+    else this.activeConversation.followUp = question;
+  }
+
   private async handleSendChat(
     msg: Extract<WebviewToHostMessage, { type: 'send_chat' }>,
   ): Promise<void> {
@@ -2047,6 +2124,7 @@ export class HarnessSession {
   }
 
   private async flushSubagentEventWake(): Promise<void> {
+    if (this.activeConversation.followUp) return;
     if (this.manualStopRequested || this.activeOrchestratorRunId || this.startingTurn) return;
 
     const runsToReport: SubagentRun[] = [];
@@ -2096,6 +2174,7 @@ export class HarnessSession {
   }
 
   private async scheduleSubagentQuestionTriage(): Promise<void> {
+    if (this.activeConversation.followUp) return;
     if (this.startingTurn || this.activeOrchestratorRunId) return;
     const pending = this.subagentManager
       .getPendingSubagentQuestions()
@@ -2202,6 +2281,7 @@ export class HarnessSession {
     };
 
     if (params.recordUserMessage) {
+      delete this.activeConversation.followUp;
       const userMsg: ChatMessage = {
         id: `msg-${crypto.randomBytes(4).toString('hex')}`,
         role: 'user',
@@ -2305,6 +2385,9 @@ export class HarnessSession {
       }
 
       if (finalRun) {
+        if (this.activeConversation.meta.id === convIdAtStart && !this.queuedMessages.length) {
+          this.captureFollowUp(finalRun);
+        }
         this.syncClosedSegmentTools(finalRun);
         const seg = this.activeOrchestratorSegment;
         if (seg && !seg.closed) {
@@ -2402,7 +2485,7 @@ export class HarnessSession {
       return;
     }
 
-    if (this.manualStopRequested) return;
+    if (this.manualStopRequested || this.activeConversation.followUp) return;
 
     const unansweredQuestions = this.subagentManager
       .getPendingSubagentQuestions()
@@ -2579,6 +2662,13 @@ export class HarnessSession {
   }
 
   private computeOrchestratorActivity(): OrchestratorActivity {
+    if (this.activeConversation.followUp) {
+      return {
+        phase: 'waiting_for_user',
+        label: 'Waiting for your answer',
+        detail: this.activeConversation.followUp.questions[0]?.question,
+      };
+    }
     if (!this.activeOrchestratorRunId) {
       if (
         this.pendingQuotaRecovery &&
@@ -3473,7 +3563,11 @@ export class HarnessSession {
       subagents,
       presets: [...this.presets],
       pendingApprovals: this.subagentManager.getPendingApprovals(),
-      pendingQuestions: this.subagentManager.getPendingUserQuestions(),
+      workspaceRoot: this.workspaceRoot,
+      unattended: this.activeConversation.unattended,
+      savedQuestions: this.activeConversation.savedQuestions,
+      pendingQuestions: this.activeConversation.followUp
+        ? [this.activeConversation.followUp] : this.subagentManager.getPendingUserQuestions(),
       pendingSubagentQuestions: this.subagentManager.getPendingSubagentQuestions(),
       orchestratorActivity: this.computeOrchestratorActivity(),
       initialQuotaSyncDone: this.initialQuotaSyncDone,
@@ -3563,9 +3657,9 @@ export class HarnessSession {
       );
   }
 
-  dispose(): void {
+  async dispose(): Promise<void> {
     this.disposed = true;
-    void this.runStore.close();
+    const savedRuns = this.runStore.close();
     this.manualStopRequested = true;
     this.pendingForcedSwitch = undefined;
     this.cliUpdateManager.stopScheduler();
@@ -3579,11 +3673,16 @@ export class HarnessSession {
     this.subagentQuestionAttempts.clear();
     this.clusterWorkerListeners.clear();
     this.clusterManager.dispose();
-    void this.subagentManager.disposeAll();
+    const stopped = this.subagentManager.disposeAll();
     this.quotaAggregator.dispose();
-    void this.controlBridge.stop();
-    void Promise.all(Object.values(this.adapters).map((a) => a.dispose()));
-    void this.registry.disposeAll();
+    await Promise.all([
+      savedRuns,
+      this.persistChain,
+      stopped,
+      this.controlBridge.stop(),
+      ...Object.values(this.adapters).map(a => a.dispose()),
+      this.registry.disposeAll(),
+    ]);
   }
 }
 

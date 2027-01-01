@@ -266,7 +266,7 @@ export class AntigravityAdapter implements ProviderAdapter {
 
       // agy --settings cannot register a session-scoped MCP server.
       if (options.mcpServerScriptPath) {
-        fullPrompt = `The Vexil MCP bridge is unavailable in this session. Use native tools and report questions or blockers in your response.\n\n${fullPrompt}`;
+        fullPrompt = `The Vexil MCP bridge is unavailable in this session. Use native tools. If you need user input, end your response with one "Question: ..." line per question so Vexil can group them on a single card.\n\n${fullPrompt}`;
       }
 
       if (spawned.stdout) {

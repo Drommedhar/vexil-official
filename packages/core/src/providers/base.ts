@@ -6,6 +6,7 @@ import type {
   PermissionMode,
   ProviderId,
   ProviderQuotaSnapshot,
+  SubagentTodoItem,
   ToolCallRecord,
 } from '@drommedhar/shared';
 
@@ -24,6 +25,7 @@ export type StreamedRunEvent =
   | { type: 'session_init'; sessionId: string }
   | { type: 'text_delta'; text: string }
   | { type: 'thought_delta'; text: string }
+  | { type: 'plan_updated'; todos: SubagentTodoItem[] }
   | { type: 'tool_start'; toolCall: ToolCallRecord }
   | { type: 'tool_result'; toolId: string; status: 'completed' | 'failed'; resultPreview: string }
   | {

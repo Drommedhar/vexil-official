@@ -4,7 +4,7 @@ const KNOWN_FILE_EXTS = new Set([
   'c', 'h', 'cc', 'hh', 'cpp', 'hpp', 'cxx', 'hxx', 'inl', 'cs', 'csproj', 'sln', 'props', 'targets',
   'vsix', 'vsixmanifest', 'vsct', 'py', 'pyi', 'rs', 'go', 'java', 'kt', 'swift', 'rb', 'php', 'lua',
   'hlsl', 'glsl', 'wgsl', 'fx', 'shader', 'cmake', 'sh', 'bash', 'zsh', 'ps1', 'psm1', 'bat', 'cmd',
-  'png', 'jpg', 'jpeg', 'webp', 'gif', 'bmp', 'ico', 'dds', 'tga', 'pdf', 'csv', 'tsv', 'sql',
+  'avif', 'png', 'jpg', 'jpeg', 'webp', 'gif', 'bmp', 'ico', 'dds', 'tga', 'pdf', 'csv', 'tsv', 'sql',
   'exe', 'dll', 'pdb', 'lib', 'so', 'dylib', 'zip', '7z', 'tar', 'gz', 'diff', 'patch', 'lock',
 ]);
 
@@ -29,26 +29,27 @@ function getExtension(p: string): string | undefined {
 }
 
 export function normalizeFileHref(href: string): string | undefined {
-  const trimmed = href.trim();
-  if (!trimmed || /^(https?:\/\/|mailto:|javascript:|data:|#)/i.test(trimmed)) return undefined;
-  if (/^file:\/\//i.test(trimmed)) {
-    let decoded = trimmed.replace(/^file:\/\//i, '');
-    if (!decoded.startsWith('/') && !/^[A-Za-z]:/.test(decoded)) decoded = '//' + decoded;
-    try {
-      decoded = decodeURIComponent(decoded);
-    } catch {
-      // keep raw
-    }
-    // Restore Windows drive letter (e.g. file:///D:/git/foo -> D:/git/foo)
-    if (/^\/[A-Za-z]:[\\/]/.test(decoded)) {
-      decoded = decoded.slice(1);
-    }
-    return stripPathLocationSuffix(decoded);
+  let file = href.trim().replace(/\s+"[^"]*"$/, '').replace(/^<(.+)>$/, '$1');
+  if (!file || file.startsWith('#')) return;
+  if (/^file:\/\//i.test(file)) {
+    file = file.slice(7);
+    if (!file.startsWith('/') && !/^[a-z]:/i.test(file)) file = '//' + file;
   }
-  if (isLikelyFilePath(trimmed)) {
-    return stripPathLocationSuffix(trimmed);
+  try {
+    file = decodeURIComponent(file);
+  } catch {
+    return;
   }
-  return undefined;
+  file = stripPathLocationSuffix(file.replace(/^\/(?=[a-z]:[\\/])/i, ''));
+  if (/[\x00-\x1f<>|"*?]/.test(file) || /^(?![a-z]:[\\/])[a-z][a-z0-9+.-]*:/i.test(file)) return;
+  if (isLikelyFilePath(file)) return file;
+  if (/^(?:[a-z]:[\\/]|\/|\.{1,2}[\\/])/i.test(file) || KNOWN_FILE_EXTS.has(getExtension(file) ?? '')) return file;
+}
+
+export function absoluteFilePath(file: string, root?: string): string {
+  if (!root || /^(?:[a-z]:[\\/]|[\\/])/i.test(file)) return file;
+  const sep = root.includes('\\') ? '\\' : '/';
+  return root.replace(/[\\/]$/, '') + sep + file.replace(/^\.[\\/]/, '').replace(/[\\/]/g, sep);
 }
 
 export function isLikelyFilePath(candidate: string): boolean {
@@ -111,7 +112,7 @@ export interface TextPathSegment {
 
 // Candidate token matcher for Windows absolute, UNC, explicit relative, slashed relative, or dotted filenames.
 const PATH_CANDIDATE_RE =
-  /(?:[A-Za-z]:[\\/][^\s<>"'`|?*]+|\\\\[^\s<>"'`|?*\\]+\\[^\s<>"'`|?*]+|\.{1,2}[\\/][^\s<>"'`|?*]+|[A-Za-z0-9._-]+[\\/][^\s<>"'`|?*]+|[A-Za-z0-9_-][A-Za-z0-9._-]*\.[A-Za-z0-9]{1,12}(?::\d+(?::\d+)?|#L\d+(?:-L?\d+)?)?)/g;
+  /(?:file:\/\/[^\s<>"'`|?*]+|\/(?:[a-zA-Z]:\/)?[^\s<>"'`|?*]+|[A-Za-z]:[\\/][^\s<>"'`|?*]+|\\\\[^\s<>"'`|?*\\]+\\[^\s<>"'`|?*]+|\.{1,2}[\\/][^\s<>"'`|?*]+|[A-Za-z0-9._-]+[\\/][^\s<>"'`|?*]+|[A-Za-z0-9_-][A-Za-z0-9._-]*\.[A-Za-z0-9]{1,12}(?::\d+(?::\d+)?|#L\d+(?:-L?\d+)?)?)/g;
 
 export function splitTextWithPaths(text: string): TextPathSegment[] {
   if (!text) return [];
@@ -142,7 +143,9 @@ export function splitTextWithPaths(text: string): TextPathSegment[] {
       candidate = candidate.slice(0, -1);
     }
 
-    if (!candidate || !isLikelyFilePath(candidate)) {
+    const path = isLikelyFilePath(candidate) || /^file:\/\//i.test(candidate)
+      ? normalizeFileHref(candidate) : undefined;
+    if (!path) {
       continue;
     }
 
@@ -152,7 +155,7 @@ export function splitTextWithPaths(text: string): TextPathSegment[] {
     segments.push({
       type: 'path',
       text: candidate,
-      path: stripPathLocationSuffix(candidate),
+      path,
     });
     lastIndex = start + candidate.length;
   }

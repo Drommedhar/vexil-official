@@ -553,6 +553,11 @@ describe('SubagentManager live updates & ControlBridgeServer', () => {
     const pendingForUi = subagentManager.getPendingUserQuestions();
     expect(pendingForUi).toHaveLength(1);
     expect(pendingForUi[0]?.forwardedFromSubagent?.role).toBe('API Worker');
+    await expect(subagentManager.askUser({
+      runId: orch.id, questions: [{ id: 'later', question: 'Another choice?', options: [] }],
+    })).rejects.toThrow('Wait for the current');
+    expect(subagentManager.answerUserQuestion(pendingForUi[0]!.id, [])).toBe(false);
+    expect(subagentManager.getPendingUserQuestions()).toHaveLength(1);
 
     // User picks REST + adds custom answer
     subagentManager.answerUserQuestion(pendingForUi[0]!.id, [
@@ -566,6 +571,21 @@ describe('SubagentManager live updates & ControlBridgeServer', () => {
     const childAnswer = await childAskPromise;
     expect(childAnswer.answeredBy).toBe('user');
     expect(childAnswer.answer).toBe('REST | Use /v2 prefix');
+
+    const grouped = subagentManager.askUser({
+      runId: orch.id,
+      questions: [
+        { id: 'target', question: 'Where?', options: [] },
+        { id: 'version', question: 'Which version?', options: [] },
+      ],
+    });
+    const card = subagentManager.getPendingUserQuestions()[0]!;
+    const target = { itemId: 'target', selectedOptions: [], customAnswer: 'Local' };
+    expect(subagentManager.answerUserQuestion(card.id, [target])).toBe(false);
+    expect(subagentManager.answerUserQuestion(card.id, [
+      target, { itemId: 'version', selectedOptions: [], customAnswer: '2' },
+    ])).toBe(true);
+    expect((await grouped).answers.map(a => a.summary)).toEqual(['Local', '2']);
 
     codexMock.finishRun(orch.id, 'done');
     claudeMock.finishRun(child.id, 'done');

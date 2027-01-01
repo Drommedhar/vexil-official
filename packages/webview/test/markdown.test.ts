@@ -3,6 +3,7 @@ import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
 import { MarkdownContent } from '../src/components/MarkdownContent.js';
+import { MarkdownWorkspace } from '../src/components/MarkdownFile.js';
 
 describe('MarkdownContent renderer', () => {
   it('keeps nested lists and numbering when displaying a sent draft', () => {
@@ -83,5 +84,33 @@ describe('Markdown images', () => {
     expect(html).toContain('src="data:image/png;base64,AAAA"');
     expect(html).toContain('>![Code](file.png)</code>');
     expect(html).toContain('href="https://example.org"');
+  });
+
+  it('previews links, code paths and bare image paths with an expandable dialog', () => {
+    const text = [
+      '[Before](<D:/git/EnhancedSCCT/build/test (1).png>)',
+      '[After](file:///D:/git/EnhancedSCCT/build/shot%202.jpg)',
+      '`build/shot 3.webp` and build/latest.png',
+      '![diagram](build/diagram.svg)',
+      '`src/index.ts:24`',
+    ].join('\n');
+    const html = renderToStaticMarkup(React.createElement(MarkdownWorkspace.Provider, { value: root },
+      React.createElement(MarkdownContent, { text })));
+    expect(html.match(/<dialog /g)).toHaveLength(5);
+    for (const file of ['test%20(1).png', 'shot%202.jpg', 'shot%203.webp', 'latest.png', 'diagram.svg']) {
+      expect(html).toContain(root.uri + '/build/' + file);
+    }
+    expect(html).toContain('D:\\git\\EnhancedSCCT\\src\\index.ts:24');
+  });
+
+  it('keeps Unix paths absolute and avoids previewing remote or outside images', () => {
+    const html = renderToStaticMarkup(React.createElement(MarkdownWorkspace.Provider, {
+      value: { path: '/project', uri: 'https://webview.test/project' },
+    }, React.createElement(MarkdownContent, {
+      text: '/project/build/view.png [other](../other.png) [remote](https://example.org/file.png)',
+    })));
+    expect(html.match(/<dialog /g)).toHaveLength(1);
+    expect(html).toContain('https://webview.test/project/build/view.png');
+    expect(html).toContain('href="https://example.org/file.png"');
   });
 });

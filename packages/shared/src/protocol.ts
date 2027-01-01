@@ -68,6 +68,9 @@ export const HarnessStateSnapshotSchema = z.object({
   vexilUpdateConfig: VexilUpdateConfigSchema.optional(),
   vexilUpdateStatus: VexilUpdateStatusSchema.optional(),
   activeConversationId: z.string(),
+  workspaceRoot: z.string().optional(),
+  unattended: z.boolean().optional(),
+  savedQuestions: z.array(PendingUserQuestionSchema).optional(),
   conversations: z.array(ChatConversationMetaSchema),
   messages: z.array(ChatMessageSchema),
   /** Older messages of the conversation that `messages` leaves out. */
@@ -217,6 +220,15 @@ export const WebviewToHostMessageSchema = z.discriminatedUnion('type', [
     type: z.literal('respond_approval'),
     approvalId: z.string().min(1),
     approved: z.boolean(),
+  }),
+  z.object({
+    type: z.literal('set_unattended'),
+    enabled: z.boolean(),
+  }),
+  z.object({
+    type: z.literal('preview_workspace_image'),
+    path: z.string().min(1),
+    requestId: z.string().min(1),
   }),
   z.object({
     type: z.literal('answer_user_question'),
@@ -479,6 +491,11 @@ export const HostToWebviewMessageSchema = z.discriminatedUnion('type', [
     type: z.literal('attachments_added'),
     target: z.enum(['composer', 'dispatch']),
     attachments: z.array(AttachmentRefSchema),
+  }),
+  z.object({
+    type: z.literal('workspace_image'),
+    requestId: z.string().min(1),
+    dataUrl: z.string().optional(),
   }),
   z.object({
     type: z.literal('workspace_file_suggestions'),

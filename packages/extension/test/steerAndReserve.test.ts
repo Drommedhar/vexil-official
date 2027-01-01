@@ -169,7 +169,7 @@ describe('HarnessSession steering status & live orchestrator quota reserve', () 
       finishTurn({ outputText: 'All done.' });
       await turnPromise;
     } finally {
-      session.dispose();
+      await session.dispose();
     }
   });
 
@@ -294,7 +294,7 @@ describe('HarnessSession steering status & live orchestrator quota reserve', () 
       finishTurn({ outputText: 'State persisted.' });
       await turnPromise;
     } finally {
-      session.dispose();
+      await session.dispose();
     }
   });
 
@@ -505,7 +505,7 @@ describe('HarnessSession steering status & live orchestrator quota reserve', () 
       expect(wave1Sub?.turnMessageId).not.toBe(assistantMsgs[2]!.id);
       expect(wave2Sub?.turnMessageId).not.toBe(assistantMsgs[2]!.id);
     } finally {
-      session.dispose();
+      await session.dispose();
     }
   });
 });

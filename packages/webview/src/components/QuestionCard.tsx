@@ -4,10 +4,12 @@ import {
   type PendingUserQuestion,
 } from '@drommedhar/shared';
 import { postToHost } from '../vscodeApi.js';
+import { MarkdownContent } from './MarkdownContent.js';
 import { CheckIcon, HelpCircleIcon, ProviderIcon, SendIcon } from './Icons.js';
 
 interface QuestionCardProps {
   question: PendingUserQuestion;
+  saved?: boolean;
 }
 
 interface DraftAnswer {
@@ -15,7 +17,7 @@ interface DraftAnswer {
   custom: string;
 }
 
-export const QuestionCard: React.FC<QuestionCardProps> = ({ question }) => {
+export const QuestionCard: React.FC<QuestionCardProps> = ({ question, saved }) => {
   const [drafts, setDrafts] = useState<Record<string, DraftAnswer>>(() => {
     const initial: Record<string, DraftAnswer> = {};
     for (const item of question.questions) {
@@ -71,7 +73,7 @@ export const QuestionCard: React.FC<QuestionCardProps> = ({ question }) => {
         <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
           <span className="dh-pill warn" style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
             <HelpCircleIcon size={12} />
-            Input Needed
+            {saved ? 'Saved for later' : 'Input Needed'}
           </span>
           <strong>{question.title ?? `${question.role} is asking:`}</strong>
           <span className="dh-pill" style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
@@ -93,7 +95,7 @@ export const QuestionCard: React.FC<QuestionCardProps> = ({ question }) => {
           const draft = drafts[item.id] ?? { selected: [], custom: '' };
           return (
             <div key={item.id} className="dh-question-item">
-              <div className="dh-question-prompt">{item.question}</div>
+              <div className="dh-question-prompt"><MarkdownContent text={item.question} /></div>
 
               {item.options.length > 0 && (
                 <div className="dh-question-options">
@@ -154,7 +156,7 @@ export const QuestionCard: React.FC<QuestionCardProps> = ({ question }) => {
           onClick={handleSubmit}
         >
           <SendIcon size={13} />
-          <span>Submit Answer</span>
+          <span>{saved ? 'Send answer to orchestrator' : 'Submit Answer'}</span>
         </button>
       </div>
     </div>

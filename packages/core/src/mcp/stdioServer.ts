@@ -1,3 +1,5 @@
+import { TODO_LIST_ITEMS_SCHEMA, workerChecklistTool } from './checklistTool.js';
+import { askUserTool } from './questionTool.js';
 import http from 'node:http';
 import { ALL_PROVIDERS } from '@drommedhar/shared';
 import readline from 'node:readline';
@@ -8,19 +10,6 @@ interface McpRequest {
   method: string;
   params?: Record<string, unknown>;
 }
-
-const TODO_LIST_ITEMS_SCHEMA = {
-  type: 'array',
-  items: {
-    type: 'object',
-    required: ['text', 'status'],
-    properties: {
-      id: { type: 'string' },
-      text: { type: 'string' },
-      status: { type: 'string', enum: ['pending', 'in_progress', 'completed', 'blocked'] },
-    },
-  },
-};
 
 function emptyInputTool(name: string, description: string) {
   return {
@@ -238,46 +227,7 @@ const ORCHESTRATION_TOOLS = [
 ];
 
 const ORCHESTRATOR_QUESTION_TOOLS = [
-  {
-    name: 'ask_user',
-    description:
-      'Ask the user one or more structured questions directly inside the Vexil UI with prefilled clickable options (and automatic custom text input). Blocks until the user responds. Optionally set relayToSubagentQuestionId to forward the user answer straight back to a waiting subagent.',
-    inputSchema: {
-      type: 'object',
-      required: ['questions'],
-      properties: {
-        title: { type: 'string', description: 'Optional card title' },
-        relayToSubagentQuestionId: {
-          type: 'string',
-          description: 'Optional pending subagent question ID to auto-unblock with the user answer',
-        },
-        questions: {
-          type: 'array',
-          items: {
-            type: 'object',
-            required: ['question'],
-            properties: {
-              id: { type: 'string' },
-              question: { type: 'string' },
-              allowMultiple: { type: 'boolean', default: false },
-              options: {
-                type: 'array',
-                items: {
-                  type: 'object',
-                  required: ['label'],
-                  properties: {
-                    label: { type: 'string' },
-                    description: { type: 'string' },
-                    recommended: { type: 'boolean' },
-                  },
-                },
-              },
-            },
-          },
-        },
-      },
-    },
-  },
+  askUserTool,
   emptyInputTool(
     'list_subagent_questions',
     'List pending questions routed from running subagents waiting for Orchestrator triage.',
@@ -297,18 +247,7 @@ const ORCHESTRATOR_QUESTION_TOOLS = [
 ];
 
 const SUBAGENT_ONLY_TOOLS = [
-  {
-    name: 'update_todo_list',
-    description:
-      'Create or update your live progress checklist shown in the Vexil subagent view. Pass the full ordered list of steps with status ("pending", "in_progress", "completed", "blocked") so the user and sibling peers can see your progress and what you are currently working on.',
-    inputSchema: {
-      type: 'object',
-      required: ['todos'],
-      properties: {
-        todos: TODO_LIST_ITEMS_SCHEMA,
-      },
-    },
-  },
+  workerChecklistTool,
   {
     name: 'list_peers',
     description:
@@ -467,7 +406,7 @@ function sendJson(msg: Record<string, unknown>): void {
 async function forwardToolCall(
   tool: string,
   args: Record<string, unknown>,
-): Promise<{ ok: boolean; result?: unknown; error?: string }> {
+): Promise<{ ok: boolean; result?: unknown; error?: string; reminder?: string }> {
   const controlUrl = process.env.DROMMEDHAR_CONTROL_URL;
   const controlToken = process.env.DROMMEDHAR_CONTROL_TOKEN;
   if (!controlUrl || !controlToken) {
@@ -544,7 +483,10 @@ function handleToolCall(id: string | number, req: McpRequest): void {
         jsonrpc: '2.0',
         id,
         result: {
-          content: [{ type: 'text', text: JSON.stringify(resp.result, null, 2) }],
+          content: [
+            { type: 'text', text: JSON.stringify(resp.result, null, 2) },
+            ...(resp.reminder ? [{ type: 'text', text: resp.reminder }] : []),
+          ],
         },
       });
     })

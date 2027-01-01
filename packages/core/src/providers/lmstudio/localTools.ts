@@ -1,3 +1,5 @@
+import { workerChecklistTool } from '../../mcp/checklistTool.js';
+import { askUserTool } from '../../mcp/questionTool.js';
 import { execFile } from 'node:child_process';
 import fs from 'node:fs/promises';
 import http from 'node:http';
@@ -151,6 +153,14 @@ const WRITE_TOOLS: OpenAiToolDefinition[] = [
   },
 ];
 
+function bridgeTool({ name, description, inputSchema }: {
+  name: string;
+  description: string;
+  inputSchema: Record<string, unknown>;
+}): OpenAiToolDefinition {
+  return { type: 'function', function: { name, description, parameters: inputSchema } };
+}
+
 const VEXIL_BRIDGE_TOOLS: OpenAiToolDefinition[] = [
   {
     type: 'function',
@@ -223,31 +233,7 @@ const VEXIL_BRIDGE_TOOLS: OpenAiToolDefinition[] = [
       },
     },
   },
-  {
-    type: 'function',
-    function: {
-      name: 'update_todo_list',
-      description: 'Update your live task checklist shown in Vexil.',
-      parameters: {
-        type: 'object',
-        required: ['todos'],
-        properties: {
-          todos: {
-            type: 'array',
-            items: {
-              type: 'object',
-              required: ['text', 'status'],
-              properties: {
-                id: { type: 'string' },
-                text: { type: 'string' },
-                status: { type: 'string', enum: ['pending', 'in_progress', 'completed', 'blocked'] },
-              },
-            },
-          },
-        },
-      },
-    },
-  },
+  bridgeTool(workerChecklistTool),
   {
     type: 'function',
     function: {
@@ -406,6 +392,7 @@ const VEXIL_ORCHESTRATOR_BRIDGE_TOOLS: OpenAiToolDefinition[] = [
 const VEXIL_BRIDGE_TOOL_NAMES = new Set([
   ...VEXIL_BRIDGE_TOOLS.map((t) => t.function.name),
   ...VEXIL_ORCHESTRATOR_BRIDGE_TOOLS.map((t) => t.function.name),
+  askUserTool.name,
   'memory_list',
 ]);
 
@@ -440,7 +427,12 @@ export function buildLocalToolsForContext(ctx: LocalToolExecutionContext): OpenA
   }
   const bridge = resolveBridgeEnv(ctx.mcpServerEnv);
   if (bridge) {
-    tools.push(...VEXIL_BRIDGE_TOOLS);
+    if (bridge.isOrchestrator) {
+      tools.push(...VEXIL_BRIDGE_TOOLS.filter(t => t.function.name !== 'ask_coordinator'));
+      tools.push(bridgeTool(askUserTool));
+    } else {
+      tools.push(...VEXIL_BRIDGE_TOOLS);
+    }
     if (bridge.isOrchestrator && bridge.allowOrchestration) {
       tools.push(...VEXIL_ORCHESTRATOR_BRIDGE_TOOLS);
     }
@@ -590,13 +582,14 @@ function callControlBridgeRpc(
             return;
           }
           try {
-            const parsed = JSON.parse(text) as { ok?: boolean; result?: unknown; error?: string };
+            const parsed = JSON.parse(text) as { ok?: boolean; result?: unknown; error?: string; reminder?: string };
             if (parsed && typeof parsed === 'object' && 'ok' in parsed) {
               if (!parsed.ok) {
                 reject(new Error(parsed.error || `Tool ${tool} failed`));
                 return;
               }
-              resolve(JSON.stringify(parsed.result ?? { ok: true }, null, 2));
+              const output = JSON.stringify(parsed.result ?? { ok: true }, null, 2);
+              resolve(parsed.reminder ? output + '\n' + parsed.reminder : output);
               return;
             }
           } catch {
